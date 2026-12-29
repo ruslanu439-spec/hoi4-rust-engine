@@ -1,0 +1,7 @@
+# Original selected GER and DEN rules with deliberately synthetic observations.
+# Caller-selected schedules; no original dispatch or historical causal inference.
+country_surrender GER 0.31
+country_flag GER achievement_steiner_reached_surrender no
+country_flag DEN DEN_has_foreign_support_flag yes
+event 30 DEN 0 48 confirmed 0
+pulse_series 3 GER 0 24 48

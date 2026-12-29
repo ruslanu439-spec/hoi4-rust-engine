@@ -239,22 +239,18 @@ fn execute_integer_draw_segment(
     Ok(())
 }
 
-/// Preview complete caller-selected local effect blocks, admitting only the
-/// explicitly witnessed top-level integer form of set_variable_to_random:
-/// exact var/min/max/integer=yes, documented bounds [min,max). Every direct
-/// occurrence needs precisely one matching witness. Nested, scoped, dynamic,
-/// fractional, default-bound and other random effects remain unsupported.
-///
-/// Validate all direct draws before execution. Interpret unchanged source
-/// segments in order, with just each random assignment replaced by one exact
-/// literal set_variable. No original AST mutation, RNG state, global writes or
-/// automatic dispatch. Any invalid draw or ordinary execution halt returns no
-/// projected facts. Original path offsets are retained when reporting a halt.
-pub fn preview_effect_blocks_with_explicit_integer_draws(
+/// Validate source witnesses without consulting or applying runtime facts.
+pub(crate) fn validate_explicit_integer_draws(
     blocks: &[&[Entry]],
-    facts: &RuntimeFacts,
     draws: &[ExplicitIntegerVariableDraw],
-) -> Result<IntegerDrawPreview, IntegerDrawPreviewError> {
+) -> Result<(), IntegerDrawPreviewError> {
+    validated_draws(blocks, draws).map(|_| ())
+}
+
+fn validated_draws<'a>(
+    blocks: &[&[Entry]],
+    draws: &'a [ExplicitIntegerVariableDraw],
+) -> Result<BTreeMap<(usize, usize), &'a ExplicitIntegerVariableDraw>, IntegerDrawPreviewError> {
     let mut selected = BTreeMap::new();
     for draw in draws {
         let (block, entry) = (draw.block, draw.entry);
@@ -286,6 +282,26 @@ pub fn preview_effect_blocks_with_explicit_integer_draws(
             }
         }
     }
+    Ok(selected)
+}
+
+/// Preview complete caller-selected local effect blocks, admitting only the
+/// explicitly witnessed top-level integer form of set_variable_to_random:
+/// exact var/min/max/integer=yes, documented bounds [min,max). Every direct
+/// occurrence needs precisely one matching witness. Nested, scoped, dynamic,
+/// fractional, default-bound and other random effects remain unsupported.
+///
+/// Validate all direct draws before execution. Interpret unchanged source
+/// segments in order, with just each random assignment replaced by one exact
+/// literal set_variable. No original AST mutation, RNG state, global writes or
+/// automatic dispatch. Any invalid draw or ordinary execution halt returns no
+/// projected facts. Original path offsets are retained when reporting a halt.
+pub fn preview_effect_blocks_with_explicit_integer_draws(
+    blocks: &[&[Entry]],
+    facts: &RuntimeFacts,
+    draws: &[ExplicitIntegerVariableDraw],
+) -> Result<IntegerDrawPreview, IntegerDrawPreviewError> {
+    let selected = validated_draws(blocks, draws)?;
     let mut projected = facts.clone();
     let mut applied = 0;
     let mut selected_branches = 0;
@@ -451,17 +467,33 @@ fn sequence<'a>(
             return pending(HaltReason::InvalidShape, i);
         }
         let key = control_key(key);
-        if key == "hidden_effect" {
-            // Documented transparent same-scope wrapper. It is invisible to
-            // tooltips, not invisible to the simulation projection.
+        if matches!(key, "hidden_effect" | "custom_override_tooltip") {
+            // Both documented wrappers execute the same-scope body, differing
+            // only in presentation, not projected semantics. For the override,
+            // preserve original offsets and exclude its exact literal tooltip.
             let Value::Block(body) = value else {
                 return pending(HaltReason::InvalidShape, i);
+            };
+            let (start, end) = if key == "custom_override_tooltip" {
+                let Some(bounds) = override_effect_tooltip_body(body) else {
+                    return pending(HaltReason::InvalidShape, i);
+                };
+                bounds
+            } else {
+                (0, body.len())
             };
             if parent.len() >= MAX_BRANCH_DEPTH {
                 return pending(HaltReason::NestingLimit, i);
             }
             parent.push(offset + i);
-            let mut halt = sequence(body, 0, facts, global_flags, report, parent);
+            let mut halt = sequence(
+                &body[start..end],
+                start,
+                facts,
+                global_flags,
+                report,
+                parent,
+            );
             parent.pop();
             if let Some(halt) = halt.as_mut() {
                 if i + 1 < entries.len() {
@@ -561,6 +593,49 @@ fn sequence<'a>(
     None
 }
 
+/// Exact documented literal-tooltip effect wrapper subset. Stock uses the
+/// tooltip metadata at either boundary; a middle placement could split a
+/// conditional ladder, so it and other ambiguous/malformed forms are deferred.
+/// The returned half-open executable body preserves original AST indexes.
+pub(crate) fn override_effect_tooltip_body(body: &[Entry]) -> Option<(usize, usize)> {
+    if body.len() < 2 {
+        return None;
+    }
+    let mut tooltip = None;
+    for (position, entry) in body.iter().enumerate() {
+        match entry {
+            Entry::Assign { key, op, value } if key.eq_ignore_ascii_case("tooltip") => {
+                if key != "tooltip"
+                    || op != "="
+                    || !atom(value).is_ok_and(|id| {
+                        symbol(id)
+                            && !matches!(
+                                id,
+                                "ROOT" | "FROM" | "PREV" | "THIS" | "OWNER" | "CONTROLLER"
+                            )
+                    })
+                    || tooltip.replace(position).is_some()
+                {
+                    return None;
+                }
+            }
+            // The effect has no not_tooltip field (unlike predicate wrappers).
+            Entry::Assign { key, .. } if key.eq_ignore_ascii_case("not_tooltip") => return None,
+            Entry::Assign { .. } => {}
+            // A bare or tagged child is not an executable effect assignment,
+            // including malformed bare tooltip metadata.
+            _ => return None,
+        }
+    }
+    let position = tooltip?;
+    if position == 0 {
+        Some((1, body.len()))
+    } else if position + 1 == body.len() {
+        Some((0, position))
+    } else {
+        None
+    }
+}
 /// The exact structural ladder accepted by the local effect interpreter.
 /// Scoped execution reuses this shape check but evaluates the guards against
 /// its own currently staged observations.
@@ -700,6 +775,7 @@ pub(crate) fn reserved_projection_effect_name(key: &str) -> bool {
             | "limit"
             | "LIMIT"
             | "hidden_effect"
+            | "custom_override_tooltip"
             | "effect_tooltip"
             | "custom_effect_tooltip"
             | "set_global_flag"

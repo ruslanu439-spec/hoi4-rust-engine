@@ -526,7 +526,7 @@ fn control_entry(entry: &Entry) -> Option<&str> {
 fn wrapper_name(key: &str) -> bool {
     matches!(
         key,
-        "hidden_effect" | "effect_tooltip" | "custom_effect_tooltip"
+        "hidden_effect" | "effect_tooltip" | "custom_effect_tooltip" | "custom_override_tooltip"
     )
 }
 
@@ -539,6 +539,9 @@ pub(crate) fn wrapper_shape(entry: &Entry) -> Option<bool> {
     }
     Some(match assignment(entry) {
         Some(("hidden_effect" | "effect_tooltip", "=", Value::Block(_))) => true,
+        Some(("custom_override_tooltip", "=", Value::Block(body))) => {
+            effects::override_effect_tooltip_body(body).is_some()
+        }
         Some(("custom_effect_tooltip", "=", Value::Atom(atom))) => {
             crate::triggers::literal_symbol(atom)
         }
@@ -566,7 +569,7 @@ struct Expansion<'a> {
 impl ScriptedEffectCatalog {
     /// Construct an explicit same-scope expansion, not an original-engine
     /// resolver. Only caller-selected names in effect-list positions expand.
-    /// All branches (including exact same-scope hidden_effect body lists)
+    /// All branches (including exact same-scope hidden_effect and override-tooltip body lists)
     /// are checked statically, including later-skipped ones. Tooltip bodies,
     /// predicates and other block operands,
     /// including unknown scope handlers, remain exact and opaque.
@@ -838,11 +841,50 @@ impl Expansion<'_> {
                         at,
                     });
                 }
-                if let ("hidden_effect", Value::Block(body)) = (key, value) {
+                if let ("hidden_effect" | "custom_override_tooltip", Value::Block(body)) =
+                    (key, value)
+                {
+                    let (start, end) = if key == "custom_override_tooltip" {
+                        effects::override_effect_tooltip_body(body)
+                            .ok_or_else(|| ExpansionError::MalformedControl { at: at.clone() })?
+                    } else {
+                        (0, body.len())
+                    };
                     self.record(&at, &path)?;
                     self.bytes(key.len() + op.len(), &at)?;
                     let mut next = Vec::new();
-                    self.list(body, tree, &at.path, 0, &path, &mut next)?;
+                    // Exact metadata at either boundary is cloned, never
+                    // treated as an effect call even when names collide.
+                    for (index, metadata) in body[..start].iter().enumerate() {
+                        let origin = ExpansionLocation {
+                            tree,
+                            path: child_path(&at.path, index),
+                        };
+                        let output_path = child_path(&path, next.len());
+                        next.push(self.clone_entry(metadata, &origin, &output_path)?);
+                    }
+                    let executable_start = next.len();
+                    self.list(&body[start..end], tree, &at.path, start, &path, &mut next)?;
+                    if key == "custom_override_tooltip" && next.len() == executable_start {
+                        // The original sole effect may expand to empty.
+                        // Do not produce an unsupported metadata-only wrapper.
+                        return Err(ExpansionError::MalformedControl { at });
+                    }
+                    for (index, metadata) in body[end..].iter().enumerate() {
+                        let origin = ExpansionLocation {
+                            tree,
+                            path: child_path(&at.path, end + index),
+                        };
+                        let output_path = child_path(&path, next.len());
+                        next.push(self.clone_entry(metadata, &origin, &output_path)?);
+                    }
+                    if key == "custom_override_tooltip"
+                        && effects::override_effect_tooltip_body(&next).is_none()
+                    {
+                        // A selected expansion may inject a second metadata
+                        // declaration. Never reinterpret it as presentation.
+                        return Err(ExpansionError::MalformedControl { at });
+                    }
                     output.push(Entry::Assign {
                         key: key.into(),
                         op: op.into(),

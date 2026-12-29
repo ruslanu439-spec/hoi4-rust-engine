@@ -275,3 +275,18 @@ The INS CLI explicitly supplies a witnessed integer draw and preserves the actua
 The recurring API merges caller-selected lazy pulse series and individually confirmed events by exact explicit occurrence hour and caller selection ordinal, with a checked finite occurrence limit and bounded advancement. The direct original GER example independently selects the original Finnish event at hour24 before the equal-hour GER pulse, yielding effects 0/2/1/0 at hours0/24/24/48. No actual historical causal link or recurrence rule is inferred.
 
 Opted-in literal-scope guards now read verified literal country/positive state targets and staged/base observations, preserving three-valued AND/OR/NOT and rejecting missing/dynamic/invalid scopes without world copies or leaked dates. The observed factory-pool projection validates caller-assigned capacities against independently observed usable counts; explicit credit remains a separate input, with no inferred rate, efficiency or working factory count.
+
+
+### Recurring calendar CLI
+
+```powershell
+cargo run --release --locked --offline -- '<installation>' --recurring-scenario-calendar examples/original_recurring_cli.txt 1941.6.22 gregorian
+```
+
+This explicit finite plan schedules three selected original GER pulses and one independently confirmed original DEN event. Rows are merged by due hour and full caller row order. The verified example commits four occurrences at hours 0/24/48/48, two primitive effects, no pending series or events, and changes the deliberately supplied GER flag from false to true and DEN flag from true to false. It does not infer a historical relationship, dispatch, or the real game calendar. The CLI reports at most 128 individual receipts plus all per-selection aggregates, and validates the bounded occurrence count before executing the plan.
+
+The caller can explicitly witness integer draws for a particular recurring pulse occurrence (full row ordinal, due hour, source and scope). Each witness is consumed only after a successful local commit; a failed occurrence remains sticky and its witness pending. Ordinary unbound random effects remain unsupported. The isolated selected original INS pulse commits draw 42 and changes its loaded initial variable from -0.1 to -0.09, without generating RNG.
+
+An explicitly bound ROOT now resolves exact scope blocks and predicates in the transactional Rust API. No ROOT identity is inferred, and it remains fixed through nested scopes. An isolated original subject-free block cleared a known DEN flag while the separately selected FRA current scope retained its flag. This is not an original hook dispatch. Exact effect `custom_override_tooltip` executes the same-scope body while preserving validated literal presentation metadata and source paths. An original INS wrapper projects three effects before an unsupported fourth; no partial state is committed by the enclosing transaction.
+
+An observed factory allocation may now be applied in the same checked atomic slice as construction credits. With explicitly synthetic GER capacity (five observed factories, two usable) and credits 140,000/12,000,000, the original raw declared train and infrastructure costs yield two numeric train completions and infrastructure 1 to 3. No rates or original factory availability are inferred; invalid allocations or construction targets roll back the entire slice, budgets included.

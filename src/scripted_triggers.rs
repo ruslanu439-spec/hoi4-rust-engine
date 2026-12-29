@@ -990,7 +990,8 @@ impl ScriptedTriggerCatalog {
     /// Stage trigger-only expansion inside exact supported IF/ELSE_IF limit
     /// members of a fresh owned scripted-effect expansion. Revalidate the
     /// effect-list control shapes even though normal expansion already does.
-    /// Exact hidden_effect lists remain same-scope; tooltip and unknown
+    /// Exact hidden_effect and custom_override_tooltip executable lists remain
+    /// same-scope; presentation-only tooltip and unknown
     /// scope/operand blocks remain untouched. Any failure consumes the
     /// candidate without returning a partially modified AST.
     pub fn expand_effect_limits(
@@ -1061,6 +1062,7 @@ impl LimitPreparation<'_> {
             let kind = match effect_control(entry) {
                 Some("if" | "else_if") => 1,
                 Some("else" | "hidden_effect") => 2,
+                Some("custom_override_tooltip") => 3,
                 _ => continue,
             };
             let path = child(parent, offset + index);
@@ -1073,6 +1075,12 @@ impl LimitPreparation<'_> {
             };
             if kind == 2 {
                 self.list(body, &path, 0)?;
+            } else if kind == 3 {
+                let (start, end) =
+                    crate::effects::override_effect_tooltip_body(body).ok_or_else(|| {
+                        PredicatePrepareError::MalformedControl { path: path.clone() }
+                    })?;
+                self.list(&mut body[start..end], &path, start)?;
             } else {
                 let limit_index = body
                     .iter()

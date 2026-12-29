@@ -291,23 +291,8 @@ impl PulseCatalog {
                     ))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        effects::preview_effect_blocks_with_explicit_integer_draws(&blocks, facts, draws).map_err(
-            |error| {
-                let block = match &error {
-                    IntegerDrawPreviewError::DuplicateDraw { block, .. }
-                    | IntegerDrawPreviewError::MissingDraw { block, .. }
-                    | IntegerDrawPreviewError::UnexpectedDraw { block, .. }
-                    | IntegerDrawPreviewError::WitnessMismatch { block, .. }
-                    | IntegerDrawPreviewError::InvalidShape { block, .. }
-                    | IntegerDrawPreviewError::OutOfRange { block, .. }
-                    | IntegerDrawPreviewError::Halt { block, .. } => *block,
-                };
-                IntegerDrawPulsePreviewError::Draw {
-                    member: d.effect_members.get(block).copied(),
-                    error,
-                }
-            },
-        )
+        effects::preview_effect_blocks_with_explicit_integer_draws(&blocks, facts, draws)
+            .map_err(|error| integer_draw_pulse_error(d, error))
     }
 
     /// Preview with explicit immutable world-global observations; the returned
@@ -455,6 +440,24 @@ pub enum IntegerDrawPulsePreviewError {
         error: IntegerDrawPreviewError,
     },
 }
+fn integer_draw_pulse_error(
+    d: &Declaration,
+    error: IntegerDrawPreviewError,
+) -> IntegerDrawPulsePreviewError {
+    let block = match &error {
+        IntegerDrawPreviewError::DuplicateDraw { block, .. }
+        | IntegerDrawPreviewError::MissingDraw { block, .. }
+        | IntegerDrawPreviewError::UnexpectedDraw { block, .. }
+        | IntegerDrawPreviewError::WitnessMismatch { block, .. }
+        | IntegerDrawPreviewError::InvalidShape { block, .. }
+        | IntegerDrawPreviewError::OutOfRange { block, .. }
+        | IntegerDrawPreviewError::Halt { block, .. } => *block,
+    };
+    IntegerDrawPulsePreviewError::Draw {
+        member: d.effect_members.get(block).copied(),
+        error,
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PreviewError {
     Plan(PlanError),
@@ -574,6 +577,11 @@ pub enum PulseRunIssue {
     MissingScope,
     Calendar(TimingError),
     Preview(PreviewError),
+    IntegerDraw {
+        source: SourceRef,
+        error: IntegerDrawPulsePreviewError,
+    },
+    IntegerDrawModeConflict,
     ScriptedHalt {
         effect: usize,
         member: usize,
@@ -620,6 +628,7 @@ pub enum PulseRunError {
 pub enum ScriptedPulsePrepareError {
     AlreadyStarted,
     AlreadyPrepared,
+    ConflictingIntegerDrawMode,
     NoSelectedEffects,
     TooManyEffectBlocks,
     InvalidSelectedBlock {
@@ -650,6 +659,54 @@ pub enum ScriptedPulsePrepareError {
 }
 
 const MAX_PREPARED_EFFECT_BLOCKS: usize = 1024;
+
+/// Exact caller-supplied draw witnesses for one selected pulse occurrence.
+/// selection is the ordinal in the PulseRunner plan, not the declaration ID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PulseIntegerDrawSelection {
+    pub selection: usize,
+    pub due: GameHour,
+    pub declaration: usize,
+    pub source: SourceRef,
+    pub scope: PulseScope,
+    pub draws: Vec<ExplicitIntegerVariableDraw>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IntegerDrawPrepareError {
+    AlreadyStarted,
+    AlreadyPrepared,
+    ConflictingMode,
+    Bounds,
+    MissingSelection {
+        selection: usize,
+    },
+    WitnessMismatch {
+        selection: usize,
+        due: GameHour,
+    },
+    OutsideSchedule {
+        selection: usize,
+        due: GameHour,
+    },
+    DuplicateOccurrence {
+        selection: usize,
+        due: GameHour,
+    },
+    InvalidDraw {
+        selection: usize,
+        due: GameHour,
+        source: SourceRef,
+        error: IntegerDrawPulsePreviewError,
+    },
+}
+const MAX_DRAW_OCCURRENCES: usize = 4096;
+const MAX_DRAW_WITNESSES: usize = 16384;
+const MAX_DRAW_TEXT_BYTES: usize = 4 * 1024 * 1024;
+#[derive(Debug)]
+struct PreparedIntegerDraw {
+    witness: PulseIntegerDrawSelection,
+    committed: bool,
+}
 
 #[derive(Debug)]
 struct PreparedScriptedPulses {
@@ -730,6 +787,7 @@ pub struct PulseRunner<'a> {
     literal_scope_blocks: bool,
     started: bool,
     prepared_scripted: Option<PreparedScriptedPulses>,
+    prepared_integer_draws: Option<BTreeMap<(usize, GameHour), PreparedIntegerDraw>>,
 }
 impl<'a> PulseRunner<'a> {
     pub fn new(
@@ -746,6 +804,7 @@ impl<'a> PulseRunner<'a> {
             literal_scope_blocks: false,
             started: false,
             prepared_scripted: None,
+            prepared_integer_draws: None,
         })
     }
     /// Fix an explicit civil epoch/leap policy for this runner. Dates already
@@ -777,6 +836,199 @@ impl<'a> PulseRunner<'a> {
     pub fn with_literal_scope_blocks(mut self) -> Self {
         self.literal_scope_blocks = true;
         self
+    }
+
+    /// Before the first advance, validate exact original direct draw source
+    /// witnesses for selected occurrence hours. Nothing runs during preparation.
+    /// Draw mode is local only; scripted and literal-routed modes cannot mix.
+    /// Omitted occurrences retain the ordinary unsupported-random behavior.
+    pub fn prepare_integer_draws(
+        &mut self,
+        selections: Vec<PulseIntegerDrawSelection>,
+    ) -> Result<(), IntegerDrawPrepareError> {
+        use IntegerDrawPrepareError::*;
+        if self.started {
+            return Err(AlreadyStarted);
+        }
+        if self.prepared_integer_draws.is_some() {
+            return Err(AlreadyPrepared);
+        }
+        if self.prepared_scripted.is_some() || self.literal_scope_blocks {
+            return Err(ConflictingMode);
+        }
+        if selections.is_empty() || selections.len() > MAX_DRAW_OCCURRENCES {
+            return Err(Bounds);
+        }
+        let mut prepared = BTreeMap::new();
+        let mut count = 0usize;
+        let mut bytes = 0usize;
+        for witness in selections {
+            let selection = witness.selection;
+            let due = witness.due;
+            let selected = self
+                .plan
+                .pending
+                .iter()
+                .find(|(key, _)| key.1 == selection)
+                .map(|(_, s)| s)
+                .ok_or(MissingSelection { selection })?;
+            let d = self
+                .plan
+                .catalog
+                .declarations
+                .get(selected.declaration)
+                .ok_or(WitnessMismatch { selection, due })?;
+            if selected.declaration != witness.declaration
+                || selected.scope != witness.scope
+                || d.source != witness.source
+            {
+                return Err(WitnessMismatch { selection, due });
+            }
+            let contains = match selected.schedule {
+                Schedule::Once(at) => due == at,
+                Schedule::Repeat {
+                    first,
+                    interval_hours,
+                    last,
+                } => due >= first && due <= last && (due.0 - first.0) % interval_hours == 0,
+            };
+            if !contains {
+                return Err(OutsideSchedule { selection, due });
+            }
+            if prepared.contains_key(&(selection, due)) {
+                return Err(DuplicateOccurrence { selection, due });
+            }
+            count = count.saturating_add(witness.draws.len());
+            if witness.draws.is_empty() || count > MAX_DRAW_WITNESSES {
+                return Err(Bounds);
+            }
+            for draw in &witness.draws {
+                bytes = bytes.saturating_add(draw.variable.len());
+                if bytes > MAX_DRAW_TEXT_BYTES {
+                    return Err(Bounds);
+                }
+            }
+            let invalid = |error| InvalidDraw {
+                selection,
+                due,
+                source: witness.source.clone(),
+                error,
+            };
+            let blocks = (0..d.effect_members.len())
+                .map(|effect| {
+                    self.plan
+                        .catalog
+                        .effect_entries(witness.declaration, effect)
+                        .ok_or_else(|| {
+                            invalid(IntegerDrawPulsePreviewError::Plan(
+                                PlanError::UnverifiedShape,
+                            ))
+                        })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            effects::validate_explicit_integer_draws(&blocks, &witness.draws)
+                .map_err(|error| invalid(integer_draw_pulse_error(d, error)))?;
+            prepared.insert(
+                (selection, due),
+                PreparedIntegerDraw {
+                    witness,
+                    committed: false,
+                },
+            );
+        }
+        self.prepared_integer_draws = Some(prepared);
+        Ok(())
+    }
+
+    pub fn pending_integer_draw_occurrences(&self) -> usize {
+        self.prepared_integer_draws
+            .as_ref()
+            .map_or(0, |m| m.values().filter(|p| !p.committed).count())
+    }
+    /// Exact source-order draw witnesses consumed by a successful occurrence.
+    /// Failed or unexecuted witnesses remain pending; ordinary receipts stay
+    /// unchanged for callers not using this opt-in path.
+    pub fn committed_integer_draws(
+        &self,
+        selection: usize,
+        due: GameHour,
+    ) -> Option<&[ExplicitIntegerVariableDraw]> {
+        let p = self
+            .prepared_integer_draws
+            .as_ref()?
+            .get(&(selection, due))?;
+        p.committed.then_some(p.witness.draws.as_slice())
+    }
+
+    fn execute_prepared_integer_draw(
+        &mut self,
+        occurrence: &Occurrence,
+    ) -> Result<(usize, usize), PulseRunIssue> {
+        let p = self
+            .prepared_integer_draws
+            .as_mut()
+            .and_then(|m| m.get_mut(&(occurrence.selection, occurrence.due)))
+            .ok_or(PulseRunIssue::IntegerDrawModeConflict)?;
+        let w = &p.witness;
+        let source = w.source.clone();
+        let error = |error| PulseRunIssue::IntegerDraw {
+            source: source.clone(),
+            error,
+        };
+        // The immutable indexed catalog/plan have already been validated.
+        // Recheck the exact occurrence witness before any mutation.
+        if p.committed
+            || w.declaration != occurrence.declaration
+            || w.scope != occurrence.scope
+            || self
+                .plan
+                .catalog
+                .declarations
+                .get(occurrence.declaration)
+                .is_none_or(|d| d.source != source)
+        {
+            return Err(error(IntegerDrawPulsePreviewError::Plan(
+                PlanError::UnverifiedShape,
+            )));
+        }
+        let date = self
+            .calendar
+            .as_ref()
+            .map(|cal| ClockLabel::from_hour(occurrence.due, cal).map(|clock| clock.date))
+            .transpose()
+            .map_err(PulseRunIssue::Calendar)?;
+        let facts = match &occurrence.scope {
+            PulseScope::Country(tag) => self.world.countries.get_mut(tag),
+            PulseScope::State(id) => self.world.states.get_mut(id),
+        }
+        .ok_or(PulseRunIssue::MissingScope)?;
+        let mut dated;
+        let input = if let Some(date) = date {
+            dated = facts.clone();
+            dated.triggers.observed_date = Some(date);
+            &dated
+        } else {
+            &*facts
+        };
+        let mut preview = self
+            .plan
+            .catalog
+            .preview_with_explicit_integer_draws(
+                occurrence.declaration,
+                &occurrence.scope,
+                input,
+                &w.draws,
+            )
+            .map_err(error)?;
+        if date.is_some() {
+            preview.projected.triggers.observed_date = None;
+        }
+        // The preview returns witnesses in source order. Replace the
+        // caller-order list only now, when both scope and draw commit.
+        *facts = preview.projected;
+        p.witness.draws = preview.draws;
+        p.committed = true;
+        Ok((preview.applied, preview.selected_branches))
     }
 
     /// Explicitly prepare selected literal scripted-effect bindings before any
@@ -819,6 +1071,9 @@ impl<'a> PulseRunner<'a> {
         }
         if self.prepared_scripted.is_some() {
             return Err(ScriptedPulsePrepareError::AlreadyPrepared);
+        }
+        if self.prepared_integer_draws.is_some() {
+            return Err(ScriptedPulsePrepareError::ConflictingIntegerDrawMode);
         }
         let declaration_ids: BTreeSet<_> = self
             .plan
@@ -1232,6 +1487,35 @@ impl<'a> PulseRunner<'a> {
                 break;
             };
             self.now = occurrence.due;
+            if self.prepared_integer_draws.is_some()
+                && (self.literal_scope_blocks || self.prepared_scripted.is_some())
+            {
+                let failure = PulseFailure {
+                    occurrence,
+                    issue: PulseRunIssue::IntegerDrawModeConflict,
+                };
+                self.failure = Some(failure.clone());
+                return Err(PulseRunError::Halted { failure, receipts });
+            }
+            if self
+                .prepared_integer_draws
+                .as_ref()
+                .is_some_and(|m| m.contains_key(&(occurrence.selection, occurrence.due)))
+            {
+                match self.execute_prepared_integer_draw(&occurrence) {
+                    Ok((applied, selected_branches)) => receipts.push(PulseReceipt {
+                        occurrence,
+                        applied,
+                        selected_branches,
+                    }),
+                    Err(issue) => {
+                        let failure = PulseFailure { occurrence, issue };
+                        self.failure = Some(failure.clone());
+                        return Err(PulseRunError::Halted { failure, receipts });
+                    }
+                }
+                continue;
+            }
             if self.prepared_scripted.is_some() {
                 match self.execute_prepared_scripted_occurrence(&occurrence) {
                     Ok((applied, selected_branches)) => receipts.push(PulseReceipt {
@@ -2383,6 +2667,76 @@ impl<'p, 'e> RecurringScenarioRunner<'p, 'e> {
             trigger_mapping,
             limits,
         )
+    }
+    /// Draw witness selection ordinals refer to the full recurring scenario
+    /// caller list. Event rows are not eligible pulse draw sources.
+    pub fn prepare_integer_draws(
+        &mut self,
+        mut selections: Vec<PulseIntegerDrawSelection>,
+    ) -> Result<(), IntegerDrawPrepareError> {
+        for witness in &mut selections {
+            let selection = witness.selection;
+            witness.selection = self
+                .pulse_ordinals
+                .binary_search(&selection)
+                .map_err(|_| IntegerDrawPrepareError::MissingSelection { selection })?;
+        }
+        self.runner
+            .prepare_integer_draws(selections)
+            .map_err(|error| {
+                // Translate native pulse-only error ordinals to the full caller
+                // selection list used by this wrapper and its receipts.
+                let full =
+                    |ordinal: usize| self.pulse_ordinals.get(ordinal).copied().unwrap_or(ordinal);
+                match error {
+                    IntegerDrawPrepareError::MissingSelection { selection } => {
+                        IntegerDrawPrepareError::MissingSelection {
+                            selection: full(selection),
+                        }
+                    }
+                    IntegerDrawPrepareError::WitnessMismatch { selection, due } => {
+                        IntegerDrawPrepareError::WitnessMismatch {
+                            selection: full(selection),
+                            due,
+                        }
+                    }
+                    IntegerDrawPrepareError::OutsideSchedule { selection, due } => {
+                        IntegerDrawPrepareError::OutsideSchedule {
+                            selection: full(selection),
+                            due,
+                        }
+                    }
+                    IntegerDrawPrepareError::DuplicateOccurrence { selection, due } => {
+                        IntegerDrawPrepareError::DuplicateOccurrence {
+                            selection: full(selection),
+                            due,
+                        }
+                    }
+                    IntegerDrawPrepareError::InvalidDraw {
+                        selection,
+                        due,
+                        source,
+                        error,
+                    } => IntegerDrawPrepareError::InvalidDraw {
+                        selection: full(selection),
+                        due,
+                        source,
+                        error,
+                    },
+                    error => error,
+                }
+            })
+    }
+    pub fn pending_integer_draw_occurrences(&self) -> usize {
+        self.runner.pending_integer_draw_occurrences()
+    }
+    pub fn committed_integer_draws(
+        &self,
+        selection: usize,
+        due: GameHour,
+    ) -> Option<&[ExplicitIntegerVariableDraw]> {
+        let ordinal = self.pulse_ordinals.binary_search(&selection).ok()?;
+        self.runner.committed_integer_draws(ordinal, due)
     }
     pub fn scripted_effect_usage(&self) -> Option<ExpansionUsage> {
         self.runner.scripted_effect_usage()

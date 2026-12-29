@@ -2446,6 +2446,7 @@ pub enum ObservedEconomyError {
         requested_milli: u64,
     },
     Production(ProductionBookError),
+    Factory(FactoryAllocationError),
     Construction(ConstructionError),
 }
 
@@ -2528,19 +2529,11 @@ impl ObservedEconomyBook {
         production_allocations: &[LineCredit<'_>],
         construction_allocations: &[LineCredit<'_>],
     ) -> Result<ObservedEconomySliceReceipt, ObservedEconomyError> {
-        let equipment_budget_before_milli = self.available_equipment_budget_milli;
-        let equipment_budget_used_milli = production_allocations
-            .iter()
-            .try_fold(0u64, |total, allocation| {
-                total.checked_add(allocation.credit_milli)
-            })
-            .ok_or(ObservedEconomyError::EquipmentBudgetOverflow)?;
-        let remaining_equipment_budget_milli = equipment_budget_before_milli
-            .checked_sub(equipment_budget_used_milli)
-            .ok_or(ObservedEconomyError::InsufficientEquipmentBudget {
-                available_milli: equipment_budget_before_milli,
-                requested_milli: equipment_budget_used_milli,
-            })?;
+        let EquipmentCreditBudgetPlan {
+            before: equipment_budget_before_milli,
+            used: equipment_budget_used_milli,
+            remaining: remaining_equipment_budget_milli,
+        } = self.prepare_equipment_credit_budget(production_allocations)?;
 
         let production_draft = self
             .production
@@ -3605,6 +3598,22 @@ impl ProductionBook {
         allocations: &[LineFactoryAllocation<'_>],
         credits: &[LineCredit<'_>],
     ) -> Result<FactoryCreditSliceReceipt, FactoryAllocationError> {
+        let prepared = self.prepare_observed_factory_credit_slice(
+            end_hour,
+            observed_pools,
+            allocations,
+            credits,
+        )?;
+        Ok(self.commit_observed_factory_credit_slice(prepared))
+    }
+
+    fn prepare_observed_factory_credit_slice(
+        &self,
+        end_hour: u64,
+        observed_pools: &[ObservedFactoryPool],
+        allocations: &[LineFactoryAllocation<'_>],
+        credits: &[LineCredit<'_>],
+    ) -> Result<PreparedFactoryCreditSlice, FactoryAllocationError> {
         use FactoryAllocationError::*;
         let mut pools = BTreeMap::new();
         for observed in observed_pools {
@@ -3674,11 +3683,127 @@ impl ProductionBook {
             }
             usage.credit_milli = receipt.credit_milli;
         }
-        let production = self.commit_slice(prepared);
-        Ok(FactoryCreditSliceReceipt {
+        Ok(PreparedFactoryCreditSlice {
             pools,
             lines,
-            production,
+            production: prepared,
+        })
+    }
+
+    /// Only commits a draft prepared on this same unmodified book.
+    fn commit_observed_factory_credit_slice(
+        &mut self,
+        prepared: PreparedFactoryCreditSlice,
+    ) -> FactoryCreditSliceReceipt {
+        FactoryCreditSliceReceipt {
+            pools: prepared.pools,
+            lines: prepared.lines,
+            production: self.commit_slice(prepared.production),
+        }
+    }
+}
+
+/// Private immutable factory+production draft; no stock, clocks or count
+/// observations change until its owning book explicitly commits.
+struct PreparedFactoryCreditSlice {
+    pools: BTreeMap<FactoryPoolKey, FactoryPoolUsage>,
+    lines: BTreeMap<String, LineFactoryUsage>,
+    production: PreparedProductionSlice,
+}
+
+struct EquipmentCreditBudgetPlan {
+    before: u64,
+    used: u64,
+    remaining: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ObservedEconomyFactorySliceReceipt {
+    pub start_hour: u64,
+    pub end_hour: u64,
+    pub equipment_budget_before_milli: u64,
+    pub equipment_budget_used_milli: u64,
+    pub remaining_equipment_budget_milli: u64,
+    pub factory: FactoryCreditSliceReceipt,
+    pub construction: ConstructionSliceReceipt,
+}
+
+impl ObservedEconomyBook {
+    fn prepare_equipment_credit_budget(
+        &self,
+        production_allocations: &[LineCredit<'_>],
+    ) -> Result<EquipmentCreditBudgetPlan, ObservedEconomyError> {
+        let before = self.available_equipment_budget_milli;
+        let used = production_allocations
+            .iter()
+            .try_fold(0u64, |total, allocation| {
+                total.checked_add(allocation.credit_milli)
+            })
+            .ok_or(ObservedEconomyError::EquipmentBudgetOverflow)?;
+        let remaining =
+            before
+                .checked_sub(used)
+                .ok_or(ObservedEconomyError::InsufficientEquipmentBudget {
+                    available_milli: before,
+                    requested_milli: used,
+                })?;
+        Ok(EquipmentCreditBudgetPlan {
+            before,
+            used,
+            remaining,
+        })
+    }
+
+    /// Advance both scenario books and separate explicit equipment/construction
+    /// budgets as one transaction after additionally validating the caller's
+    /// observed usable factory pools and exact line assignments. All three
+    /// drafts are validated without mutation before either book commits.
+    ///
+    /// Pools are observations for this slice, not durable state. Caller
+    /// credits remain independent of time, assigned count, efficiency and
+    /// actual factory work; no game output or category selection is inferred.
+    /// No consumption/reservation of manpower or stock beyond explicit
+    /// arithmetic production follows from factory assignment.
+    pub fn apply_observed_factory_credit_slice(
+        &mut self,
+        end_hour: u64,
+        observed_pools: &[ObservedFactoryPool],
+        factory_allocations: &[LineFactoryAllocation<'_>],
+        production_credits: &[LineCredit<'_>],
+        construction_credits: &[LineCredit<'_>],
+    ) -> Result<ObservedEconomyFactorySliceReceipt, ObservedEconomyError> {
+        let EquipmentCreditBudgetPlan {
+            before: equipment_budget_before_milli,
+            used: equipment_budget_used_milli,
+            remaining: remaining_equipment_budget_milli,
+        } = self.prepare_equipment_credit_budget(production_credits)?;
+        let factory_draft = self
+            .production
+            .prepare_observed_factory_credit_slice(
+                end_hour,
+                observed_pools,
+                factory_allocations,
+                production_credits,
+            )
+            .map_err(ObservedEconomyError::Factory)?;
+        let construction_draft = self
+            .construction
+            .prepare_slice(end_hour, construction_credits)
+            .map_err(ObservedEconomyError::Construction)?;
+        let start_hour = self.last_hour();
+        let factory = self
+            .production
+            .commit_observed_factory_credit_slice(factory_draft);
+        let construction = self.construction.commit_slice(construction_draft);
+        self.available_equipment_budget_milli = remaining_equipment_budget_milli;
+        Ok(ObservedEconomyFactorySliceReceipt {
+            start_hour,
+            end_hour,
+            equipment_budget_before_milli,
+            equipment_budget_used_milli,
+            remaining_equipment_budget_milli,
+            factory,
+            construction,
         })
     }
 }

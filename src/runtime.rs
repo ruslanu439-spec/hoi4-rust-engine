@@ -38,6 +38,29 @@ pub enum RuntimeAction<'a> {
     State(u32, &'a [Entry]),
 }
 
+/// A caller-bound exact ROOT identity. It is not inferred from the current
+/// action, a runtime calendar, history, or the name of an event hook.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiteralRootBinding<'a> {
+    Country(&'a str),
+    State(u32),
+}
+impl<'a> LiteralRootBinding<'a> {
+    fn action(self, body: &'a [Entry]) -> RuntimeAction<'a> {
+        match self {
+            Self::Country(tag) => RuntimeAction::Country(tag, body),
+            Self::State(id) => RuntimeAction::State(id, body),
+        }
+    }
+}
+
+/// One explicitly selected current action with a separately bound ROOT.
+/// The binding is fixed throughout that block and is never inferred.
+#[derive(Debug, Clone, Copy)]
+pub struct RootBoundAction<'a> {
+    pub current: RuntimeAction<'a>,
+    pub root: LiteralRootBinding<'a>,
+}
 #[derive(Debug)]
 pub enum RuntimeBatchError<'a> {
     MissingCountry {
@@ -117,6 +140,26 @@ fn literal_scope_entry(entry: &Entry) -> Option<Result<RuntimeAction<'_>, HaltRe
     })
 }
 
+/// Recognize exact ROOT block routing only when this block has an explicit
+/// binding. The legacy path does not even recognize ROOT as a literal scope.
+fn bound_literal_scope_entry<'a>(
+    entry: &'a Entry,
+    root: Option<LiteralRootBinding<'a>>,
+) -> Option<Result<RuntimeAction<'a>, HaltReason>> {
+    if let Some(root) = root
+        && let Entry::Assign { key, op, value } = entry
+        && key == "ROOT"
+    {
+        if op != "=" {
+            return Some(Err(HaltReason::InvalidShape));
+        }
+        let Value::Block(body) = value else {
+            return Some(Err(HaltReason::InvalidShape));
+        };
+        return Some(Ok(root.action(body)));
+    }
+    literal_scope_entry(entry)
+}
 /// Scope and branch transitions both consume depth. No dynamic scope frame or
 /// collection iteration is supported by this explicit transaction.
 const MAX_LITERAL_SCOPE_DEPTH: usize = 64;
@@ -136,17 +179,18 @@ fn literal_scope_error(
     }
 }
 
-struct LiteralScopeDraft<'w> {
+struct LiteralScopeDraft<'w, 'r> {
     base: &'w RuntimeWorld,
     countries: BTreeMap<String, RuntimeFacts>,
     states: BTreeMap<u32, RuntimeFacts>,
     staged_globals: BTreeMap<String, bool>,
     directional_writes: BTreeMap<(String, ObservedRelationKind, String), bool>,
     occurrence_date: Option<DateLabel>,
+    root_binding: Option<LiteralRootBinding<'r>>,
 }
 
-impl LiteralScopeDraft<'_> {
-    fn new(base: &RuntimeWorld, occurrence_date: Option<DateLabel>) -> LiteralScopeDraft<'_> {
+impl<'w, 'r> LiteralScopeDraft<'w, 'r> {
+    fn new(base: &'w RuntimeWorld, occurrence_date: Option<DateLabel>) -> Self {
         LiteralScopeDraft {
             base,
             countries: BTreeMap::new(),
@@ -154,6 +198,7 @@ impl LiteralScopeDraft<'_> {
             staged_globals: BTreeMap::new(),
             directional_writes: BTreeMap::new(),
             occurrence_date,
+            root_binding: None,
         }
     }
 
@@ -285,7 +330,7 @@ impl LiteralScopeDraft<'_> {
                 }
                 _ => {}
             }
-            if let Some(target) = literal_scope_entry(entry) {
+            if let Some(target) = bound_literal_scope_entry(entry, self.root_binding) {
                 let Ok(target) = target else {
                     return Truth::Unknown;
                 };
@@ -321,7 +366,7 @@ impl LiteralScopeDraft<'_> {
         }
         // All other leaves/structured predicates retain the established
         // scope-local and staged world-global evaluator. In particular,
-        // dynamic ROOT/FROM/PREV/THIS and iterator wrappers remain Unknown.
+        // unbound ROOT, FROM/PREV/THIS and iterator wrappers remain Unknown.
         evaluate_with_runtime_flag_view(
             std::slice::from_ref(entry),
             &facts.triggers,
@@ -463,7 +508,9 @@ impl LiteralScopeDraft<'_> {
                 continue;
             }
 
-            if allow_literal && let Some(target) = literal_scope_entry(entry) {
+            if allow_literal
+                && let Some(target) = bound_literal_scope_entry(entry, self.root_binding)
+            {
                 if parent.len() >= MAX_LITERAL_SCOPE_DEPTH {
                     return Err(literal_scope_error(
                         block,
@@ -723,15 +770,54 @@ impl RuntimeWorld {
         self.execute_literal_scoped_batch_at_date(blocks, None)
     }
 
+    /// Explicit caller-bound ROOT blocks, not an event/hook frame resolver.
+    /// Each action has one immutable binding, independently validated before
+    /// its block executes. Exact ROOT = { ... } predicates and admitted
+    /// effect-list scope blocks can use it. ROOT atoms, FROM/PREV/THIS,
+    /// collections, and automatic ROOT inference remain unsupported.
+    pub fn execute_literal_scoped_batch_with_root(
+        &mut self,
+        blocks: &[RootBoundAction<'_>],
+    ) -> Result<Vec<LiteralScopeReceipt>, LiteralScopeError> {
+        self.execute_literal_scoped_batch_with_bindings(
+            blocks.iter().map(|b| (b.current, Some(b.root))),
+            None,
+        )
+    }
+
     pub(crate) fn execute_literal_scoped_batch_at_date<'a>(
         &mut self,
         blocks: &[RuntimeAction<'a>],
         occurrence_date: Option<DateLabel>,
     ) -> Result<Vec<LiteralScopeReceipt>, LiteralScopeError> {
+        self.execute_literal_scoped_batch_with_bindings(
+            blocks.iter().copied().map(|current| (current, None)),
+            occurrence_date,
+        )
+    }
+
+    fn execute_literal_scoped_batch_with_bindings<'a>(
+        &mut self,
+        blocks: impl ExactSizeIterator<Item = (RuntimeAction<'a>, Option<LiteralRootBinding<'a>>)>,
+        occurrence_date: Option<DateLabel>,
+    ) -> Result<Vec<LiteralScopeReceipt>, LiteralScopeError> {
         let (receipts, countries, states, staged_globals) = {
             let mut draft = LiteralScopeDraft::new(self, occurrence_date);
             let mut receipts = Vec::with_capacity(blocks.len());
-            for (block, root) in blocks.iter().copied().enumerate() {
+            for (block, (root, binding)) in blocks.enumerate() {
+                // Validate the caller's binding even when the body does not
+                // mention ROOT. No clone is needed for that validation.
+                if let Some(binding) = binding {
+                    draft
+                        .base
+                        .validate_literal_scope(binding.action(&[]), occurrence_date)
+                        .map_err(|reason| LiteralScopeError {
+                            block,
+                            path: Vec::new(),
+                            reason,
+                        })?;
+                }
+                draft.root_binding = binding;
                 draft.ensure(root).map_err(|reason| LiteralScopeError {
                     block,
                     path: Vec::new(),
@@ -1361,5 +1447,60 @@ mod directional_calendar_tests {
             Some(DateLabel::new(1935, 1, 1))
         );
         assert_eq!(world.countries["GER"].triggers.observed_date, None);
+    }
+}
+
+#[cfg(test)]
+mod explicit_root_calendar_tests {
+    use super::*;
+    use crate::script::parse;
+
+    #[test]
+    fn explicit_root_calendar_validates_binding_before_body_and_never_leaks_date() {
+        let mut world = RuntimeWorld::default();
+        for tag in ["GER", "DEN"] {
+            world.insert_country(tag, &CountrySnapshot::default());
+        }
+        world
+            .countries
+            .get_mut("DEN")
+            .unwrap()
+            .triggers
+            .observed_date = Some(DateLabel::new(1935, 1, 1));
+        let body=parse("set_global_flag=before if={limit={ROOT={date>1936.1.1}} ROOT={set_country_flag=seen}} ").unwrap();
+        let action = (
+            RuntimeAction::Country("GER", &body),
+            Some(LiteralRootBinding::Country("DEN")),
+        );
+        let date = Some(DateLabel::new(1936, 1, 2));
+        let e = world
+            .execute_literal_scoped_batch_with_bindings(std::iter::once(action), date)
+            .unwrap_err();
+        assert_eq!(
+            (e.block, e.path, e.reason),
+            (0, vec![], HaltReason::InvalidShape)
+        );
+        assert!(world.global_flags.is_empty());
+        assert!(world.countries["DEN"].triggers.country.flags.is_empty());
+        world
+            .countries
+            .get_mut("DEN")
+            .unwrap()
+            .triggers
+            .observed_date = None;
+        let r = world
+            .execute_literal_scoped_batch_with_bindings(std::iter::once(action), date)
+            .unwrap();
+        assert_eq!((r[0].applied, r[0].selected_branches), (2, 1));
+        assert_eq!(
+            world.countries["DEN"].triggers.country.flags.get("seen"),
+            Some(&true)
+        );
+        assert!(
+            world
+                .countries
+                .values()
+                .all(|f| f.triggers.observed_date.is_none())
+        );
     }
 }

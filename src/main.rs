@@ -5,6 +5,7 @@ const EVENT_CLI_USAGE: &str = "Usage: hoi4-data-engine <installation> --event-li
 const SCENARIO_CLI_USAGE: &str = "Usage: hoi4-data-engine <installation> --scenario-calendar <plan.txt> <epoch YYYY.M.D> <gregorian|noleap>\nFinite ordered rows: pulse DECLARATION TAG HOUR; event CALL TAG SCHEDULED_HOUR DUE_HOUR confirmed OPTION; focus_complete ID TAG HOUR confirmed; research_complete ID TAG HOUR time_confirmed slot_confirmed tree_confirmed root_selected|root_unbound. Focus confirmation means normal selected tree/time/cost paid, not bypassed; research confirmations are explicit elapsed time, eligible slot and chosen tree, not simulated. Known incomplete facts required. OPTION is explicit zero-based ordinal or none for no-option event. Due hours nondecreasing, equal-hour file order. Same observation and optional routing/scripted-binding headers as pulse plans (bindings/routing affect pulses only). Limits: 1 MiB, 4096 rows, 4096 observations including <=64 DLC, 1024 combined bindings. No random draws, inferred dispatch, or auto choices. Failed row rolls back; prior successful rows retained in memory.";
 const AI_OBSERVE_USAGE: &str = "Usage: hoi4-data-engine <installation> --ai-observe <plan|strategy|focus> <exact filename.txt> <id> <TAG> <history epoch YYYY.M.D> [--observations FILE]\nObservations file: common event-observation directives for selected TAG, plus country_original_tag TAG ORIGINAL_TAG, historical_focus yes|no and game_rule RULE OPTION. Explicit caller facts only; no settings or original identity inferred. Exact UTF-8 source <=16 MiB; max 1 MiB observation file/4096 directives/128 rules/64 DLC, up to 64 ordered focus rows shown with omitted count. Read-only; no assignment, ranking or selection.";
 const PULSE_DRAW_USAGE: &str = "Usage: hoi4-data-engine <installation> --pulse-preview-draw INDEX TAG EPOCH DRAWS.txt [--observations FILE]\nDraw rows: draw BLOCK ENTRY VARIABLE MIN MAX VALUE (zero-based effect block/entry; exact signed integer witness, min inclusive/max exclusive). Max 1 MiB/64 draw witnesses. Optional existing selected-country observation file excludes global_flag: this preview is local-only, no world globals. History epoch only; no clock advancement. All selected declaration blocks must complete. Read-only projected named or changed local variables only; no RNG, automatic dispatch or world mutation.";
+const RECURRING_SCENARIO_USAGE: &str = "Usage: hoi4-data-engine <installation> --recurring-scenario-calendar PLAN EPOCH gregorian|noleap\nRows: pulse_series INDEX TAG FIRST INTERVAL LAST (zero interval only when FIRST==LAST; positive recurrence only for supported daily/weekly hooks); event CALL TAG SCHEDULED DUE confirmed OPTION (zero-based ordinal or none). Rows need not be chronological: due hour then full caller row ordinal. Same strict observation/routing/script-binding headers as pulse plans, routing/bindings pulse-only. Max 1 MiB, 4096 selections, 1000000 occurrences including events; bounded 128 receipt batches and first 128 detailed receipts, aggregate all rows. No auto dispatch or inferred recurrence; failed row rolls back.";
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
     let Some(arg) = args.next() else {
@@ -16,9 +17,23 @@ fn main() -> ExitCode {
         eprintln!("{SCENARIO_CLI_USAGE}");
         eprintln!("{AI_OBSERVE_USAGE}");
         eprintln!("{PULSE_DRAW_USAGE}");
+        eprintln!("{RECURRING_SCENARIO_USAGE}");
         return ExitCode::from(2);
     };
     let flags: Vec<_> = args.collect();
+    if flags.iter().any(|a| a == "--recurring-scenario-calendar") {
+        if flags.len() != 4 || flags[0] != "--recurring-scenario-calendar" {
+            eprintln!("{RECURRING_SCENARIO_USAGE}");
+            return ExitCode::from(2);
+        }
+        match run_recurring_scenario_cli(std::path::Path::new(&arg), &flags) {
+            Ok(()) => return ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("Recurring scenario CLI failed: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     if flags.iter().any(|a| a == "--pulse-preview-draw") {
         if flags.first().is_none_or(|a| a != "--pulse-preview-draw")
             || !(flags.len() == 5 || (flags.len() == 7 && flags[5] == "--observations"))
@@ -1195,9 +1210,21 @@ struct ScenarioPlanRow {
     tag: String,
     step: hoi4_data_engine::on_actions::GovernanceStep,
 }
+struct RecurringPlanRow {
+    line: usize,
+    tag: String,
+    selection: hoi4_data_engine::on_actions::RecurringScenarioSelection,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PlanMode {
+    Pulse,
+    Scenario,
+    Recurring,
+}
 struct PulsePlanInput {
     rows: Vec<PulsePlanRow>,
     scenario_rows: Vec<ScenarioPlanRow>,
+    recurring_rows: Vec<RecurringPlanRow>,
     observations: Vec<PulseObservationRow>,
     literal_routing: bool,
     scripted_bindings: Vec<PulseScriptedBinding>,
@@ -1476,7 +1503,7 @@ fn parse_pulse_observation(
 fn read_pulse_plan(
     path: &std::path::Path,
     calendar: &hoi4_data_engine::scheduler::CivilCalendar,
-    scenario: bool,
+    mode: PlanMode,
 ) -> Result<PulsePlanInput, String> {
     use hoi4_data_engine::{
         on_actions::{PulseScope, Schedule, Selection},
@@ -1495,6 +1522,7 @@ fn read_pulse_plan(
     let source = std::str::from_utf8(&bytes).map_err(|e| format!("invalid UTF-8 plan: {e}"))?;
     let mut rows = Vec::new();
     let mut scenario_rows = Vec::<ScenarioPlanRow>::new();
+    let mut recurring_rows = Vec::<RecurringPlanRow>::new();
     let mut observations: Vec<PulseObservationRow> = Vec::new();
     let mut literal_routing = false;
     let mut scripted_bindings = Vec::<PulseScriptedBinding>::new();
@@ -1519,6 +1547,7 @@ fn read_pulse_plan(
             if !observations.is_empty()
                 || !rows.is_empty()
                 || !scenario_rows.is_empty()
+                || !recurring_rows.is_empty()
                 || !scripted_bindings.is_empty()
                 || !scripted_trigger_bindings.is_empty()
             {
@@ -1533,7 +1562,11 @@ fn read_pulse_plan(
             continue;
         }
         if let Some(&directive @ ("scripted_effect" | "scripted_trigger")) = fields.first() {
-            if !rows.is_empty() || !scenario_rows.is_empty() || !observations.is_empty() {
+            if !rows.is_empty()
+                || !scenario_rows.is_empty()
+                || !recurring_rows.is_empty()
+                || !observations.is_empty()
+            {
                 return Err(fail(&format!(
                     "{directive} mappings must precede observations and selections"
                 )));
@@ -1572,7 +1605,7 @@ fn read_pulse_plan(
             continue;
         }
         if let Some(value) = parse_pulse_observation(line, &fields) {
-            if !rows.is_empty() || !scenario_rows.is_empty() {
+            if !rows.is_empty() || !scenario_rows.is_empty() || !recurring_rows.is_empty() {
                 return Err(fail("observation directives must precede selections"));
             }
             if observations.len() >= PULSE_PLAN_MAX_OBSERVATIONS {
@@ -1615,15 +1648,18 @@ fn read_pulse_plan(
                 .parse()
                 .map_err(|_| fail(&format!("invalid or overflowing {name}")))
         };
-        if scenario {
+        if mode != PlanMode::Pulse {
             use hoi4_data_engine::{
                 event_runtime::{EventScope, ExplicitEventOccurrence},
                 focus_rules::FocusProgress,
-                on_actions::{GovernanceStep, MAX_SCENARIO_STEPS, ScenarioStep},
+                on_actions::{
+                    GovernanceStep, MAX_RECURRING_SCENARIO_OCCURRENCES, MAX_SCENARIO_STEPS,
+                    RecurringScenarioSelection, ScenarioStep,
+                },
                 tech_rules::ResearchCompletionConfirmation,
                 triggers::Truth,
             };
-            if scenario_rows.len() >= MAX_SCENARIO_STEPS {
+            if scenario_rows.len() + recurring_rows.len() >= MAX_SCENARIO_STEPS {
                 return Err(fail("scenario row count exceeds 4096"));
             }
             let tag = |token: &str| -> Result<String, String> {
@@ -1645,6 +1681,97 @@ fn read_pulse_plan(
                 })?;
                 Ok(hour)
             };
+            let parse_event =
+                |call: &str,
+                 country: &str,
+                 start: &str,
+                 due: &str,
+                 option: &str|
+                 -> Result<(String, GameHour, ExplicitEventOccurrence), String> {
+                    let tag = tag(country)?;
+                    let scheduled_at = hour(start, "scheduled hour")?;
+                    let at = hour(due, "due hour")?;
+                    if at < scheduled_at {
+                        return Err(fail("due hour precedes scheduled hour"));
+                    }
+                    let option = if option == "none" {
+                        None
+                    } else {
+                        Some(index(option, "option ordinal")?)
+                    };
+                    let request = ExplicitEventOccurrence {
+                        call_index: index(call, "call index")?,
+                        scope: EventScope::Country(tag.clone()),
+                        scheduled_at,
+                        caller_reached: Truth::True,
+                        draws: None,
+                        option,
+                    };
+                    Ok((tag, at, request))
+                };
+            if mode == PlanMode::Recurring {
+                let (tag, selection, count) = match fields.as_slice() {
+                    ["pulse_series", declaration, country, first, interval, last] => {
+                        let tag = tag(country)?;
+                        let first = hour(first, "first hour")?;
+                        let last = hour(last, "last hour")?;
+                        let interval = num(interval, "interval hours")?;
+                        if first > last || (interval == 0 && first != last) {
+                            return Err(fail(
+                                "invalid schedule; zero interval requires equal first/last hour",
+                            ));
+                        }
+                        let (schedule, count) = if interval == 0 {
+                            (Schedule::Once(first), 1)
+                        } else {
+                            let count = ((last.0 - first.0) / interval)
+                                .checked_add(1)
+                                .ok_or_else(|| fail("occurrence count overflow"))?;
+                            (
+                                Schedule::Repeat {
+                                    first,
+                                    interval_hours: interval,
+                                    last,
+                                },
+                                count,
+                            )
+                        };
+                        let selection = RecurringScenarioSelection::Pulse(Selection {
+                            declaration: index(declaration, "declaration index")?,
+                            scope: PulseScope::Country(tag.clone()),
+                            schedule,
+                        });
+                        (tag, selection, count)
+                    }
+                    ["event", call, country, start, due, "confirmed", option] => {
+                        let (tag, at, request) = parse_event(call, country, start, due, option)?;
+                        (
+                            tag,
+                            RecurringScenarioSelection::Event {
+                                at,
+                                request,
+                                progress: FocusProgress::default(),
+                            },
+                            1,
+                        )
+                    }
+                    _ => {
+                        return Err(fail(
+                            "expected pulse_series INDEX TAG FIRST INTERVAL LAST or event CALL TAG SCHEDULED DUE confirmed OPTION",
+                        ));
+                    }
+                };
+                total = total
+                    .checked_add(count)
+                    .filter(|&n| n <= MAX_RECURRING_SCENARIO_OCCURRENCES)
+                    .ok_or_else(|| fail("total occurrences exceed 1000000 limit"))?;
+                recurring_rows.push(RecurringPlanRow {
+                    line: line_number,
+                    tag,
+                    selection,
+                });
+                continue;
+            }
             let (tag, step) = match fields.as_slice() {
                 ["pulse", declaration, country, at] => {
                     let tag = tag(country)?;
@@ -1656,27 +1783,10 @@ fn read_pulse_plan(
                     (tag, GovernanceStep::Scenario(step))
                 }
                 ["event", call, country, start, due, "confirmed", option] => {
-                    let tag = tag(country)?;
-                    let scheduled_at = hour(start, "scheduled hour")?;
-                    let at = hour(due, "due hour")?;
-                    if at < scheduled_at {
-                        return Err(fail("due hour precedes scheduled hour"));
-                    }
-                    let option = if *option == "none" {
-                        None
-                    } else {
-                        Some(index(option, "option ordinal")?)
-                    };
+                    let (tag, at, request) = parse_event(call, country, start, due, option)?;
                     let step = ScenarioStep::Event {
                         at,
-                        request: ExplicitEventOccurrence {
-                            call_index: index(call, "call index")?,
-                            scope: EventScope::Country(tag.clone()),
-                            scheduled_at,
-                            caller_reached: Truth::True,
-                            draws: None,
-                            option,
-                        },
+                        request,
                         progress: FocusProgress::default(),
                     };
                     (tag, GovernanceStep::Scenario(step))
@@ -1798,15 +1908,19 @@ fn read_pulse_plan(
             last,
         });
     }
-    if scenario && scenario_rows.is_empty() {
+    if mode == PlanMode::Scenario && scenario_rows.is_empty() {
         return Err("plan contains no scenario rows".into());
     }
-    if !scenario && rows.is_empty() {
+    if mode == PlanMode::Recurring && recurring_rows.is_empty() {
+        return Err("plan contains no recurring selections".into());
+    }
+    if mode == PlanMode::Pulse && rows.is_empty() {
         return Err("plan contains no selections".into());
     }
     Ok(PulsePlanInput {
         rows,
         scenario_rows,
+        recurring_rows,
         observations,
         literal_routing,
         scripted_bindings,
@@ -2031,7 +2145,7 @@ fn run_pulse_plan_cli(root: &std::path::Path, flags: &[std::ffi::OsString]) -> R
         scripted_bindings,
         scripted_trigger_bindings,
         ..
-    } = read_pulse_plan(std::path::Path::new(&flags[1]), &calendar, false)?;
+    } = read_pulse_plan(std::path::Path::new(&flags[1]), &calendar, PlanMode::Pulse)?;
     let catalog = load_pulse_catalog(root)?;
     // Validate each explicit selection before any execution, with line-specific diagnostics.
     for row in &rows {
@@ -2213,6 +2327,270 @@ fn load_plan_scripted_inputs(
         trigger_mapping,
     }))
 }
+fn run_recurring_scenario_cli(
+    root: &std::path::Path,
+    flags: &[std::ffi::OsString],
+) -> Result<(), String> {
+    use hoi4_data_engine::{
+        events::Catalog,
+        on_actions::{
+            RecurringScenarioBuildError, RecurringScenarioReceipt, RecurringScenarioRunError,
+            RecurringScenarioRunner, RecurringScenarioSelection,
+        },
+        runtime::RuntimeWorld,
+        triggers::Scope,
+    };
+    let (epoch, calendar) = parse_pulse_calendar(&flags[2], &flags[3])?;
+    let PulsePlanInput {
+        recurring_rows: rows,
+        observations,
+        literal_routing,
+        scripted_bindings,
+        scripted_trigger_bindings,
+        ..
+    } = read_pulse_plan(
+        std::path::Path::new(&flags[1]),
+        &calendar,
+        PlanMode::Recurring,
+    )?;
+    let has_pulses = rows
+        .iter()
+        .any(|r| matches!(&r.selection, RecurringScenarioSelection::Pulse(_)));
+    let has_events = rows
+        .iter()
+        .any(|r| matches!(&r.selection, RecurringScenarioSelection::Event { .. }));
+    let pulses = if has_pulses {
+        load_pulse_catalog(root)?
+    } else {
+        Default::default()
+    };
+    let events = if has_events {
+        Catalog::load(root)?
+    } else {
+        Catalog::default()
+    };
+    if !has_pulses
+        && (literal_routing
+            || !scripted_bindings.is_empty()
+            || !scripted_trigger_bindings.is_empty())
+    {
+        return Err("pulse-only routing/scripted bindings require a pulse row".into());
+    }
+    let mut world = RuntimeWorld::load(root, epoch)?;
+    apply_pulse_observations(&mut world, &observations, "plan")?;
+    for row in &rows {
+        if !world.countries.get(&row.tag).is_some_and(|f| {
+            f.triggers.scope == Scope::Country
+                && f.triggers.country.tag.as_deref() == Some(&row.tag)
+        }) {
+            return Err(format!(
+                "plan line {}: unknown or unverified country {}",
+                row.line, row.tag
+            ));
+        }
+    }
+    let mut runner = RecurringScenarioRunner::new(
+        world,
+        &pulses,
+        &events,
+        rows.iter().map(|r| r.selection.clone()).collect(),
+        Some(calendar),
+    )
+    .map_err(|e| {
+        let selection = match &e {
+            RecurringScenarioBuildError::Pulse { selection, .. }
+            | RecurringScenarioBuildError::Event { selection, .. }
+            | RecurringScenarioBuildError::WrongDue { selection, .. } => Some(*selection),
+            _ => None,
+        };
+        match selection.and_then(|i| rows.get(i)) {
+            Some(r) => format!("plan line {}: invalid recurring selection: {e:?}", r.line),
+            None => format!("invalid recurring scenario: {e:?}"),
+        }
+    })?;
+    println!(
+        "Explicit caller recurring scenario: {} selections; {} finite occurrences; {} observations. Due hour then full caller row ordinal. No original dispatch or inferred recurrence.",
+        rows.len(),
+        runner.total_occurrences(),
+        observations.len()
+    );
+    if literal_routing {
+        runner = runner.with_literal_scope_blocks();
+        println!("Explicit literal routing applies to pulse rows only.");
+    }
+    if let Some(inputs) =
+        load_plan_scripted_inputs(root, &scripted_bindings, &scripted_trigger_bindings)?
+    {
+        if let Some(triggers) = &inputs.triggers {
+            runner
+                .prepare_scripted_effects_and_triggers(
+                    &inputs.scripted,
+                    &inputs.mapping,
+                    triggers,
+                    &inputs.trigger_mapping,
+                    Default::default(),
+                )
+                .map_err(|e| {
+                    format!("scripted-effect/trigger preflight failed before execution: {e:?}")
+                })?;
+        } else {
+            runner
+                .prepare_scripted_effects(&inputs.scripted, &inputs.mapping, Default::default())
+                .map_err(|e| format!("scripted-effect preflight failed before execution: {e:?}"))?;
+        }
+        println!(
+            "Explicit caller pulse-only scripted-effect bindings: {}; scripted-trigger bindings: {}; bounded preflight usage {:?}.",
+            inputs.mapping.len(),
+            inputs.trigger_mapping.len(),
+            runner.scripted_effect_usage()
+        );
+    }
+    const DETAIL_LIMIT: u64 = 128;
+    let mut details = 0u64;
+    let mut stats = vec![PulsePlanStats::default(); rows.len()];
+    let (mut pulse_count, mut event_count, mut effects) = (0u64, 0u64, 0u64);
+    loop {
+        let (receipts, complete, failure) = match runner.advance_budgeted(128) {
+            Ok(batch) => (batch.receipts, batch.complete, None),
+            Err(RecurringScenarioRunError::Halted { failure, receipts }) => {
+                (receipts, false, Some(failure))
+            }
+            Err(e) => return Err(format!("explicit recurring scenario stopped: {e:?}")),
+        };
+        for receipt in receipts {
+            match receipt {
+                RecurringScenarioReceipt::Pulse { selection, receipt } => {
+                    let row = rows
+                        .get(selection)
+                        .ok_or("invalid pulse receipt selection")?;
+                    let declaration = receipt.occurrence.declaration;
+                    let source = &pulses
+                        .declarations()
+                        .get(declaration)
+                        .ok_or("invalid pulse declaration")?
+                        .source;
+                    stats[selection].add(
+                        1,
+                        receipt.applied as u64,
+                        receipt.selected_branches as u64,
+                    )?;
+                    pulse_count += 1;
+                    effects = effects
+                        .checked_add(receipt.applied as u64)
+                        .ok_or("effect count overflow")?;
+                    if details < DETAIL_LIMIT {
+                        println!(
+                            "Recurring line {} pulse declaration {declaration} hour {}: primitive effects: {}; selected branches: {}; source {} [{}:{}]",
+                            row.line,
+                            receipt.occurrence.due.0,
+                            receipt.applied,
+                            receipt.selected_branches,
+                            source.path.display(),
+                            source.wrapper,
+                            source.member
+                        );
+                        details += 1;
+                    }
+                }
+                RecurringScenarioReceipt::Event { selection, receipt } => {
+                    let row = rows
+                        .get(selection)
+                        .ok_or("invalid event receipt selection")?;
+                    stats[selection].add(
+                        1,
+                        receipt.applied as u64,
+                        receipt.selected_branches as u64,
+                    )?;
+                    event_count += 1;
+                    effects = effects
+                        .checked_add(receipt.applied as u64)
+                        .ok_or("effect count overflow")?;
+                    if details < DETAIL_LIMIT {
+                        println!(
+                            "Recurring line {} event call {} {} hour {} option {:?}: primitive effects: {}; selected branches: {}; call source {:?}; event source {:?}",
+                            row.line,
+                            receipt.call_index,
+                            receipt.event_id,
+                            receipt.due.0,
+                            receipt.option,
+                            receipt.applied,
+                            receipt.selected_branches,
+                            receipt.call_source,
+                            receipt.event_source
+                        );
+                        details += 1;
+                    }
+                }
+            }
+        }
+        if complete || failure.is_some() {
+            for (index, (row, stat)) in rows.iter().zip(&stats).enumerate() {
+                match &row.selection {
+                    RecurringScenarioSelection::Pulse(p) => {
+                        let source = &pulses.declarations()[p.declaration].source;
+                        println!(
+                            "Aggregate plan line {} selection {index} pulse declaration {} TAG {}: committed occurrences: {}; primitive effects: {}; selected branches: {}; source {} [{}:{}]",
+                            row.line,
+                            p.declaration,
+                            row.tag,
+                            stat.pulses,
+                            stat.effects,
+                            stat.branches,
+                            source.path.display(),
+                            source.wrapper,
+                            source.member
+                        );
+                    }
+                    RecurringScenarioSelection::Event { request, .. } => {
+                        let call = &events.event_calls[request.call_index];
+                        let file = events
+                            .files
+                            .get(call.source.file)
+                            .ok_or("invalid event source file index")?;
+                        println!(
+                            "Aggregate plan line {} selection {index} event call {} TAG {}: committed occurrences: {}; primitive effects: {}; selected branches: {}; call source {} {:?}",
+                            row.line,
+                            request.call_index,
+                            row.tag,
+                            stat.pulses,
+                            stat.effects,
+                            stat.branches,
+                            file.path.display(),
+                            call.source.entry_path
+                        );
+                    }
+                }
+            }
+            let completed = runner.completed_occurrences();
+            println!(
+                "Detailed receipts: shown {details}; omitted {}",
+                completed.saturating_sub(details)
+            );
+            println!(
+                "Committed recurring occurrences: {completed}; pulses: {pulse_count}; events: {event_count}; primitive effects: {effects}; hour: {}; pending pulse series: {}; pending events: {}",
+                runner.now().0,
+                runner.pending_pulse_series(),
+                runner.pending_events()
+            );
+            if !observations.is_empty() {
+                print_event_observation_outcomes(runner.world(), &observations);
+            }
+            if let Some(failure) = failure {
+                let row = rows
+                    .get(failure.selection)
+                    .ok_or("invalid failed selection")?;
+                return Err(format!(
+                    "explicit recurring scenario stopped at plan line {}: {failure:?}; failed occurrence rolled back, prior occurrences retained in memory, no replay",
+                    row.line
+                ));
+            }
+            println!(
+                "Explicit caller schedule and modeled projection only. No original game tick equivalence, automatic dispatch or inferred recurrence."
+            );
+            return Ok(());
+        }
+    }
+}
 fn run_scenario_cli(root: &std::path::Path, flags: &[std::ffi::OsString]) -> Result<(), String> {
     use hoi4_data_engine::{
         events::Catalog,
@@ -2233,7 +2611,11 @@ fn run_scenario_cli(root: &std::path::Path, flags: &[std::ffi::OsString]) -> Res
         scripted_bindings,
         scripted_trigger_bindings,
         ..
-    } = read_pulse_plan(std::path::Path::new(&flags[1]), &calendar, true)?;
+    } = read_pulse_plan(
+        std::path::Path::new(&flags[1]),
+        &calendar,
+        PlanMode::Scenario,
+    )?;
     // A pulse-only scenario need not contain an events directory, and event-only
     // scenarios need not contain a pulse directory. No unused source indexing.
     let has_pulses = rows.iter().any(|r| {
