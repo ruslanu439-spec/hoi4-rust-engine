@@ -261,7 +261,7 @@ impl RuntimeWorld {
         self.execute_batch_at_date(actions, None)
     }
 
-    fn execute_batch_at_date<'a>(
+    pub(crate) fn execute_batch_at_date<'a>(
         &mut self,
         actions: &[RuntimeAction<'a>],
         occurrence_date: Option<DateLabel>,

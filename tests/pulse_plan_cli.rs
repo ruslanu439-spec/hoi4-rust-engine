@@ -610,3 +610,141 @@ fn original_weekly_ger_literal_wrapper_stops_at_unsupported_iterator() {
         );
     }
 }
+
+#[test]
+fn scripted_effect_bindings_are_exact_bounded_and_never_implicit() {
+    let f = Fixture::new();
+    f.write(
+        "common/on_actions/00.txt",
+        "on_actions={on_daily_AAA={effect={outer=yes}}}",
+    );
+    f.write(
+        "common/scripted_effects/a.txt",
+        "outer={add_to_variable={x=1} inner=yes}",
+    );
+    f.write(
+        "common/scripted_effects/b.txt",
+        "inner={add_to_variable={x=2}}",
+    );
+    f.write(
+        "common/scripted_effects/with space.txt",
+        "outer={set_country_flag=chosen}",
+    );
+    let implicit = f.run("0 AAA 0 0 0\n", "gregorian");
+    assert!(!implicit.status.success());
+    assert!(
+        stderr(&implicit).contains("UnsupportedEffect"),
+        "{}",
+        stderr(&implicit)
+    );
+    let missing = f.run("scripted_effect outer a.txt\n0 AAA 0 24 24\n", "gregorian");
+    assert!(!missing.status.success());
+    assert!(
+        stderr(&missing).contains("scripted-effect preflight failed before execution"),
+        "{}",
+        stderr(&missing)
+    );
+    assert!(
+        stderr(&missing).contains("UnselectedCall") && stderr(&missing).contains("inner"),
+        "{}",
+        stderr(&missing)
+    );
+    assert!(!stdout(&missing).contains("Committed pulses:"));
+    let selected = f.run(
+        "scripted_effect outer a.txt\nscripted_effect inner b.txt\n0 AAA 0 24 24\n",
+        "gregorian",
+    );
+    assert!(selected.status.success(), "{}", stderr(&selected));
+    let out = stdout(&selected);
+    assert!(
+        out.contains("scripted-effect binding outer -> common/scripted_effects")
+            && out.contains("a.txt [root 0]"),
+        "{out}"
+    );
+    assert!(out.contains("b.txt [root 0]"), "{out}");
+    assert!(
+        out.contains("Explicit caller scripted-effect bindings: 2"),
+        "{out}"
+    );
+    assert!(
+        out.contains("Committed pulses: 2; primitive effects: 4; hour: 24; pending series: 0"),
+        "{out}"
+    );
+    let alternate = f.run(
+        "scripted_effect outer \"with space.txt\"\n0 AAA 0 24 24\n",
+        "gregorian",
+    );
+    assert!(alternate.status.success(), "{}", stderr(&alternate));
+    let out = stdout(&alternate);
+    assert!(out.contains("with space.txt [root 0]"), "{out}");
+    assert!(
+        out.contains("Committed pulses: 2; primitive effects: 2; hour: 24; pending series: 0"),
+        "{out}"
+    );
+}
+
+#[test]
+fn scripted_effect_plan_directives_reject_paths_duplicates_and_late_bindings() {
+    let f = Fixture::new();
+    f.write(
+        "common/scripted_effects/a.txt",
+        "outer={set_country_flag=chosen}",
+    );
+    f.write(
+        "common/scripted_effects/parameter.txt",
+        "param={set_variable={x=$VALUE$}}",
+    );
+    for (prefix, expected) in [
+        (
+            "scripted_effect outer ../a.txt\n",
+            "plan line 1: expected an exact .txt scripted-effect basename",
+        ),
+        (
+            "scripted_effect outer dir/a.txt\n",
+            "plan line 1: expected an exact .txt scripted-effect basename",
+        ),
+        (
+            "scripted_effect outer C:\\a.txt\n",
+            "plan line 1: expected an exact .txt scripted-effect basename",
+        ),
+        (
+            "scripted_effect outer a.bin\n",
+            "plan line 1: expected an exact .txt scripted-effect basename",
+        ),
+        (
+            "scripted_effect bad-name a.txt\n",
+            "plan line 1: invalid scripted-effect literal identifier",
+        ),
+        (
+            "scripted_effect outer a.txt\nscripted_effect outer a.txt\n",
+            "plan line 2: duplicate scripted-effect binding",
+        ),
+        (
+            "scripted_effect outer a.txt\nrouting literal\n",
+            "plan line 2: routing directive must precede",
+        ),
+        (
+            "global_flag key no\nscripted_effect outer a.txt\n",
+            "plan line 2: scripted_effect mappings must precede observations and selections",
+        ),
+        (
+            "0 AAA 0 0 0\nscripted_effect outer a.txt\n",
+            "plan line 2: scripted_effect mappings must precede observations and selections",
+        ),
+        ("scripted_effect unknown a.txt\n", "MissingDefinition"),
+        ("scripted_effect outer missing.txt\n", "MissingSource"),
+        (
+            "scripted_effect param parameter.txt\n",
+            "ParameterizedDefinition",
+        ),
+    ] {
+        let result = f.run(&format!("{prefix}0 AAA 0 0 0\n"), "gregorian");
+        assert!(!result.status.success(), "accepted {prefix:?}");
+        assert!(
+            stderr(&result).contains(expected),
+            "expected {expected}, got {}",
+            stderr(&result)
+        );
+        assert!(!stdout(&result).contains("Committed pulses:"));
+    }
+}

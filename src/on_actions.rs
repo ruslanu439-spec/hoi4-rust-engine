@@ -2,13 +2,17 @@
 //! scope are explicit caller observations, not reconstructed engine behavior.
 use crate::{
     effects::{self, HaltReason, RuntimeFacts},
-    runtime::{RuntimeAction, RuntimeWorld},
+    runtime::{RuntimeAction, RuntimeBatchError, RuntimeWorld},
     scheduler::{CivilCalendar, ClockLabel, DateLabel, GameHour, TimingError},
     script::{self, Entry, Value},
+    scripted_effects::{
+        ExpandedEffects, ExpansionFailure, ExpansionLimit, ExpansionLimits, ExpansionLocation,
+        ExpansionUsage, Invocation as ScriptedInvocation, OriginTree, ScriptedEffectCatalog,
+    },
     triggers::Scope,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 
@@ -503,6 +507,14 @@ pub enum PulseRunIssue {
     MissingScope,
     Calendar(TimingError),
     Preview(PreviewError),
+    ScriptedHalt {
+        effect: usize,
+        member: usize,
+        expanded_path: Vec<usize>,
+        reason: HaltReason,
+        origin: Option<ExpansionLocation>,
+        invocation_chain: Vec<ScriptedInvocation>,
+    },
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PulseFailure {
@@ -524,6 +536,75 @@ pub enum PulseRunError {
     },
 }
 
+/// Preparation errors carry the exact selected pulse source/effect, without
+/// returning a partial cache or changing the pending queue/world.
+#[derive(Debug)]
+pub enum ScriptedPulsePrepareError {
+    AlreadyStarted,
+    AlreadyPrepared,
+    NoSelectedEffects,
+    TooManyEffectBlocks,
+    InvalidSelectedBlock {
+        declaration: usize,
+        effect: usize,
+    },
+    Expansion {
+        declaration: usize,
+        effect: usize,
+        member: usize,
+        source: SourceRef,
+        failure: Box<ExpansionFailure>,
+    },
+    AggregateLimit {
+        declaration: usize,
+        effect: usize,
+        member: usize,
+        source: SourceRef,
+        limit: ExpansionLimit,
+    },
+}
+
+const MAX_PREPARED_EFFECT_BLOCKS: usize = 1024;
+
+#[derive(Debug)]
+struct PreparedScriptedPulses {
+    blocks: BTreeMap<usize, Vec<ExpandedEffects>>,
+    usage: ExpansionUsage,
+}
+
+fn scripted_halt(
+    effect: usize,
+    member: usize,
+    expanded: &ExpandedEffects,
+    path: Vec<usize>,
+    reason: HaltReason,
+) -> PulseRunIssue {
+    let origin = expanded.origin_at(&path).cloned();
+    let mut invocation_chain = Vec::new();
+    let mut tree = origin.as_ref().map(|location| location.tree);
+    // Each invocation site belongs to its parent source tree. Walk bounded
+    // ancestry rather than copy the entire expansion or guess a missing origin.
+    for _ in 0..expanded.invocations.len() {
+        let Some(OriginTree::Invocation(id)) = tree else {
+            break;
+        };
+        let Some(invocation) = expanded.invocations.get(id) else {
+            break;
+        };
+        invocation_chain.push(invocation.clone());
+        tree = Some(invocation.site.tree);
+    }
+    invocation_chain.reverse();
+    PulseRunIssue::ScriptedHalt {
+        effect,
+        member,
+        expanded_path: path,
+        reason,
+        origin,
+        invocation_chain,
+    }
+}
+
 /// Execute only explicitly selected, preplanned local pulses against a single
 /// evolving world. No original calendar, automatic hook dispatch, DLC policy,
 /// scope routing or cross-world effects are inferred. Each occurrence is its
@@ -536,6 +617,8 @@ pub struct PulseRunner<'a> {
     failure: Option<PulseFailure>,
     calendar: Option<CivilCalendar>,
     literal_scope_blocks: bool,
+    started: bool,
+    prepared_scripted: Option<PreparedScriptedPulses>,
 }
 impl<'a> PulseRunner<'a> {
     pub fn new(
@@ -550,6 +633,8 @@ impl<'a> PulseRunner<'a> {
             failure: None,
             calendar: None,
             literal_scope_blocks: false,
+            started: false,
+            prepared_scripted: None,
         })
     }
     /// Fix an explicit civil epoch/leap policy for this runner. Dates already
@@ -581,6 +666,249 @@ impl<'a> PulseRunner<'a> {
     pub fn with_literal_scope_blocks(mut self) -> Self {
         self.literal_scope_blocks = true;
         self
+    }
+
+    /// Explicitly prepare selected literal scripted-effect bindings before any
+    /// advance. Expand only declarations in this plan, once per unique effect
+    /// block. Caller limits bound aggregate retained calls, entries and text
+    /// across those blocks; depth limits apply to each expansion. The owned
+    /// cache is installed only after successful preparation of every block.
+    pub fn prepare_scripted_effects(
+        &mut self,
+        scripted: &ScriptedEffectCatalog,
+        mapping: &BTreeMap<String, PathBuf>,
+        limits: ExpansionLimits,
+    ) -> Result<(), ScriptedPulsePrepareError> {
+        if self.started {
+            return Err(ScriptedPulsePrepareError::AlreadyStarted);
+        }
+        if self.prepared_scripted.is_some() {
+            return Err(ScriptedPulsePrepareError::AlreadyPrepared);
+        }
+        let declaration_ids: BTreeSet<_> = self
+            .plan
+            .pending
+            .values()
+            .map(|selection| selection.declaration)
+            .collect();
+        if declaration_ids.is_empty() {
+            return Err(ScriptedPulsePrepareError::NoSelectedEffects);
+        }
+        let mut prepared = BTreeMap::new();
+        let mut usage = ExpansionUsage {
+            calls: 0,
+            entries: 0,
+            text_bytes: 0,
+            max_call_depth: 0,
+            max_ast_depth: 0,
+        };
+        let mut block_count = 0usize;
+        for declaration in declaration_ids {
+            let d = self.plan.catalog.declarations.get(declaration).ok_or(
+                ScriptedPulsePrepareError::InvalidSelectedBlock {
+                    declaration,
+                    effect: 0,
+                },
+            )?;
+            block_count = block_count.saturating_add(d.effect_members.len());
+            if block_count > MAX_PREPARED_EFFECT_BLOCKS {
+                return Err(ScriptedPulsePrepareError::TooManyEffectBlocks);
+            }
+            let mut blocks = Vec::with_capacity(d.effect_members.len());
+            for (effect, &member) in d.effect_members.iter().enumerate() {
+                let entries = self
+                    .plan
+                    .catalog
+                    .effect_entries(declaration, effect)
+                    .ok_or(ScriptedPulsePrepareError::InvalidSelectedBlock {
+                        declaration,
+                        effect,
+                    })?;
+                // First expansion validates the original limits unchanged.
+                // Thereafter enforce remaining aggregate capacity before any
+                // large allocation. expand requires nonzero ceilings; a
+                // zero-usage block can still fit a fully consumed dimension,
+                // checked again below before caching.
+                let remaining = if prepared.is_empty() && blocks.is_empty() {
+                    limits
+                } else {
+                    ExpansionLimits {
+                        max_calls: limits.max_calls.saturating_sub(usage.calls).max(1),
+                        max_entries: limits.max_entries.saturating_sub(usage.entries).max(1),
+                        max_text_bytes: limits
+                            .max_text_bytes
+                            .saturating_sub(usage.text_bytes)
+                            .max(1),
+                        ..limits
+                    }
+                };
+                let expanded = scripted
+                    .expand_with_diagnostics(entries, mapping, remaining)
+                    .map_err(|failure| ScriptedPulsePrepareError::Expansion {
+                        declaration,
+                        effect,
+                        member,
+                        source: d.source.clone(),
+                        failure: Box::new(failure),
+                    })?;
+                let used = expanded.usage();
+                let next = ExpansionUsage {
+                    calls: usage.calls.saturating_add(used.calls),
+                    entries: usage.entries.saturating_add(used.entries),
+                    text_bytes: usage.text_bytes.saturating_add(used.text_bytes),
+                    max_call_depth: usage.max_call_depth.max(used.max_call_depth),
+                    max_ast_depth: usage.max_ast_depth.max(used.max_ast_depth),
+                };
+                let exceeded = if next.calls > limits.max_calls {
+                    Some(ExpansionLimit::Calls)
+                } else if next.entries > limits.max_entries {
+                    Some(ExpansionLimit::Entries)
+                } else if next.text_bytes > limits.max_text_bytes {
+                    Some(ExpansionLimit::TextBytes)
+                } else {
+                    None
+                };
+                if let Some(limit) = exceeded {
+                    return Err(ScriptedPulsePrepareError::AggregateLimit {
+                        declaration,
+                        effect,
+                        member,
+                        source: d.source.clone(),
+                        limit,
+                    });
+                }
+                usage = next;
+                blocks.push(expanded);
+            }
+            prepared.insert(declaration, blocks);
+        }
+        self.prepared_scripted = Some(PreparedScriptedPulses {
+            blocks: prepared,
+            usage,
+        });
+        Ok(())
+    }
+
+    /// Equivalent consuming builder for callers constructing a fresh runner.
+    pub fn with_scripted_effect_selections(
+        mut self,
+        scripted: &ScriptedEffectCatalog,
+        mapping: &BTreeMap<String, PathBuf>,
+        limits: ExpansionLimits,
+    ) -> Result<Self, ScriptedPulsePrepareError> {
+        self.prepare_scripted_effects(scripted, mapping, limits)?;
+        Ok(self)
+    }
+
+    pub fn scripted_effect_usage(&self) -> Option<ExpansionUsage> {
+        self.prepared_scripted
+            .as_ref()
+            .map(|prepared| prepared.usage.clone())
+    }
+
+    /// Read the owned prepared block and source provenance, without executing it.
+    pub fn prepared_scripted_effect(
+        &self,
+        declaration: usize,
+        effect: usize,
+    ) -> Option<&ExpandedEffects> {
+        self.prepared_scripted
+            .as_ref()?
+            .blocks
+            .get(&declaration)?
+            .get(effect)
+    }
+
+    fn execute_prepared_scripted_occurrence(
+        &mut self,
+        occurrence: &Occurrence,
+    ) -> Result<(usize, usize), PulseRunIssue> {
+        let catalog = self.plan.catalog;
+        let declaration = catalog
+            .checked_declaration(occurrence.declaration, &occurrence.scope)
+            .map_err(|issue| PulseRunIssue::Preview(PreviewError::Plan(issue)))?;
+        let root = match &occurrence.scope {
+            PulseScope::Country(tag) => self.world.countries.get(tag),
+            PulseScope::State(id) => self.world.states.get(id),
+        }
+        .ok_or(PulseRunIssue::MissingScope)?;
+        if !occurrence.scope.matches(root) {
+            return Err(PulseRunIssue::Preview(PreviewError::Plan(
+                PlanError::ScopeMismatch,
+            )));
+        }
+        let date = self
+            .calendar
+            .as_ref()
+            .map(|calendar| ClockLabel::from_hour(occurrence.due, calendar).map(|clock| clock.date))
+            .transpose()
+            .map_err(PulseRunIssue::Calendar)?;
+
+        let expanded = self
+            .prepared_scripted
+            .as_ref()
+            .and_then(|prepared| prepared.blocks.get(&occurrence.declaration))
+            .filter(|blocks| blocks.len() == declaration.effect_members.len())
+            .ok_or(PulseRunIssue::Preview(PreviewError::Plan(
+                PlanError::UnverifiedShape,
+            )))?;
+        let actions: Vec<_> = expanded
+            .iter()
+            .map(|block| match &occurrence.scope {
+                PulseScope::Country(tag) => RuntimeAction::Country(tag, &block.entries),
+                PulseScope::State(id) => RuntimeAction::State(*id, &block.entries),
+            })
+            .collect();
+
+        // The owned AST is borrowed only while the transaction executes.
+        // Borrowed halt reports are immediately translated into owned source
+        // paths and invocation witnesses; no report can outlive the cache.
+        if self.literal_scope_blocks {
+            let receipts = self
+                .world
+                .execute_literal_scoped_batch_at_date(&actions, date)
+                .map_err(|failure| {
+                    scripted_halt(
+                        failure.block,
+                        declaration.effect_members[failure.block],
+                        &expanded[failure.block],
+                        failure.path,
+                        failure.reason,
+                    )
+                })?;
+            Ok((
+                receipts.iter().map(|receipt| receipt.applied).sum(),
+                receipts
+                    .iter()
+                    .map(|receipt| receipt.selected_branches)
+                    .sum(),
+            ))
+        } else {
+            let reports = self
+                .world
+                .execute_batch_at_date(&actions, date)
+                .map_err(|failure| match failure {
+                    RuntimeBatchError::MissingCountry { .. }
+                    | RuntimeBatchError::MissingState { .. } => PulseRunIssue::MissingScope,
+                    RuntimeBatchError::Halted {
+                        action_index,
+                        report,
+                    } => {
+                        let halt = report.halt.expect("halted report contains path");
+                        scripted_halt(
+                            action_index,
+                            declaration.effect_members[action_index],
+                            &expanded[action_index],
+                            halt.path,
+                            halt.reason,
+                        )
+                    }
+                })?;
+            Ok((
+                reports.iter().map(|report| report.applied).sum(),
+                reports.iter().map(|report| report.selected_branches).sum(),
+            ))
+        }
     }
 
     fn execute_literal_occurrence(
@@ -681,12 +1009,29 @@ impl<'a> PulseRunner<'a> {
         if max_occurrences == 0 {
             return Err(PulseRunError::ZeroBudget);
         }
+        self.started = true;
         let mut receipts = Vec::new();
         while receipts.len() < max_occurrences {
             let Some(occurrence) = self.plan.pop_due(end) else {
                 break;
             };
             self.now = occurrence.due;
+            if self.prepared_scripted.is_some() {
+                match self.execute_prepared_scripted_occurrence(&occurrence) {
+                    Ok((applied, selected_branches)) => receipts.push(PulseReceipt {
+                        occurrence,
+                        applied,
+                        selected_branches,
+                    }),
+                    Err(issue) => {
+                        let failure = PulseFailure { occurrence, issue };
+                        self.failure = Some(failure.clone());
+                        return Err(PulseRunError::Halted { failure, receipts });
+                    }
+                }
+                continue;
+            }
+
             if self.literal_scope_blocks {
                 match self.execute_literal_occurrence(&occurrence) {
                     Ok((applied, selected_branches)) => receipts.push(PulseReceipt {

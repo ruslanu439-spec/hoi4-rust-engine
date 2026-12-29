@@ -440,14 +440,54 @@ pub enum ExpansionError {
     },
 }
 
+/// Exact budget consumption recorded by one expansion. Text bytes count the
+/// cloned AST strings and invocation name/path payload charged by the existing
+/// limiter, not total allocator memory. Depths are the maximum charged levels.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExpansionUsage {
+    pub calls: usize,
+    pub entries: usize,
+    pub text_bytes: usize,
+    pub max_call_depth: usize,
+    pub max_ast_depth: usize,
+}
+
+/// Failed expansion with owned call provenance and the charged usage only.
+/// Contains no partially expanded AST. The invocation table is indexed by
+/// OriginTree::Invocation. Output ranges of active frames are not final.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpansionFailure {
+    pub error: ExpansionError,
+    pub invocations: Vec<Invocation>,
+    pub active_invocations: Vec<usize>,
+    pub usage: ExpansionUsage,
+}
+
+impl From<ExpansionError> for ExpansionFailure {
+    fn from(error: ExpansionError) -> Self {
+        Self {
+            error,
+            invocations: Vec::new(),
+            active_invocations: Vec::new(),
+            usage: ExpansionUsage::default(),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct ExpandedEffects {
     pub entries: Vec<Entry>,
     pub origins: Vec<EntryOrigin>,
     pub invocations: Vec<Invocation>,
+    usage: ExpansionUsage,
 }
 
 impl ExpandedEffects {
+    /// Budget charged at construction, independent of later caller changes.
+    pub fn usage(&self) -> ExpansionUsage {
+        self.usage
+    }
+
     /// Translate the projected executor's source index path back to the
     /// untouched caller or selected definition. Every cloned entry (including
     /// opaque operands and predicates) has its own source record.
@@ -493,6 +533,8 @@ struct Expansion<'a> {
     invocations: Vec<Invocation>,
     active: Vec<usize>,
     text_bytes: usize,
+    max_call_depth: usize,
+    max_ast_depth: usize,
 }
 
 impl ScriptedEffectCatalog {
@@ -507,16 +549,30 @@ impl ScriptedEffectCatalog {
         selections: &BTreeMap<String, PathBuf>,
         limits: ExpansionLimits,
     ) -> Result<ExpandedEffects, ExpansionError> {
+        self.expand_with_diagnostics(entries, selections, limits)
+            .map_err(|failure| failure.error)
+    }
+
+    /// Same bounded expansion, retaining owned invocation ancestry if a
+    /// nested call fails. Configuration/preflight failures have no frames and
+    /// consume no execution budget. Active frames on failure identify the
+    /// incomplete path; no partial AST or output origins are returned.
+    pub fn expand_with_diagnostics(
+        &self,
+        entries: &[Entry],
+        selections: &BTreeMap<String, PathBuf>,
+        limits: ExpansionLimits,
+    ) -> Result<ExpandedEffects, ExpansionFailure> {
         if !limits.valid() || selections.len() > 1024 {
-            return Err(ExpansionError::InvalidLimits);
+            return Err(ExpansionError::InvalidLimits.into());
         }
         let mut selected = BTreeMap::new();
         for (name, source) in selections {
             if !literal_identifier(name) {
-                return Err(ExpansionError::InvalidBinding { name: name.clone() });
+                return Err(ExpansionError::InvalidBinding { name: name.clone() }.into());
             }
             if effects::reserved_projection_effect_name(name) {
-                return Err(ExpansionError::ReservedBinding { name: name.clone() });
+                return Err(ExpansionError::ReservedBinding { name: name.clone() }.into());
             }
             let call = Entry::Assign {
                 key: name.clone(),
@@ -544,18 +600,40 @@ impl ScriptedEffectCatalog {
             invocations: Vec::new(),
             active: Vec::new(),
             text_bytes: 0,
+            max_call_depth: 0,
+            max_ast_depth: 0,
         };
         let mut output = Vec::new();
-        expansion.list(entries, OriginTree::Input, &[], 0, &[], &mut output)?;
-        Ok(ExpandedEffects {
-            entries: output,
-            origins: expansion.origins,
-            invocations: expansion.invocations,
-        })
+        let result = expansion.list(entries, OriginTree::Input, &[], 0, &[], &mut output);
+        let usage = expansion.usage();
+        match result {
+            Ok(()) => Ok(ExpandedEffects {
+                entries: output,
+                origins: expansion.origins,
+                invocations: expansion.invocations,
+                usage,
+            }),
+            Err(error) => Err(ExpansionFailure {
+                error,
+                invocations: expansion.invocations,
+                active_invocations: expansion.active,
+                usage,
+            }),
+        }
     }
 }
 
 impl Expansion<'_> {
+    fn usage(&self) -> ExpansionUsage {
+        ExpansionUsage {
+            calls: self.invocations.len(),
+            entries: self.origins.len(),
+            text_bytes: self.text_bytes,
+            max_call_depth: self.max_call_depth,
+            max_ast_depth: self.max_ast_depth,
+        }
+    }
+
     fn limit(&self, limit: ExpansionLimit, at: &ExpansionLocation) -> ExpansionError {
         ExpansionError::LimitExceeded {
             limit,
@@ -582,6 +660,7 @@ impl Expansion<'_> {
         if path.len() > self.limits.max_ast_depth {
             return Err(self.limit(ExpansionLimit::AstDepth, at));
         }
+        self.max_ast_depth = self.max_ast_depth.max(path.len());
         self.origins.push(EntryOrigin {
             output_path: path.to_vec(),
             source: at.clone(),
@@ -794,6 +873,7 @@ impl Expansion<'_> {
             output_range: start..start,
         });
         self.active.push(id);
+        self.max_call_depth = self.max_call_depth.max(self.active.len());
         self.list(
             body,
             OriginTree::Invocation(id),

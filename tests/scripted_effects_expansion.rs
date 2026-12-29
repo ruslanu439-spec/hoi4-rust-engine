@@ -351,3 +351,155 @@ fn original_selected_fra_expands_but_nested_swe_scope_is_opaque() {
         HaltReason::UnsupportedEffect
     );
 }
+
+fn independent_payload_bytes(entries: &[Entry]) -> usize {
+    fn value_bytes(value: &Value) -> usize {
+        match value {
+            Value::Atom(atom) => atom.len(),
+            Value::Block(entries) => independent_payload_bytes(entries),
+            Value::Tagged(tag, entries) => tag.len() + independent_payload_bytes(entries),
+        }
+    }
+    entries
+        .iter()
+        .map(|entry| match entry {
+            Entry::Assign { key, op, value } => key.len() + op.len() + value_bytes(value),
+            Entry::Bare(value) => value_bytes(value),
+        })
+        .sum()
+}
+
+#[test]
+fn expansion_usage_matches_exact_charged_payload_and_depths() {
+    let mut cat = ScriptedEffectCatalog::default();
+    cat.add_text(Path::new(A), "outer={set_variable={x=1} inner=yes}")
+        .unwrap();
+    cat.add_text(
+        Path::new(B),
+        "inner={if={limit={flag=yes} set_variable={y=2}}}",
+    )
+    .unwrap();
+    let input = script::parse("outer=yes GER={inner=yes}").unwrap();
+    let selected = binds(&[("outer", A), ("inner", B)]);
+    let expanded = cat
+        .expand_with_diagnostics(&input, &selected, ExpansionLimits::default())
+        .unwrap();
+    let usage = expanded.usage();
+    assert_eq!(usage.calls, 2);
+    assert_eq!(usage.entries, 9);
+    assert_eq!(usage.entries, expanded.origins.len());
+    assert_eq!(usage.calls, expanded.invocations.len());
+    assert_eq!(usage.max_call_depth, 2);
+    assert_eq!(usage.max_ast_depth, 3);
+    let provenance_bytes: usize = expanded
+        .invocations
+        .iter()
+        .map(|i| i.definition.name.len() + i.definition.path.as_os_str().len())
+        .sum();
+    assert_eq!(
+        usage.text_bytes,
+        independent_payload_bytes(&expanded.entries) + provenance_bytes
+    );
+    let exact = ExpansionLimits {
+        max_calls: usage.calls,
+        max_call_depth: usage.max_call_depth,
+        max_entries: usage.entries,
+        max_ast_depth: usage.max_ast_depth,
+        max_text_bytes: usage.text_bytes,
+    };
+    assert_eq!(cat.expand(&input, &selected, exact).unwrap().usage(), usage);
+    let failure = cat
+        .expand_with_diagnostics(
+            &input,
+            &selected,
+            ExpansionLimits {
+                max_text_bytes: usage.text_bytes - 1,
+                ..exact
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(
+        failure.error,
+        ExpansionError::LimitExceeded {
+            limit: ExpansionLimit::TextBytes,
+            ..
+        }
+    ));
+    assert!(failure.usage.text_bytes < usage.text_bytes);
+}
+
+#[test]
+fn nested_error_keeps_owned_invocation_ancestry_without_partial_ast() {
+    let mut cat = ScriptedEffectCatalog::default();
+    cat.add_text(Path::new(A), "outer={complete=yes inner=yes} complete={set_variable={x=1}} inner={set_variable={y=2} absent=yes} absent={}").unwrap();
+    let input = script::parse("outer=yes").unwrap();
+    let selected = binds(&[("outer", A), ("complete", A), ("inner", A)]);
+    let limits = ExpansionLimits::default();
+    let failure = cat
+        .expand_with_diagnostics(&input, &selected, limits)
+        .unwrap_err();
+    assert_eq!(
+        cat.expand(&input, &selected, limits).unwrap_err(),
+        failure.error
+    );
+    let ExpansionError::UnselectedCall { name, at } = &failure.error else {
+        panic!("{failure:?}")
+    };
+    assert_eq!(name, "absent");
+    assert_eq!(at.tree, OriginTree::Invocation(2));
+    assert_eq!(at.path, vec![1]);
+    assert_eq!(failure.invocations.len(), 3);
+    assert_eq!(failure.active_invocations, vec![0, 2]);
+    assert_eq!(failure.invocations[0].definition.name, "outer");
+    assert_eq!(failure.invocations[0].site.tree, OriginTree::Input);
+    assert_eq!(failure.invocations[1].definition.name, "complete");
+    assert_eq!(failure.invocations[1].output_range, 0..1);
+    assert_eq!(failure.invocations[2].definition.name, "inner");
+    assert_eq!(failure.invocations[2].site.tree, OriginTree::Invocation(0));
+    assert_eq!(failure.invocations[2].site.path, vec![1]);
+    assert_eq!(failure.usage.calls, 3);
+    assert_eq!(failure.usage.entries, 4);
+    assert_eq!(failure.usage.max_call_depth, 2);
+    assert_eq!(failure.usage.max_ast_depth, 2);
+    let bytes: usize = failure
+        .invocations
+        .iter()
+        .map(|i| i.definition.name.len() + i.definition.path.as_os_str().len())
+        .sum();
+    assert_eq!(
+        failure.usage.text_bytes,
+        bytes
+            + independent_payload_bytes(
+                &script::parse("set_variable={x=1} set_variable={y=2}").unwrap()
+            )
+    );
+    // Dropping catalog does not invalidate the diagnostic's owned ancestry.
+    drop(cat);
+    assert_eq!(failure.invocations[2].definition.path, PathBuf::from(A));
+}
+
+#[test]
+fn preflight_and_cycle_failures_report_only_the_charged_budget() {
+    let mut cat = ScriptedEffectCatalog::default();
+    cat.add_text(Path::new(A), "a={b=yes} b={a=yes}").unwrap();
+    let limits = ExpansionLimits::default();
+    let preflight = cat
+        .expand_with_diagnostics(&[], &binds(&[("missing", A)]), limits)
+        .unwrap_err();
+    assert!(matches!(preflight.error, ExpansionError::Resolution { .. }));
+    assert!(preflight.invocations.is_empty());
+    assert!(preflight.active_invocations.is_empty());
+    assert_eq!(preflight.usage, Default::default());
+    let selected = binds(&[("a", A), ("b", A)]);
+    let failure = cat
+        .expand_with_diagnostics(&script::parse("a=yes").unwrap(), &selected, limits)
+        .unwrap_err();
+    assert!(
+        matches!(failure.error,ExpansionError::Cycle{at,..} if at.tree==OriginTree::Invocation(1) && at.path==vec![0])
+    );
+    assert_eq!(failure.active_invocations, vec![0, 1]);
+    assert_eq!(failure.usage.calls, 2);
+    assert_eq!(failure.usage.entries, 0);
+    assert_eq!(failure.usage.max_call_depth, 2);
+    assert_eq!(failure.usage.max_ast_depth, 0);
+}
