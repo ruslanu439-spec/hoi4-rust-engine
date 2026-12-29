@@ -1,8 +1,9 @@
-//! Read-only checks on indexed national-focus gates and event triggers.
+//! Read-only gates and explicit, caller-confirmed local focus completion projections.
 //! Absence of a supplied fact is not evidence that the game fact is false.
 
 use crate::{
-    events::{Catalog, EventKind, SourceRef},
+    effects::{HaltReason, RuntimeFacts, execute},
+    events::{Catalog, EventKind, FocusKind, SourceRef},
     script::{Entry, Value},
     triggers::{Scope, TriggerFacts, Truth, evaluate_entry},
 };
@@ -118,6 +119,143 @@ pub fn focus_checks(
     })
 }
 
+/// A receipt for a successfully committed local completion projection, not
+/// evidence that the original engine selected or completed the focus.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FocusCompletionReceipt {
+    pub id: String,
+    pub source: SourceRef,
+    pub checks: FocusChecks,
+    pub applied: usize,
+    pub selected_branches: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FocusCompletionError {
+    Query(QueryError),
+    CallerUnconfirmed(Truth),
+    WrongScope,
+    UnsupportedFocusKind,
+    CompletionNotKnownIncomplete(Truth),
+    Gate(FocusChecks),
+    InvalidReward,
+    SelfCompletionRewardDependency,
+    RewardHalt {
+        reason: HaltReason,
+        path: Vec<usize>,
+        applied_before_halt: usize,
+    },
+}
+
+/// Project a regular focus's caller-confirmed normal completion into one
+/// country's explicitly observed local facts. Confirmation covers actual
+/// selected tree, time/cost paid, normal (not bypassed/granted) completion,
+/// capitulation/cancellation and every other unrepresented game rule. No
+/// selection, clock advancement, cost or bypass behavior is inferred.
+///
+/// Requires known incomplete and all represented prerequisite, exclusivity
+/// and availability gates true before the reward. A single exact reward block
+/// runs against a clone of the local observations, then the canonical
+/// completion fact is recorded. The original reward's self-completion
+/// observation ordering is not established; reject direct reward reads of
+/// that focus's completion rather than guess. No global flag writes,
+/// shared/joint-focus routing or unknown effects. Any error preserves all
+/// caller observations.
+pub fn project_confirmed_focus_completion(
+    catalog: &Catalog,
+    id: &str,
+    caller_confirmed: Truth,
+    runtime: &mut RuntimeFacts,
+) -> Result<FocusCompletionReceipt, FocusCompletionError> {
+    if caller_confirmed != Truth::True {
+        return Err(FocusCompletionError::CallerUnconfirmed(caller_confirmed));
+    }
+    if runtime.triggers.scope != Scope::Country {
+        return Err(FocusCompletionError::WrongScope);
+    }
+    let focus = unique(catalog.focuses.get(id)).map_err(FocusCompletionError::Query)?;
+    if focus.kind != FocusKind::Regular {
+        return Err(FocusCompletionError::UnsupportedFocusKind);
+    }
+    let body = definition_body(catalog, &focus.source).map_err(FocusCompletionError::Query)?;
+
+    // Construct the read-only gate view from the same canonical local facts
+    // used by all runtime triggers, not a second caller-supplied registry.
+    let progress = FocusProgress {
+        completed: runtime.triggers.country.completed_focuses.clone(),
+    };
+    let completion = progress.completion(id);
+    if completion != Truth::False {
+        return Err(FocusCompletionError::CompletionNotKnownIncomplete(
+            completion,
+        ));
+    }
+    let checks = FocusChecks {
+        prerequisites: keyed(body, "prerequisite")
+            .map(|entry| focus_alternatives(entry, &progress))
+            .fold(Truth::True, Truth::and),
+        exclusive_clear: keyed(body, "mutually_exclusive")
+            .map(|entry| focus_alternatives(entry, &progress).negate())
+            .fold(Truth::True, Truth::and),
+        available: single_block(body, "available", |entries| runtime.evaluate(entries)),
+    };
+    if checks.scripted_gate() != Truth::True {
+        return Err(FocusCompletionError::Gate(checks));
+    }
+    let mut matching = keyed(body, "completion_reward");
+    let reward = matching
+        .next()
+        .and_then(block)
+        .filter(|_| matching.next().is_none())
+        .ok_or(FocusCompletionError::InvalidReward)?;
+    if reads_own_completion(reward, id) {
+        return Err(FocusCompletionError::SelfCompletionRewardDependency);
+    }
+    let mut draft = runtime.clone();
+    let report = execute(reward, &mut draft);
+    if let Some(halt) = report.halt {
+        return Err(FocusCompletionError::RewardHalt {
+            reason: halt.reason,
+            path: halt.path,
+            applied_before_halt: report.applied,
+        });
+    }
+    draft
+        .triggers
+        .country
+        .completed_focuses
+        .insert(id.to_owned(), true);
+    *runtime = draft;
+    Ok(FocusCompletionReceipt {
+        id: id.to_owned(),
+        source: focus.source.clone(),
+        checks,
+        applied: report.applied,
+        selected_branches: report.selected_branches,
+    })
+}
+
+fn reads_own_completion(entries: &[Entry], id: &str) -> bool {
+    let mut pending = vec![entries.iter()];
+    while let Some(iter) = pending.last_mut() {
+        match iter.next() {
+            Some(Entry::Assign {
+                key,
+                value: Value::Atom(target),
+                ..
+            }) if key == "has_completed_focus" && target == id => return true,
+            Some(Entry::Assign {
+                value: Value::Block(children),
+                ..
+            }) => pending.push(children.iter()),
+            Some(_) => {}
+            None => {
+                pending.pop();
+            }
+        }
+    }
+    false
+}
 /// Evaluate only an event's declared trigger, without firing it or taking
 /// actions. No trigger block means no scripted trigger restriction, not that
 /// the event will or can fire. Only country/state event scopes are supported;

@@ -1,0 +1,10 @@
+# Explicit independent caller-selected stock occurrences; synthetic observations only.
+# No DLC entitlement, historical completion, event dispatch, or causality inferred.
+dlc "No Step Back" no
+dlc "Gotterdammerung" no
+country_completed_focus AFG AFG_electrification no
+country_flag DEN DEN_has_foreign_support_flag yes
+pulse 19 USA 0
+pulse 41 AUS 0
+pulse 42 AFG 0
+event 30 DEN 0 48 confirmed 0

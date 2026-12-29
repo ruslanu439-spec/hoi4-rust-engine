@@ -80,6 +80,8 @@ pub struct DiplomacyDataset {
     /// Fatal read/parse failures only; proven omissions are recorded separately.
     pub unreadable_files: Vec<ReadError>,
     pub deferred_country_suffixes: Vec<DeferredCountrySuffix>,
+    // Immutable copies bind selected observations to exact loaded source records.
+    verified_explicit: Vec<Declaration>,
 }
 
 struct Known {
@@ -104,6 +106,7 @@ impl DiplomacyDataset {
             opinion_modifiers: Vec::new(),
             unreadable_files: Vec::new(),
             deferred_country_suffixes: Vec::new(),
+            verified_explicit: Vec::new(),
         };
         if root.join("common/country_tags").is_dir() {
             for path in files(root, "common/country_tags")? {
@@ -262,6 +265,7 @@ impl DiplomacyDataset {
                     raw: value,
                 };
                 if record.resolution == Resolution::Explicit {
+                    self.verified_explicit.push(copy_declaration(&record));
                     self.declarations.push(record);
                 } else {
                     self.unresolved.push(record);
@@ -602,5 +606,295 @@ fn describe(command: &str, value: &Value, known: &Known, facts: &mut Facts) -> R
             }
         }
         _ => UnrecognizedForm,
+    }
+}
+
+/// Canonical observation fields, not an engine diplomatic effect or rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ObservedRelationKind {
+    Guarantee,
+    MilitaryAccessTo,
+    NonAggressionPact,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectedRelationReceipt {
+    pub origin: Source,
+    pub kind: ObservedRelationKind,
+    /// Country whose canonical trigger map contains the observation.
+    pub country: String,
+    pub other: String,
+    pub active: bool,
+    /// Previous caller observation; None is unknown, not false.
+    pub previous: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SelectedRelationError {
+    DuplicateSelection {
+        origin: Source,
+    },
+    MissingOrAmbiguousSource {
+        origin: Source,
+    },
+    UnresolvedSource {
+        origin: Source,
+    },
+    SourceMetadataMismatch {
+        origin: Source,
+    },
+    UnsupportedDeclaration {
+        origin: Source,
+    },
+    SelfRelation {
+        origin: Source,
+    },
+    MissingOrInvalidCountry {
+        country: String,
+    },
+    ConflictingObservation {
+        country: String,
+        other: String,
+        kind: ObservedRelationKind,
+        existing: bool,
+        selected: bool,
+    },
+    MissingReciprocalPact {
+        origin: Source,
+    },
+}
+
+impl ObservedRelationKind {
+    fn map(self, facts: &crate::triggers::CountryFacts) -> &BTreeMap<String, bool> {
+        match self {
+            Self::Guarantee => &facts.guarantees,
+            Self::MilitaryAccessTo => &facts.military_access_to,
+            Self::NonAggressionPact => &facts.non_aggression_pacts,
+        }
+    }
+    fn map_mut(self, facts: &mut crate::triggers::CountryFacts) -> &mut BTreeMap<String, bool> {
+        match self {
+            Self::Guarantee => &mut facts.guarantees,
+            Self::MilitaryAccessTo => &mut facts.military_access_to,
+            Self::NonAggressionPact => &mut facts.non_aggression_pacts,
+        }
+    }
+}
+
+fn literal_relation(d: &Declaration) -> Option<(ObservedRelationKind, &str, &str, bool)> {
+    use ObservedRelationKind::*;
+    if d.resolution != Resolution::Explicit || d.operator != "=" {
+        return None;
+    }
+    let actor = d.origin.actor.as_deref()?;
+    let target = d.target.as_deref()?;
+    if !literal_tag_format(actor) || !literal_tag_format(target) {
+        return None;
+    }
+    let (kind, active) = match d.command.as_str() {
+        "give_guarantee" | "give_military_access" => {
+            if atom(&d.raw) != Some(target) || d.parameter.is_some() || d.active.is_some() {
+                return None;
+            }
+            (
+                if d.command == "give_guarantee" {
+                    Guarantee
+                } else {
+                    MilitaryAccessTo
+                },
+                true,
+            )
+        }
+        "diplomatic_relation" => {
+            let b = fields(&d.raw, &["country", "relation", "active"])?;
+            if atom(b.get("country")?) != Some(target) {
+                return None;
+            }
+            let relation = atom(b.get("relation")?)?;
+            if d.parameter.as_deref() != Some(relation) {
+                return None;
+            }
+            let active = match atom(b.get("active")?)? {
+                "yes" => true,
+                "no" => false,
+                _ => return None,
+            };
+            if d.active != Some(active) {
+                return None;
+            }
+            (
+                match relation {
+                    "guarantee" => Guarantee,
+                    "military_access" => MilitaryAccessTo,
+                    "non_aggression_pact" => NonAggressionPact,
+                    _ => return None,
+                },
+                active,
+            )
+        }
+        _ => return None,
+    };
+    // give_military_access grants TO the target; has_military_access_to
+    // queries the recipient's access to the grantor. Original script uses
+    // the same tooltip grant and diplomatic_relation military_access form.
+    let (country, other) = if kind == MilitaryAccessTo {
+        (target, actor)
+    } else {
+        (actor, target)
+    };
+    Some((kind, country, other, active))
+}
+
+impl DiplomacyDataset {
+    /// Caller-selected literal declarations are observations, never executed
+    /// history or evidence of current in-game diplomatic state. Only the
+    /// explicitly modeled relation maps change. NAP needs both reciprocal
+    /// declarations selected with the same active value; no symmetry is
+    /// inferred from one declaration. Conflicts never overwrite observations.
+    pub fn project_selected_relation_observations(
+        &self,
+        world: &mut crate::runtime::RuntimeWorld,
+        selected: &[Source],
+    ) -> Result<Vec<SelectedRelationReceipt>, SelectedRelationError> {
+        use SelectedRelationError::*;
+        type Key = (String, ObservedRelationKind, String);
+        let mut seen = BTreeSet::new();
+        let mut writes = BTreeMap::<Key, bool>::new();
+        let mut receipts = Vec::with_capacity(selected.len());
+        for origin in selected {
+            let identity = (&origin.path, &origin.entry_path);
+            if !seen.insert(identity) {
+                return Err(DuplicateSelection {
+                    origin: origin.clone(),
+                });
+            }
+            let matches = |d: &&Declaration| (&d.origin.path, &d.origin.entry_path) == identity;
+            let mut indexed = self
+                .declarations
+                .iter()
+                .chain(&self.unresolved)
+                .filter(matches);
+            let d = indexed.next().ok_or_else(|| MissingOrAmbiguousSource {
+                origin: origin.clone(),
+            })?;
+            if indexed.next().is_some() {
+                return Err(MissingOrAmbiguousSource {
+                    origin: origin.clone(),
+                });
+            }
+            if d.resolution != Resolution::Explicit {
+                return Err(UnresolvedSource {
+                    origin: origin.clone(),
+                });
+            }
+            let mut originals = self.verified_explicit.iter().filter(matches);
+            if d.origin != *origin || originals.next() != Some(d) || originals.next().is_some() {
+                return Err(SourceMetadataMismatch {
+                    origin: origin.clone(),
+                });
+            }
+            let (kind, country, other, active) =
+                literal_relation(d).ok_or_else(|| UnsupportedDeclaration {
+                    origin: origin.clone(),
+                })?;
+            if country == other {
+                return Err(SelfRelation {
+                    origin: origin.clone(),
+                });
+            }
+            for tag in [country, other] {
+                if !world.countries.get(tag).is_some_and(|f| {
+                    f.triggers.scope == crate::triggers::Scope::Country
+                        && f.triggers.country.tag.as_deref() == Some(tag)
+                }) {
+                    return Err(MissingOrInvalidCountry {
+                        country: tag.into(),
+                    });
+                }
+            }
+            let previous = kind
+                .map(&world.countries[country].triggers.country)
+                .get(other)
+                .copied();
+            let key = (country.to_owned(), kind, other.to_owned());
+            if let Some(existing) = previous.or_else(|| writes.get(&key).copied()) {
+                if existing != active {
+                    return Err(ConflictingObservation {
+                        country: country.into(),
+                        other: other.into(),
+                        kind,
+                        existing,
+                        selected: active,
+                    });
+                }
+            }
+            writes.insert(key, active);
+            receipts.push(SelectedRelationReceipt {
+                origin: origin.clone(),
+                kind,
+                country: country.into(),
+                other: other.into(),
+                active,
+                previous,
+            });
+        }
+        for receipt in &receipts {
+            if receipt.kind == ObservedRelationKind::NonAggressionPact
+                && writes.get(&(receipt.other.clone(), receipt.kind, receipt.country.clone()))
+                    != Some(&receipt.active)
+            {
+                return Err(MissingReciprocalPact {
+                    origin: receipt.origin.clone(),
+                });
+            }
+        }
+        // Only touched canonical map entries, after validating the entire
+        // selection. There is no fallible logical work after this point.
+        for ((country, kind, other), active) in writes {
+            kind.map_mut(
+                &mut world
+                    .countries
+                    .get_mut(&country)
+                    .expect("validated country")
+                    .triggers
+                    .country,
+            )
+            .insert(other, active);
+        }
+        Ok(receipts)
+    }
+}
+
+// The shared AST intentionally has no Clone implementation. The declaration
+// index is small; keep its exact immutable audit copy local to this module.
+fn copy_declaration(d: &Declaration) -> Declaration {
+    fn copy_entry(entry: &Entry) -> Entry {
+        match entry {
+            Entry::Bare(value) => Entry::Bare(copy_value(value)),
+            Entry::Assign { key, op, value } => Entry::Assign {
+                key: key.clone(),
+                op: op.clone(),
+                value: copy_value(value),
+            },
+        }
+    }
+    fn copy_value(value: &Value) -> Value {
+        match value {
+            Value::Atom(value) => Value::Atom(value.clone()),
+            Value::Block(entries) => Value::Block(entries.iter().map(copy_entry).collect()),
+            Value::Tagged(tag, entries) => {
+                Value::Tagged(tag.clone(), entries.iter().map(copy_entry).collect())
+            }
+        }
+    }
+    Declaration {
+        origin: d.origin.clone(),
+        command: d.command.clone(),
+        operator: d.operator.clone(),
+        resolution: d.resolution,
+        target: d.target.clone(),
+        parameter: d.parameter.clone(),
+        active: d.active,
+        raw: copy_value(&d.raw),
     }
 }

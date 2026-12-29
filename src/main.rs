@@ -2,6 +2,7 @@ use hoi4_data_engine::{WorldMap, script::audit_original_scripts, topology::Topol
 use std::{path::PathBuf, process::ExitCode, time::Instant};
 const PULSE_PLAN_USAGE: &str = "Usage: hoi4-data-engine <installation> --pulse-plan-calendar <plan.txt> <epoch YYYY.M.D> <gregorian|noleap>\nPlan lines: <declaration_index> <TAG> <first_hour> <interval_hours> <last_hour>. Optional first directive: routing literal (explicit literal country/state wrappers in root and selected branch bodies; default local-only; directly nested/dynamic scopes unsupported). Optional explicit scripted_effect NAME FILENAME and scripted_trigger NAME FILENAME mappings before observations/selections (exact direct .txt basename in common/scripted_effects or common/scripted_triggers; quote a basename containing spaces, no implicit name resolution). Optional caller observations BEFORE selections: global_flag NAME yes|no; country_flag TAG NAME yes|no; country_surrender TAG DECIMAL (0..1); country_variable TAG NAME DECIMAL (signed, abs<=999999.999); country_idea TAG NAME yes|no (observation only); country_political_power TAG DECIMAL (-500..2000); country_completed_focus TAG NAME yes|no; dlc \"NAME\" yes|no (uniform caller observation, not installed entitlement; max 64). Decimal values use an integer part and at most 3 fractional digits; do not infer missing observations or override known history. Zero interval requires equal first/last (one shot); blank and # comment lines allowed. Explicit caller order for ties; no original dispatch inferred. Limits: 1 MiB plan, 1024 combined scripted-effect/trigger mappings, 4096 observations, 4096 selections, 1000000 occurrences; receipt batches <= 4096.";
 const EVENT_CLI_USAGE: &str = "Usage: hoi4-data-engine <installation> --event-list <offset> <limit 1..256> | --event-inspect <call-index> <TAG> <history-epoch YYYY.M.D> | --event-run <call-index> <TAG> <history-epoch YYYY.M.D> <start-hour> <through-hour> confirmed [option-ordinal] [--observations FILE]\nOptional observations-only file: global_flag NAME yes|no, country_flag TAG NAME yes|no, country_surrender TAG DECIMAL, country_variable TAG NAME DECIMAL, country_idea TAG NAME yes|no, country_political_power TAG DECIMAL, country_completed_focus TAG NAME yes|no, dlc \"NAME\" yes|no (uniform caller observation, max 64); country facts must target TAG; max 1 MiB/4096 observations.\nThe literal confirmed token declares that the caller reached the exact indexed invocation in this country scope. Explicit hours only, no random draws, automatic dispatch, or automatic option choice. Epoch loads history; no runtime calendar or date observation inferred. Options are zero-based and require an observed true gate.";
+const SCENARIO_CLI_USAGE: &str = "Usage: hoi4-data-engine <installation> --scenario-calendar <plan.txt> <epoch YYYY.M.D> <gregorian|noleap>\nFinite ordered rows: pulse DECLARATION TAG HOUR; event CALL TAG SCHEDULED_HOUR DUE_HOUR confirmed OPTION. OPTION is explicit zero-based ordinal or none for no-option event. Due hours nondecreasing, equal-hour file order. Same observation and optional routing/scripted-binding headers as pulse plans (bindings/routing affect pulses only). Limits: 1 MiB, 4096 rows, 4096 observations including <=64 DLC, 1024 combined bindings. No random draws, inferred dispatch, or auto choices. Failed row rolls back; prior successful rows retained in memory.";
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
     let Some(arg) = args.next() else {
@@ -10,6 +11,7 @@ fn main() -> ExitCode {
         );
         eprintln!("{PULSE_PLAN_USAGE}");
         eprintln!("{EVENT_CLI_USAGE}");
+        eprintln!("{SCENARIO_CLI_USAGE}");
         return ExitCode::from(2);
     };
     let flags: Vec<_> = args.collect();
@@ -31,6 +33,19 @@ fn main() -> ExitCode {
             Ok(()) => return ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("Event CLI failed: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    if flags.iter().any(|a| a == "--scenario-calendar") {
+        if flags.len() != 4 || flags[0] != "--scenario-calendar" {
+            eprintln!("{SCENARIO_CLI_USAGE}");
+            return ExitCode::from(2);
+        }
+        match run_scenario_cli(std::path::Path::new(&arg), &flags) {
+            Ok(()) => return ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("Scenario CLI failed: {e}");
                 return ExitCode::FAILURE;
             }
         }
@@ -1130,8 +1145,14 @@ struct PulseScriptedBinding {
     name: String,
     source: PathBuf,
 }
+struct ScenarioPlanRow {
+    line: usize,
+    tag: String,
+    step: hoi4_data_engine::on_actions::ScenarioStep,
+}
 struct PulsePlanInput {
     rows: Vec<PulsePlanRow>,
+    scenario_rows: Vec<ScenarioPlanRow>,
     observations: Vec<PulseObservationRow>,
     literal_routing: bool,
     scripted_bindings: Vec<PulseScriptedBinding>,
@@ -1395,6 +1416,7 @@ fn parse_pulse_observation(
 fn read_pulse_plan(
     path: &std::path::Path,
     calendar: &hoi4_data_engine::scheduler::CivilCalendar,
+    scenario: bool,
 ) -> Result<PulsePlanInput, String> {
     use hoi4_data_engine::{
         on_actions::{PulseScope, Schedule, Selection},
@@ -1412,6 +1434,7 @@ fn read_pulse_plan(
     }
     let source = std::str::from_utf8(&bytes).map_err(|e| format!("invalid UTF-8 plan: {e}"))?;
     let mut rows = Vec::new();
+    let mut scenario_rows = Vec::<ScenarioPlanRow>::new();
     let mut observations: Vec<PulseObservationRow> = Vec::new();
     let mut literal_routing = false;
     let mut scripted_bindings = Vec::<PulseScriptedBinding>::new();
@@ -1435,6 +1458,7 @@ fn read_pulse_plan(
             }
             if !observations.is_empty()
                 || !rows.is_empty()
+                || !scenario_rows.is_empty()
                 || !scripted_bindings.is_empty()
                 || !scripted_trigger_bindings.is_empty()
             {
@@ -1449,7 +1473,7 @@ fn read_pulse_plan(
             continue;
         }
         if let Some(&directive @ ("scripted_effect" | "scripted_trigger")) = fields.first() {
-            if !rows.is_empty() || !observations.is_empty() {
+            if !rows.is_empty() || !scenario_rows.is_empty() || !observations.is_empty() {
                 return Err(fail(&format!(
                     "{directive} mappings must precede observations and selections"
                 )));
@@ -1488,7 +1512,7 @@ fn read_pulse_plan(
             continue;
         }
         if let Some(value) = parse_pulse_observation(line, &fields) {
-            if !rows.is_empty() {
+            if !rows.is_empty() || !scenario_rows.is_empty() {
                 return Err(fail("observation directives must precede selections"));
             }
             if observations.len() >= PULSE_PLAN_MAX_OBSERVATIONS {
@@ -1521,14 +1545,6 @@ fn read_pulse_plan(
             });
             continue;
         }
-        if rows.len() >= PULSE_PLAN_MAX_SELECTIONS {
-            return Err(fail("selection count exceeds 4096"));
-        }
-        if fields.len() != 5 {
-            return Err(fail(
-                "expected index TAG first_hour interval_hours last_hour",
-            ));
-        }
         let num = |token: &str, name: &str| -> Result<u64, String> {
             if !token.bytes().all(|b| b.is_ascii_digit()) {
                 return Err(fail(&format!(
@@ -1539,6 +1555,100 @@ fn read_pulse_plan(
                 .parse()
                 .map_err(|_| fail(&format!("invalid or overflowing {name}")))
         };
+        if scenario {
+            use hoi4_data_engine::{
+                event_runtime::{EventScope, ExplicitEventOccurrence},
+                focus_rules::FocusProgress,
+                on_actions::{MAX_SCENARIO_STEPS, ScenarioStep},
+                triggers::Truth,
+            };
+            if scenario_rows.len() >= MAX_SCENARIO_STEPS {
+                return Err(fail("scenario row count exceeds 4096"));
+            }
+            let tag = |token: &str| -> Result<String, String> {
+                if pulse_plan_tag(token) {
+                    Ok(token.to_owned())
+                } else {
+                    Err(fail("expected a three-character uppercase country tag"))
+                }
+            };
+            let index = |token: &str, name: &str| -> Result<usize, String> {
+                num(token, name)?
+                    .try_into()
+                    .map_err(|_| fail(&format!("{name} overflow")))
+            };
+            let hour = |token: &str, name: &str| -> Result<GameHour, String> {
+                let hour = GameHour(num(token, name)?);
+                ClockLabel::from_hour(hour, calendar).map_err(|e| {
+                    fail(&format!("hour {} outside caller calendar: {e:?}", hour.0))
+                })?;
+                Ok(hour)
+            };
+            let (tag, step) = match fields.as_slice() {
+                ["pulse", declaration, country, at] => {
+                    let tag = tag(country)?;
+                    let step = ScenarioStep::Pulse {
+                        at: hour(at, "pulse hour")?,
+                        declaration: index(declaration, "declaration index")?,
+                        scope: PulseScope::Country(tag.clone()),
+                    };
+                    (tag, step)
+                }
+                ["event", call, country, start, due, "confirmed", option] => {
+                    let tag = tag(country)?;
+                    let scheduled_at = hour(start, "scheduled hour")?;
+                    let at = hour(due, "due hour")?;
+                    if at < scheduled_at {
+                        return Err(fail("due hour precedes scheduled hour"));
+                    }
+                    let option = if *option == "none" {
+                        None
+                    } else {
+                        Some(index(option, "option ordinal")?)
+                    };
+                    let step = ScenarioStep::Event {
+                        at,
+                        request: ExplicitEventOccurrence {
+                            call_index: index(call, "call index")?,
+                            scope: EventScope::Country(tag.clone()),
+                            scheduled_at,
+                            caller_reached: Truth::True,
+                            draws: None,
+                            option,
+                        },
+                        progress: FocusProgress::default(),
+                    };
+                    (tag, step)
+                }
+                _ => {
+                    return Err(fail(
+                        "expected pulse DECLARATION TAG HOUR or event CALL TAG SCHEDULED_HOUR DUE_HOUR confirmed OPTION",
+                    ));
+                }
+            };
+            if scenario_rows
+                .last()
+                .is_some_and(|r| r.step.at() > step.at())
+            {
+                return Err(fail(
+                    "scenario due hours must be nondecreasing; equal-hour file order is explicit",
+                ));
+            }
+            scenario_rows.push(ScenarioPlanRow {
+                line: line_number,
+                tag,
+                step,
+            });
+            continue;
+        }
+        if rows.len() >= PULSE_PLAN_MAX_SELECTIONS {
+            return Err(fail("selection count exceeds 4096"));
+        }
+        if fields.len() != 5 {
+            return Err(fail(
+                "expected index TAG first_hour interval_hours last_hour",
+            ));
+        }
         let declaration: usize = num(fields[0], "declaration index")?
             .try_into()
             .map_err(|_| fail("declaration index overflow"))?;
@@ -1587,11 +1697,15 @@ fn read_pulse_plan(
             last,
         });
     }
-    if rows.is_empty() {
+    if scenario && scenario_rows.is_empty() {
+        return Err("plan contains no scenario rows".into());
+    }
+    if !scenario && rows.is_empty() {
         return Err("plan contains no selections".into());
     }
     Ok(PulsePlanInput {
         rows,
+        scenario_rows,
         observations,
         literal_routing,
         scripted_bindings,
@@ -1795,7 +1909,8 @@ fn run_pulse_plan_cli(root: &std::path::Path, flags: &[std::ffi::OsString]) -> R
         literal_routing,
         scripted_bindings,
         scripted_trigger_bindings,
-    } = read_pulse_plan(std::path::Path::new(&flags[1]), &calendar)?;
+        ..
+    } = read_pulse_plan(std::path::Path::new(&flags[1]), &calendar, false)?;
     let catalog = load_pulse_catalog(root)?;
     // Validate each explicit selection before any execution, with line-specific diagnostics.
     for row in &rows {
@@ -1828,93 +1943,34 @@ fn run_pulse_plan_cli(root: &std::path::Path, flags: &[std::ffi::OsString]) -> R
             "Explicit caller routing: literal country/state wrappers in root and selected branch bodies; directly nested/dynamic scopes are unsupported. No automatic game routing inferred."
         );
     }
-    if !scripted_bindings.is_empty() || !scripted_trigger_bindings.is_empty() {
-        use hoi4_data_engine::{
-            script::{Entry, Value},
-            scripted_effects::{ExpansionLimits, ScriptedEffectCatalog},
-            scripted_triggers::ScriptedTriggerCatalog,
-        };
-        let scripted = if scripted_bindings.is_empty() {
-            ScriptedEffectCatalog::default()
-        } else {
-            ScriptedEffectCatalog::load_original(root)
-                .map_err(|e| format!("scripted-effect source index failed: {e}"))?
-        };
-        let mut mapping = std::collections::BTreeMap::new();
-        for binding in &scripted_bindings {
-            let call = Entry::Assign {
-                key: binding.name.clone(),
-                op: "=".into(),
-                value: Value::Atom("yes".into()),
-            };
-            let resolved = scripted.resolve(&binding.source, &call).map_err(|e| {
-                format!(
-                    "plan line {}: scripted-effect {} in {}: {e:?}",
-                    binding.line,
-                    binding.name,
-                    binding.source.display()
-                )
-            })?;
-            println!(
-                "Plan line {} scripted-effect binding {} -> {} [root {}]",
-                binding.line,
-                binding.name,
-                binding.source.display(),
-                resolved.definition.root_index
-            );
-            mapping.insert(binding.name.clone(), binding.source.clone());
-        }
-        if scripted_trigger_bindings.is_empty() {
-            runner
-                .prepare_scripted_effects(&scripted, &mapping, ExpansionLimits::default())
-                .map_err(|e| format!("scripted-effect preflight failed before execution: {e:?}"))?;
-            println!(
-                "Explicit caller scripted-effect bindings: {}; prepared usage {:?}. No implicit file/name resolution or parameter substitution.",
-                mapping.len(),
-                runner.scripted_effect_usage()
-            );
-        } else {
-            let triggers = ScriptedTriggerCatalog::load_original(root)
-                .map_err(|e| format!("scripted-trigger source index failed: {e}"))?;
-            let mut trigger_mapping = std::collections::BTreeMap::new();
-            for binding in &scripted_trigger_bindings {
-                let call = Entry::Assign {
-                    key: binding.name.clone(),
-                    op: "=".into(),
-                    value: Value::Atom("yes".into()),
-                };
-                let resolved = triggers.resolve(&binding.source, &call).map_err(|e| {
-                    format!(
-                        "plan line {}: scripted-trigger {} in {}: {e:?}",
-                        binding.line,
-                        binding.name,
-                        binding.source.display()
-                    )
-                })?;
-                println!(
-                    "Plan line {} scripted-trigger binding {} -> {} [root {}]",
-                    binding.line,
-                    binding.name,
-                    binding.source.display(),
-                    resolved.definition.root_index
-                );
-                trigger_mapping.insert(binding.name.clone(), binding.source.clone());
-            }
+    if let Some(inputs) =
+        load_plan_scripted_inputs(root, &scripted_bindings, &scripted_trigger_bindings)?
+    {
+        if let Some(triggers) = &inputs.triggers {
             runner
                 .prepare_scripted_effects_and_triggers(
-                    &scripted,
-                    &mapping,
-                    &triggers,
-                    &trigger_mapping,
-                    ExpansionLimits::default(),
+                    &inputs.scripted,
+                    &inputs.mapping,
+                    triggers,
+                    &inputs.trigger_mapping,
+                    Default::default(),
                 )
                 .map_err(|e| {
                     format!("scripted-effect/trigger preflight failed before execution: {e:?}")
                 })?;
             println!(
                 "Explicit caller scripted-effect bindings: {}; scripted-trigger bindings: {}; combined prepared usage {:?}. No implicit file/name resolution or parameter substitution.",
-                mapping.len(),
-                trigger_mapping.len(),
+                inputs.mapping.len(),
+                inputs.trigger_mapping.len(),
+                runner.scripted_effect_usage()
+            );
+        } else {
+            runner
+                .prepare_scripted_effects(&inputs.scripted, &inputs.mapping, Default::default())
+                .map_err(|e| format!("scripted-effect preflight failed before execution: {e:?}"))?;
+            println!(
+                "Explicit caller scripted-effect bindings: {}; prepared usage {:?}. No implicit file/name resolution or parameter substitution.",
+                inputs.mapping.len(),
                 runner.scripted_effect_usage()
             );
         }
@@ -1949,6 +2005,279 @@ fn run_pulse_plan_cli(root: &std::path::Path, flags: &[std::ffi::OsString]) -> R
     Ok(())
 }
 
+struct PlanScriptedInputs {
+    scripted: hoi4_data_engine::scripted_effects::ScriptedEffectCatalog,
+    mapping: std::collections::BTreeMap<String, PathBuf>,
+    triggers: Option<hoi4_data_engine::scripted_triggers::ScriptedTriggerCatalog>,
+    trigger_mapping: std::collections::BTreeMap<String, PathBuf>,
+}
+fn load_plan_scripted_inputs(
+    root: &std::path::Path,
+    scripted_bindings: &[PulseScriptedBinding],
+    scripted_trigger_bindings: &[PulseScriptedBinding],
+) -> Result<Option<PlanScriptedInputs>, String> {
+    use hoi4_data_engine::{
+        script::{Entry, Value},
+        scripted_effects::ScriptedEffectCatalog,
+        scripted_triggers::ScriptedTriggerCatalog,
+    };
+    if scripted_bindings.is_empty() && scripted_trigger_bindings.is_empty() {
+        return Ok(None);
+    }
+    let scripted = if scripted_bindings.is_empty() {
+        ScriptedEffectCatalog::default()
+    } else {
+        ScriptedEffectCatalog::load_original(root)
+            .map_err(|e| format!("scripted-effect source index failed: {e}"))?
+    };
+    let mut mapping = std::collections::BTreeMap::new();
+    for binding in scripted_bindings {
+        let call = Entry::Assign {
+            key: binding.name.clone(),
+            op: "=".into(),
+            value: Value::Atom("yes".into()),
+        };
+        let resolved = scripted.resolve(&binding.source, &call).map_err(|e| {
+            format!(
+                "plan line {}: scripted-effect {} in {}: {e:?}",
+                binding.line,
+                binding.name,
+                binding.source.display()
+            )
+        })?;
+        println!(
+            "Plan line {} scripted-effect binding {} -> {} [root {}]",
+            binding.line,
+            binding.name,
+            binding.source.display(),
+            resolved.definition.root_index
+        );
+        mapping.insert(binding.name.clone(), binding.source.clone());
+    }
+    let mut trigger_mapping = std::collections::BTreeMap::new();
+    let triggers = if scripted_trigger_bindings.is_empty() {
+        None
+    } else {
+        let triggers = ScriptedTriggerCatalog::load_original(root)
+            .map_err(|e| format!("scripted-trigger source index failed: {e}"))?;
+        for binding in scripted_trigger_bindings {
+            let call = Entry::Assign {
+                key: binding.name.clone(),
+                op: "=".into(),
+                value: Value::Atom("yes".into()),
+            };
+            let resolved = triggers.resolve(&binding.source, &call).map_err(|e| {
+                format!(
+                    "plan line {}: scripted-trigger {} in {}: {e:?}",
+                    binding.line,
+                    binding.name,
+                    binding.source.display()
+                )
+            })?;
+            println!(
+                "Plan line {} scripted-trigger binding {} -> {} [root {}]",
+                binding.line,
+                binding.name,
+                binding.source.display(),
+                resolved.definition.root_index
+            );
+            trigger_mapping.insert(binding.name.clone(), binding.source.clone());
+        }
+        Some(triggers)
+    };
+    Ok(Some(PlanScriptedInputs {
+        scripted,
+        mapping,
+        triggers,
+        trigger_mapping,
+    }))
+}
+fn run_scenario_cli(root: &std::path::Path, flags: &[std::ffi::OsString]) -> Result<(), String> {
+    use hoi4_data_engine::{
+        events::Catalog,
+        on_actions::{
+            ScenarioBuildError, ScenarioReceipt, ScenarioRunError, ScenarioRunner, ScenarioStep,
+        },
+        runtime::RuntimeWorld,
+        triggers::Scope,
+    };
+    let (epoch, calendar) = parse_pulse_calendar(&flags[2], &flags[3])?;
+    let PulsePlanInput {
+        scenario_rows: rows,
+        observations,
+        literal_routing,
+        scripted_bindings,
+        scripted_trigger_bindings,
+        ..
+    } = read_pulse_plan(std::path::Path::new(&flags[1]), &calendar, true)?;
+    // A pulse-only scenario need not contain an events directory, and event-only
+    // scenarios need not contain a pulse directory. No unused source indexing.
+    let has_pulses = rows
+        .iter()
+        .any(|r| matches!(&r.step, ScenarioStep::Pulse { .. }));
+    let has_events = rows
+        .iter()
+        .any(|r| matches!(&r.step, ScenarioStep::Event { .. }));
+    let pulses = if has_pulses {
+        load_pulse_catalog(root)?
+    } else {
+        Default::default()
+    };
+    let events = if has_events {
+        Catalog::load(root)?
+    } else {
+        Catalog::default()
+    };
+    if !has_pulses
+        && (literal_routing
+            || !scripted_bindings.is_empty()
+            || !scripted_trigger_bindings.is_empty())
+    {
+        return Err("pulse-only routing/scripted bindings require a pulse row".into());
+    }
+    let mut world = RuntimeWorld::load(root, epoch)?;
+    apply_pulse_observations(&mut world, &observations, "plan")?;
+    for row in &rows {
+        if !world.countries.get(&row.tag).is_some_and(|f| {
+            f.triggers.scope == Scope::Country
+                && f.triggers.country.tag.as_deref() == Some(&row.tag)
+        }) {
+            return Err(format!(
+                "plan line {}: unknown or unverified country {}",
+                row.line, row.tag
+            ));
+        }
+    }
+    let mut runner = ScenarioRunner::new(
+        world,
+        &pulses,
+        &events,
+        rows.iter().map(|r| r.step.clone()).collect(),
+        Some(calendar),
+    )
+    .map_err(|e| {
+        let index = match &e {
+            ScenarioBuildError::Backwards { index, .. }
+            | ScenarioBuildError::Pulse { index, .. }
+            | ScenarioBuildError::Event { index, .. }
+            | ScenarioBuildError::WrongDue { index, .. } => Some(*index),
+            _ => None,
+        };
+        match index.and_then(|i| rows.get(i)) {
+            Some(r) => format!("plan line {}: invalid explicit scenario row: {e:?}", r.line),
+            None => format!("invalid explicit scenario: {e:?}"),
+        }
+    })?;
+    println!(
+        "Explicit caller scenario: {} ordered steps; {} observations; equal-hour file order. No automatic dispatch, random draws or option choices.",
+        rows.len(),
+        observations.len()
+    );
+    if literal_routing {
+        runner = runner.with_literal_scope_blocks();
+        println!("Explicit literal routing applies to pulse rows only.");
+    }
+    if let Some(inputs) =
+        load_plan_scripted_inputs(root, &scripted_bindings, &scripted_trigger_bindings)?
+    {
+        if let Some(triggers) = &inputs.triggers {
+            runner
+                .prepare_scripted_effects_and_triggers(
+                    &inputs.scripted,
+                    &inputs.mapping,
+                    triggers,
+                    &inputs.trigger_mapping,
+                    Default::default(),
+                )
+                .map_err(|e| {
+                    format!("scripted-effect/trigger preflight failed before execution: {e:?}")
+                })?;
+        } else {
+            runner
+                .prepare_scripted_effects(&inputs.scripted, &inputs.mapping, Default::default())
+                .map_err(|e| format!("scripted-effect preflight failed before execution: {e:?}"))?;
+        }
+        println!(
+            "Explicit caller pulse-only scripted-effect bindings: {}; scripted-trigger bindings: {}; bounded preflight complete.",
+            inputs.mapping.len(),
+            inputs.trigger_mapping.len()
+        );
+    }
+    let (mut pulse_count, mut event_count, mut effects) = (0usize, 0usize, 0usize);
+    loop {
+        let (receipts, complete, failure) = match runner.advance_budgeted(128) {
+            Ok(batch) => (batch.receipts, batch.complete, None),
+            Err(ScenarioRunError::Halted { failure, receipts }) => (receipts, false, Some(failure)),
+            Err(e) => return Err(format!("explicit scenario stopped: {e:?}")),
+        };
+        for receipt in receipts {
+            match receipt {
+                ScenarioReceipt::Pulse { index, receipt } => {
+                    let row = rows.get(index).ok_or("invalid pulse receipt index")?;
+                    let declaration = receipt.occurrence.declaration;
+                    let source = &pulses
+                        .declarations()
+                        .get(declaration)
+                        .ok_or("invalid pulse receipt declaration")?
+                        .source;
+                    pulse_count += 1;
+                    effects = effects
+                        .checked_add(receipt.applied)
+                        .ok_or("effect count overflow")?;
+                    println!(
+                        "Scenario line {} pulse declaration {declaration} hour {}: primitive effects: {}; selected branches: {}; source {} [{}:{}]",
+                        row.line,
+                        receipt.occurrence.due.0,
+                        receipt.applied,
+                        receipt.selected_branches,
+                        source.path.display(),
+                        source.wrapper,
+                        source.member
+                    );
+                }
+                ScenarioReceipt::Event { index, receipt } => {
+                    let row = rows.get(index).ok_or("invalid event receipt index")?;
+                    event_count += 1;
+                    effects = effects
+                        .checked_add(receipt.applied)
+                        .ok_or("effect count overflow")?;
+                    println!(
+                        "Scenario line {} event call {} {} hour {} option {:?}: primitive effects: {}; selected branches: {}; call source {:?}; event source {:?}",
+                        row.line,
+                        receipt.call_index,
+                        receipt.event_id,
+                        receipt.due.0,
+                        receipt.option,
+                        receipt.applied,
+                        receipt.selected_branches,
+                        receipt.call_source,
+                        receipt.event_source
+                    );
+                }
+            }
+        }
+        if complete || failure.is_some() {
+            println!(
+                "Committed scenario steps: {}; pulses: {pulse_count}; events: {event_count}; primitive effects: {effects}; hour: {}",
+                runner.completed_steps(),
+                runner.now().0
+            );
+            if !observations.is_empty() {
+                print_event_observation_outcomes(runner.world(), &observations);
+            }
+            if let Some(failure) = failure {
+                let line = rows.get(failure.index).ok_or("invalid failed row")?.line;
+                return Err(format!(
+                    "explicit scenario stopped at plan line {line}: {failure:?}; failed row rolled back, prior rows retained in memory, no replay"
+                ));
+            }
+            println!(
+                "Explicit caller schedule and modeled projection only. No original game tick equivalence or automatic hook/event dispatch."
+            );
+            return Ok(());
+        }
+    }
+}
 fn event_number<T: std::str::FromStr>(arg: &std::ffi::OsStr, label: &str) -> Result<T, String> {
     let value = arg.to_str().ok_or_else(|| format!("invalid {label}"))?;
     if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {

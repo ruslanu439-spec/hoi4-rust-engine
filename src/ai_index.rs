@@ -2,7 +2,8 @@
 //!
 //! Reads only the original common/ai_strategy, common/ai_strategy_plans, and
 //! common/ai_focuses scripts. The index does not select plans, apply values,
-//! combine weights, schedule focuses, or track activation or expiration.
+//! combine weights automatically, schedule focuses, or track activation or
+//! expiration. Literal factor arithmetic below is a separate opt-in query.
 use crate::{
     script::{self, Entry, Value},
     triggers::{self, Scope, TriggerFacts, Truth},
@@ -103,7 +104,12 @@ impl AiIndex {
                                 "non-UTF-8; invalid bytes decoded as U+FFFD",
                             );
                         }
-                        let _ = index.add_text(kind, source, &decoded);
+                        let _ = index.add_text_impl(
+                            kind,
+                            source,
+                            &decoded,
+                            matches!(decoded, std::borrow::Cow::Borrowed(_)),
+                        );
                     }
                     Err(error) => {
                         index.files.entry(kind).or_default().attempted += 1;
@@ -156,6 +162,16 @@ impl AiIndex {
     /// Add one source file. On a structural parsing error no definitions from
     /// that file are added; the original path and parser error are reported.
     pub fn add_text(&mut self, kind: AiKind, source: &Path, text: &str) -> Result<(), String> {
+        self.add_text_impl(kind, source, text, true)
+    }
+
+    fn add_text_impl(
+        &mut self,
+        kind: AiKind,
+        source: &Path,
+        text: &str,
+        source_exact_utf8: bool,
+    ) -> Result<(), String> {
         self.files.entry(kind).or_default().attempted += 1;
         let entries = match script::parse(text) {
             Ok(entries) => entries,
@@ -165,7 +181,7 @@ impl AiIndex {
             }
         };
         self.files.entry(kind).or_default().parsed += 1;
-        for entry in entries {
+        for (root_index, entry) in entries.into_iter().enumerate() {
             match entry {
                 Entry::Assign {
                     key,
@@ -182,6 +198,8 @@ impl AiIndex {
                         kind,
                         id: key,
                         source: source.to_path_buf(),
+                        root_index,
+                        source_exact_utf8,
                         raw,
                     });
                 }
@@ -273,6 +291,10 @@ pub struct AiDefinition {
     pub id: String,
     /// Relative to the installation root for definitions from load_original.
     pub source: PathBuf,
+    /// Zero-based original top-level AST entry, including unindexed entries.
+    pub root_index: usize,
+    /// False for a lossy-decoded source: exact literal projection is denied.
+    pub source_exact_utf8: bool,
     /// Full original definition body, including unsupported data and repeated keys.
     pub raw: Vec<Entry>,
 }
@@ -293,7 +315,159 @@ pub struct AiField<'a> {
     pub raw: &'a Entry,
 }
 
+/// Unsupported or absent weight is unknown; no partial term list is returned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AiWeightError {
+    NotPlan,
+    LossySource,
+    MissingWeight,
+    DuplicateWeight { first: usize, duplicate: usize },
+    UnsupportedShape { path: Vec<usize> },
+    NonliteralFactor { path: Vec<usize> },
+    TooManyTerms { weight_index: usize },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AiWeightFactor<'a> {
+    /// Path relative to the original selected definition body.
+    pub path: Vec<usize>,
+    /// Exact parsed atom text (the AST does not preserve quote delimiters);
+    /// value is its finite f64 projection.
+    pub literal: &'a str,
+    pub value: f64,
+}
+
+/// A strict extraction only; not a game-engine score or activated plan.
+/// The factor product below is an explicit caller-requested arithmetic
+/// projection, not proof of game weight interpretation or plan selection.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AiLiteralWeight<'a> {
+    pub source: &'a Path,
+    pub id: &'a str,
+    pub root_index: usize,
+    pub weight_index: usize,
+    pub factors: Vec<AiWeightFactor<'a>>,
+}
+
+impl AiLiteralWeight<'_> {
+    /// Multiply extracted factors in source order, optionally. Rounds as f64;
+    /// nonfinite or underflow-to-zero intermediate results are unknown (None).
+    /// Never called by the source index or the plan gate evaluator.
+    pub fn project_factor_product(&self) -> Option<f64> {
+        if self.factors.is_empty() || self.factors.len() > MAX_LITERAL_WEIGHT_TERMS {
+            return None;
+        }
+        let mut product = 1.0;
+        for factor in &self.factors {
+            if !factor.value.is_finite() || factor.value < 0.0 {
+                return None;
+            }
+            let next = product * factor.value;
+            if !next.is_finite() || (next == 0.0 && product != 0.0 && factor.value != 0.0) {
+                return None;
+            }
+            product = next;
+        }
+        Some(product)
+    }
+}
+
+const MAX_LITERAL_WEIGHT_TERMS: usize = 256;
+
+fn literal_weight_factor<'a>(
+    value: &'a Value,
+    path: Vec<usize>,
+) -> Result<AiWeightFactor<'a>, AiWeightError> {
+    let error = || AiWeightError::NonliteralFactor { path: path.clone() };
+    let Value::Atom(literal) = value else {
+        return Err(error());
+    };
+    // Exact bounded unsigned decimal only; no exponent, constants, variable,
+    // signed negative values, or dynamic evaluation.
+    if literal.len() > 64
+        || !literal.bytes().any(|c| c.is_ascii_digit())
+        || literal.bytes().filter(|&c| c == b'.').count() > 1
+        || !literal.bytes().all(|c| c.is_ascii_digit() || c == b'.')
+    {
+        return Err(error());
+    }
+    let value = finite_number(literal).ok_or_else(error)?;
+    if value == 0.0 && literal.bytes().any(|c| matches!(c, b'1'..=b'9')) {
+        return Err(error());
+    }
+    Ok(AiWeightFactor {
+        path,
+        literal,
+        value,
+    })
+}
+
 impl AiDefinition {
+    /// Extract one exact Plan weight={factor=... modifier={factor=...} ...}.
+    /// Conditional modifiers, base alias, other operations and malformed
+    /// declarations remain unknown, including when a condition appears false
+    /// or base factor is zero. No gate evaluation, RNG or strategy selection.
+    pub fn literal_weight_terms(&self) -> Result<AiLiteralWeight<'_>, AiWeightError> {
+        if self.kind != AiKind::Plan {
+            return Err(AiWeightError::NotPlan);
+        }
+        if !self.source_exact_utf8 {
+            return Err(AiWeightError::LossySource);
+        }
+        let mut found = self.raw.iter().enumerate().filter(|(_, entry)| {
+            matches!(assignment(entry), Some(("weight", ..)))
+                || matches!(entry, Entry::Bare(Value::Atom(name) | Value::Tagged(name, _)) if name == "weight")
+        });
+        let (weight_index, first) = found.next().ok_or(AiWeightError::MissingWeight)?;
+        if let Some((duplicate, _)) = found.next() {
+            return Err(AiWeightError::DuplicateWeight {
+                first: weight_index,
+                duplicate,
+            });
+        }
+        let Some(("weight", "=", Value::Block(body))) = assignment(first) else {
+            return Err(AiWeightError::UnsupportedShape {
+                path: vec![weight_index],
+            });
+        };
+        if body.len() > MAX_LITERAL_WEIGHT_TERMS {
+            return Err(AiWeightError::TooManyTerms { weight_index });
+        }
+        let Some((first, modifiers)) = body.split_first() else {
+            return Err(AiWeightError::UnsupportedShape {
+                path: vec![weight_index],
+            });
+        };
+        let Some(("factor", "=", value)) = assignment(first) else {
+            return Err(AiWeightError::UnsupportedShape {
+                path: vec![weight_index, 0],
+            });
+        };
+        let mut factors = vec![literal_weight_factor(value, vec![weight_index, 0])?];
+        for (index, modifier) in modifiers.iter().enumerate() {
+            let path = vec![weight_index, index + 1];
+            let Some(("modifier", "=", Value::Block(modifier))) = assignment(modifier) else {
+                return Err(AiWeightError::UnsupportedShape { path });
+            };
+            let [factor] = modifier.as_slice() else {
+                return Err(AiWeightError::UnsupportedShape { path });
+            };
+            let Some(("factor", "=", value)) = assignment(factor) else {
+                return Err(AiWeightError::UnsupportedShape { path });
+            };
+            let mut path = path;
+            path.push(0);
+            factors.push(literal_weight_factor(value, path)?);
+        }
+        Ok(AiLiteralWeight {
+            source: &self.source,
+            id: &self.id,
+            root_index: self.root_index,
+            weight_index,
+            factors,
+        })
+    }
+
     pub fn name(&self) -> Option<&str> {
         unique_atom(&self.raw, "name")
     }

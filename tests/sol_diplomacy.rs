@@ -257,4 +257,218 @@ mod tests {
             }
         }
     }
+
+    fn relation_world(tags: &[&str]) -> hoi4_data_engine::runtime::RuntimeWorld {
+        let mut world = hoi4_data_engine::runtime::RuntimeWorld::default();
+        for tag in tags {
+            world.insert_country(tag, &hoi4_data_engine::country::CountrySnapshot::default());
+        }
+        world
+    }
+
+    #[test]
+    fn selected_relation_observations_are_directional_and_require_reciprocal_pact() {
+        use hoi4_data_engine::{
+            script::parse,
+            triggers::{Truth, evaluate},
+        };
+        let f = Fixture::new();
+        f.write("history/countries/ABC - Actor.txt", "give_guarantee=DEF\ngive_military_access=DEF\ndiplomatic_relation={country=GHI relation=guarantee active=no}\ndiplomatic_relation={country=GHI relation=non_aggression_pact active=yes}");
+        f.write(
+            "history/countries/DEF - Target.txt",
+            "diplomatic_relation={country=GHI relation=military_access active=no}",
+        );
+        f.write(
+            "history/countries/GHI - Third.txt",
+            "diplomatic_relation={country=ABC relation=non_aggression_pact active=yes}",
+        );
+        let data = DiplomacyDataset::load(&f.0, Date(1936, 1, 1)).unwrap();
+        let mut world = relation_world(&["ABC", "DEF", "GHI"]);
+        let selected: Vec<_> = data.declarations.iter().map(|d| d.origin.clone()).collect();
+        assert!(
+            data.project_selected_relation_observations(&mut world, &selected[..4])
+                .is_err()
+        );
+        assert!(
+            world.countries["ABC"]
+                .triggers
+                .country
+                .guarantees
+                .is_empty()
+        );
+        assert!(
+            world.countries["DEF"]
+                .triggers
+                .country
+                .military_access_to
+                .is_empty()
+        );
+        let receipts = data
+            .project_selected_relation_observations(&mut world, &selected)
+            .unwrap();
+        assert_eq!(receipts.len(), 6);
+        for (tag, condition, expected) in [
+            ("ABC", "has_guaranteed=DEF", Truth::True),
+            ("DEF", "has_guaranteed=ABC", Truth::Unknown),
+            ("DEF", "has_military_access_to=ABC", Truth::True),
+            ("ABC", "has_military_access_to=DEF", Truth::Unknown),
+            ("ABC", "has_guaranteed=GHI", Truth::False),
+            ("GHI", "has_military_access_to=DEF", Truth::False),
+            ("ABC", "has_non_aggression_pact_with=GHI", Truth::True),
+            ("GHI", "has_non_aggression_pact_with=ABC", Truth::True),
+            ("ABC", "has_war_with=DEF", Truth::Unknown),
+        ] {
+            assert_eq!(
+                evaluate(&parse(condition).unwrap(), &world.countries[tag].triggers),
+                expected,
+                "{tag}: {condition}"
+            );
+        }
+        assert!(
+            data.project_selected_relation_observations(&mut world, &selected)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn selected_observation_rejects_conflicts_unresolved_and_mutated_provenance_atomically() {
+        let f = Fixture::new();
+        f.write("history/countries/ABC - Actor.txt", "give_guarantee=DEF\ngive_military_access=DEF\ndiplomatic_relation={country=DEF relation=guarantee active=no}\nif={give_guarantee=DEF}\nadd_to_faction=DEF\ngive_guarantee=ABC");
+        f.write("history/countries/DEF - Target.txt", "");
+        let mut data = DiplomacyDataset::load(&f.0, Date(1936, 1, 1)).unwrap();
+        let good = data.declarations[0].origin.clone();
+        let access = data.declarations[1].origin.clone();
+        let cancel = data.declarations[2].origin.clone();
+        let faction = data.declarations[3].origin.clone();
+        let same = data.declarations[4].origin.clone();
+        let conditional = data.unresolved[0].origin.clone();
+        let mut world = relation_world(&["ABC", "DEF"]);
+        for selected in [
+            vec![good.clone(), cancel.clone()],
+            vec![good.clone(), conditional],
+            vec![good.clone(), good.clone()],
+            vec![good.clone(), faction],
+            vec![good.clone(), same],
+        ] {
+            assert!(
+                data.project_selected_relation_observations(&mut world, &selected)
+                    .is_err()
+            );
+            assert!(
+                world.countries["ABC"]
+                    .triggers
+                    .country
+                    .guarantees
+                    .is_empty()
+            );
+        }
+        let mut fake = good.clone();
+        fake.actor = Some("DEF".into());
+        assert!(
+            data.project_selected_relation_observations(&mut world, &[fake])
+                .is_err()
+        );
+        world
+            .countries
+            .get_mut("DEF")
+            .unwrap()
+            .triggers
+            .country
+            .military_access_to
+            .insert("ABC".into(), false);
+        assert!(
+            data.project_selected_relation_observations(
+                &mut world,
+                &[good.clone(), access.clone()]
+            )
+            .is_err()
+        );
+        assert!(
+            world.countries["ABC"]
+                .triggers
+                .country
+                .guarantees
+                .is_empty()
+        );
+        world
+            .countries
+            .get_mut("DEF")
+            .unwrap()
+            .triggers
+            .country
+            .military_access_to
+            .clear();
+        world.countries.get_mut("DEF").unwrap().triggers.country.tag = Some("GHI".into());
+        assert!(
+            data.project_selected_relation_observations(&mut world, &[good.clone()])
+                .is_err()
+        );
+        world.countries.get_mut("DEF").unwrap().triggers.country.tag = Some("DEF".into());
+        data.declarations[0].target = Some("ABC".into());
+        data.declarations[0].raw = hoi4_data_engine::script::Value::Atom("ABC".into());
+        assert!(
+            data.project_selected_relation_observations(&mut world, &[access, good])
+                .is_err()
+        );
+        assert!(
+            world.countries["ABC"]
+                .triggers
+                .country
+                .guarantees
+                .is_empty()
+        );
+        assert!(
+            world.countries["DEF"]
+                .triggers
+                .country
+                .military_access_to
+                .is_empty()
+        );
+    }
+
+    #[test]
+    #[ignore = "requires original HOI4 installation; set HOI4_DIR"]
+    fn original_iraq_grants_britain_access_only_when_caller_selects_declaration() {
+        let root = PathBuf::from(env::var_os("HOI4_DIR").expect("set HOI4_DIR"));
+        let data = DiplomacyDataset::load(&root, Date(1936, 1, 1)).unwrap();
+        let matching: Vec<_> = data
+            .declarations
+            .iter()
+            .filter(|d| {
+                d.origin.path.ends_with("ENG - Britain.txt")
+                    && d.origin.actor.as_deref() == Some("IRQ")
+                    && d.command == "give_military_access"
+                    && d.target.as_deref() == Some("ENG")
+            })
+            .collect();
+        assert_eq!(matching.len(), 1);
+        let mut world =
+            hoi4_data_engine::runtime::RuntimeWorld::load(&root, Date(1936, 1, 1)).unwrap();
+        assert!(
+            !world.countries["ENG"]
+                .triggers
+                .country
+                .military_access_to
+                .contains_key("IRQ")
+        );
+        let receipts = data
+            .project_selected_relation_observations(&mut world, &[matching[0].origin.clone()])
+            .unwrap();
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(
+            world.countries["ENG"]
+                .triggers
+                .country
+                .military_access_to
+                .get("IRQ"),
+            Some(&true)
+        );
+        assert!(
+            !world.countries["IRQ"]
+                .triggers
+                .country
+                .military_access_to
+                .contains_key("ENG")
+        );
+    }
 }

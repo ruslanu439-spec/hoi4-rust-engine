@@ -478,3 +478,172 @@ impl TechnologyCatalog {
         })
     }
 }
+
+/// Explicit caller observations for research mechanics not modeled by the
+/// direct declaration query. These confirmations are required; they are never
+/// inferred from the date, costs, factory counts or any observed technology.
+/// ROOT is bound to the same selected country only when explicitly requested.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ResearchCompletionConfirmation {
+    pub time_completed: bool,
+    pub slot_confirmed: bool,
+    pub tree_selection_confirmed: bool,
+    pub bind_root_to_selected_country: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResearchCompletionError {
+    InvalidCountry {
+        country: String,
+    },
+    CountryScopeMismatch {
+        requested: String,
+        observed: Option<String>,
+        scope: Scope,
+    },
+    UnconfirmedConditions {
+        confirmation: ResearchCompletionConfirmation,
+    },
+    IncompleteCatalog {
+        diagnostics: usize,
+    },
+    UnknownTechnology {
+        id: String,
+    },
+    AmbiguousTechnology {
+        id: String,
+        count: usize,
+    },
+    CatalogQuery {
+        message: String,
+    },
+    AlreadyResearched,
+    ResearchStatusUnknown,
+    Blocked {
+        prerequisites: Truth,
+        allow: Truth,
+        allow_branch: Truth,
+    },
+}
+
+impl std::fmt::Display for ResearchCompletionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+impl std::error::Error for ResearchCompletionError {}
+
+/// Receipt of an explicitly confirmed canonical research-membership change.
+/// No research points, time slots, tree visibility, modifiers, equipment or
+/// building availability, statistics or other unlocks were calculated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResearchCompletionReceipt {
+    pub country: String,
+    pub technology: String,
+    pub source: String,
+    pub previous_researched: bool,
+    pub researched: bool,
+    pub prerequisites: Truth,
+    pub allow: Truth,
+    pub allow_branch: Truth,
+    pub confirmation: ResearchCompletionConfirmation,
+}
+
+impl TechnologyCatalog {
+    /// Project one caller-confirmed research completion for the exact observed
+    /// country, only if the canonical membership is explicitly false and all
+    /// direct prerequisite, allow and allow_branch observations evaluate true.
+    /// Missing facts, source ambiguity, an incomplete technology catalog or
+    /// any blocked/unresolved gate reject the change without mutation.
+    ///
+    /// This is not research simulation. The caller confirms elapsed research,
+    /// slot eligibility and selection in the actual tree independently. Only
+    /// the existing bool in country.technologies is changed false -> true;
+    /// modifiers, capabilities, unlocked items and other facts remain untouched.
+    pub fn complete_observed_research(
+        &self,
+        country: &str,
+        id: &str,
+        facts: &mut TriggerFacts,
+        confirmation: ResearchCompletionConfirmation,
+    ) -> Result<ResearchCompletionReceipt, ResearchCompletionError> {
+        use ResearchCompletionError::*;
+        if country.len() != 3
+            || !country
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        {
+            return Err(InvalidCountry {
+                country: country.to_owned(),
+            });
+        }
+        if facts.scope != Scope::Country || facts.country.tag.as_deref() != Some(country) {
+            return Err(CountryScopeMismatch {
+                requested: country.to_owned(),
+                observed: facts.country.tag.clone(),
+                scope: facts.scope,
+            });
+        }
+        if !confirmation.time_completed
+            || !confirmation.slot_confirmed
+            || !confirmation.tree_selection_confirmed
+        {
+            return Err(UnconfirmedConditions { confirmation });
+        }
+        if !self.diagnostics.is_empty() {
+            return Err(IncompleteCatalog {
+                diagnostics: self.diagnostics.len(),
+            });
+        }
+        let Some(indices) = self.by_id.get(id) else {
+            return Err(UnknownTechnology { id: id.to_owned() });
+        };
+        let [index] = indices.as_slice() else {
+            return Err(AmbiguousTechnology {
+                id: id.to_owned(),
+                count: indices.len(),
+            });
+        };
+        let tech = &self.records[*index];
+        let root = confirmation
+            .bind_root_to_selected_country
+            .then_some(&*facts);
+        let query = self
+            .query_internal(id, facts, root)
+            .map_err(|message| CatalogQuery { message })?;
+        match query.researched {
+            Truth::True => return Err(AlreadyResearched),
+            Truth::Unknown => return Err(ResearchStatusUnknown),
+            Truth::False => {}
+        }
+        if query.prerequisites != Truth::True
+            || query.allow != Truth::True
+            || query.allow_branch != Truth::True
+        {
+            return Err(Blocked {
+                prerequisites: query.prerequisites,
+                allow: query.allow,
+                allow_branch: query.allow_branch,
+            });
+        }
+        let receipt = ResearchCompletionReceipt {
+            country: country.to_owned(),
+            technology: tech.id.clone(),
+            source: tech.source.clone(),
+            previous_researched: false,
+            researched: true,
+            prerequisites: query.prerequisites,
+            allow: query.allow,
+            allow_branch: query.allow_branch,
+            confirmation,
+        };
+        // The direct query established explicit false in this exact map entry;
+        // insertion would incorrectly turn absent/unknown into a known fact.
+        *facts
+            .country
+            .technologies
+            .get_mut(id)
+            .expect("validated known incomplete technology") = true;
+        Ok(receipt)
+    }
+}
