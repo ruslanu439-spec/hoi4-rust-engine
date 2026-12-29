@@ -39,7 +39,7 @@ fn main() {
     let map = WorldMap::load(&root).unwrap();
     let topology = Topology::load(&root, &map).unwrap();
     let graph = NavigationGraph::load(&root, &map, &topology).unwrap();
-    let placements = oob.project_division_placements(map.provinces.keys().copied());
+    let placements = oob.project_division_placements_on_map(&map);
     let p = placements.placement_by_path(&[3, 0]).unwrap();
     let req = units.project_template_requirements(p).unwrap();
     let cat = Catalog::load(&root).unwrap();

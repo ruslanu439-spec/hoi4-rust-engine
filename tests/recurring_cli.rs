@@ -451,3 +451,75 @@ fn monthly_draw_witnesses_match_exact_calendar_due_and_noleap_policy() {
             .contains("Draw receipts: committed occurrences 3; witnesses 3; pending occurrences 0")
     );
 }
+
+#[test]
+fn explicit_war_capitulation_and_manpower_observations_are_canonical() {
+    let f = Fixture::new();
+    f.write(
+        "common/country_tags/a.txt",
+        "AAA=\"countries/A.txt\" BBB=\"countries/B.txt\"",
+    );
+    f.write("history/countries/BBB - B.txt", "set_country_flag=known");
+    f.write("common/on_actions/a.txt","on_actions={on_daily_AAA={effect={if={limit={NOT={has_war_with=BBB} has_capitulated=yes has_manpower>5} set_country_flag=seen}}} on_daily_BBB={effect={if={limit={has_war_with=AAA} set_country_flag=seen}}}}");
+    let plan = "country_has_war_with AAA BBB no\ncountry_capitulated AAA yes\ncountry_manpower AAA 6\npulse_series 0 AAA 0 0 0\n";
+    let r = f.run(plan);
+    assert!(r.status.success(), "stdout={} stderr={}", out(&r), err(&r));
+    assert!(out(&r).contains(
+        "Committed recurring occurrences: 1; pulses: 1; events: 0; primitive effects: 1"
+    ));
+    assert!(
+        out(&r).contains("Caller observation country_manpower AAA: supplied=6; resulting=Some(6)")
+    );
+    let reverse = f.run(&format!("{plan}pulse_series 1 BBB 1 0 1\n"));
+    assert!(!reverse.status.success());
+    assert!(err(&reverse).contains("UnknownCondition"));
+    for (header, diag) in [
+        (
+            "country_has_war_with AAA AAA yes\n",
+            "distinct country tags",
+        ),
+        (
+            "country_has_war_with AAA BBB no\ncountry_has_war_with BBB AAA yes\n",
+            "conflicting reciprocal war observation",
+        ),
+        (
+            "country_has_war_with AAA BBB yes\ncountry_has_war_with AAA BBB no\n",
+            "conflicting observation",
+        ),
+        (
+            "country_capitulated AAA no\ncountry_capitulated AAA no\n",
+            "duplicate observation",
+        ),
+        ("country_manpower AAA -1\n", "unsigned integer"),
+        (
+            "country_manpower AAA 18446744073709551616\n",
+            "overflowing manpower",
+        ),
+    ] {
+        let r = f.run(&format!("{header}pulse_series 0 AAA 0 0 0\n"));
+        assert!(!r.status.success(), "accepted {header}");
+        assert!(err(&r).contains(diag), "expected {diag}, got {}", err(&r));
+    }
+}
+#[test]
+#[ignore = "installed original SWE selected declaration29; synthetic caller observations only, not campaign state"]
+fn original_swe_prepared_cap_correction() {
+    let root = PathBuf::from(std::env::var_os("HOI4_DIR").expect("set HOI4_DIR"));
+    let f = Fixture::new();
+    let plan = "routing literal\nscripted_effect SWE_calc_communist_folkhemmet SWE_scripted_effects.txt\nscripted_effect SWE_is_norway_mostly_occupied SWE_scripted_effects.txt\nscripted_effect SWE_is_finland_mostly_occupied SWE_scripted_effects.txt\nscripted_effect SWE_is_denmark_mostly_occupied SWE_scripted_effects.txt\nscripted_effect SWE_is_ice_mostly_occupied SWE_scripted_effects.txt\nscripted_trigger is_eligible_for_train_the_sheltered SWE_scripted_triggers.txt\ncountry_dynamic_modifier SWE SWE_folkhemmet_communism no\ncountry_flag SWE SWE_has_unlocked_vattenfall_upgrade yes\ncountry_flag SWE SWE_has_activated_train_the_sheltered no\ncountry_completed_focus SWE SWE_strike_the_capitalist_beast_down no\ncountry_completed_focus SWE SWE_train_the_sheltered yes\ncountry_has_war_with SWE DEN no\ncountry_capitulated DEN yes\ncountry_flag NOR SWE_already_capped_once yes\ncountry_flag FIN SWE_already_capped_once yes\ncountry_flag DEN SWE_already_capped_once yes\ncountry_flag ICE SWE_already_capped_once yes\ncountry_variable SWE SWE_train_the_sheltered_manpower_current_manpower 120\ncountry_variable SWE SWE_train_the_sheltered_manpower_current_cap 100\nreport_country_variable SWE SWE_train_the_sheltered_manpower_current_manpower\nreport_country_variable SWE SWE_train_the_sheltered_manpower_current_cap\npulse_series 29 SWE 0 0 0\n";
+    f.write("plan.txt", plan);
+    let r = Command::new(env!("CARGO_BIN_EXE_hoi4-data-engine"))
+        .arg(root)
+        .arg("--recurring-scenario-calendar")
+        .arg(f.0.join("plan.txt"))
+        .args(["1936.1.1", "gregorian"])
+        .output()
+        .unwrap();
+    assert!(r.status.success(), "stdout={} stderr={}", out(&r), err(&r));
+    let text = out(&r);
+    println!("{text}");
+    assert!(text.contains(
+        "Committed recurring occurrences: 1; pulses: 1; events: 0; primitive effects: 1; hour: 0"
+    ));
+    assert!(text.contains("Reported country variable SWE SWE_train_the_sheltered_manpower_current_manpower: before=Some(120.0); after=Some(100.0)"));
+}

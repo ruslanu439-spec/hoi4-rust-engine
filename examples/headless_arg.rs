@@ -40,7 +40,7 @@ fn main() {
     let map = WorldMap::load(&root).expect("world map");
     let topology = Topology::load(&root, &map).expect("topology");
     let graph = NavigationGraph::load(&root, &map, &topology).expect("navigation graph");
-    let index = oob.project_division_placements(map.provinces.keys().copied());
+    let index = oob.project_division_placements_on_map(&map);
     let placement = index
         .placement_by_path(&[3, 0])
         .expect("selected declaration");

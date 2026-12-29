@@ -75,6 +75,7 @@ pub enum HaltReason {
     InvalidShape,
     WrongOrUnknownScope,
     MissingPoliticalPower,
+    MissingManpower,
     MissingCountryRatio,
     MissingVariableValue,
     UnsupportedNumericValue,
@@ -795,6 +796,7 @@ pub(crate) fn reserved_projection_effect_name(key: &str) -> bool {
             | "add_claim_by"
             | "remove_claim_by"
             | "add_political_power"
+            | "add_manpower"
             | "add_stability"
             | "add_war_support"
             | "set_stability"
@@ -948,6 +950,10 @@ fn primitive(
         "add_political_power" => {
             require_scope(scope, Scope::Country)?;
             add_country_political_power(value, &mut facts.country_political_power)
+        }
+        "add_manpower" => {
+            require_scope(scope, Scope::Country)?;
+            add_country_manpower(value, &mut facts.triggers.country.manpower)
         }
         "add_stability" | "add_war_support" | "set_stability" | "set_war_support" => {
             require_scope(scope, Scope::Country)?;
@@ -1122,6 +1128,29 @@ pub(crate) fn known_political_power_scaled(value: f64) -> Result<i64, HaltReason
     Ok(scaled)
 }
 
+/// Exact signed literal delta into the caller-observed canonical country
+/// manpower count. Stock events use both positive and negative integers.
+/// No state manpower, dynamic operands, recruitment, clamping or population
+/// formula is inferred. Missing and out-of-range results halt before writing.
+fn add_country_manpower(value: &Value, known: &mut Option<u64>) -> Result<(), HaltReason> {
+    let text = atom(value)?;
+    let digits = text
+        .strip_prefix('-')
+        .or_else(|| text.strip_prefix('+'))
+        .unwrap_or(text);
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(HaltReason::UnsupportedNumericValue);
+    }
+    let delta = text
+        .parse::<i64>()
+        .map_err(|_| HaltReason::UnsupportedNumericValue)?;
+    let before = known.ok_or(HaltReason::MissingManpower)?;
+    let after = before
+        .checked_add_signed(delta)
+        .ok_or(HaltReason::UnsupportedNumericValue)?;
+    *known = Some(after);
+    Ok(())
+}
 fn add_country_political_power(value: &Value, known: &mut Option<f64>) -> Result<(), HaltReason> {
     let delta = literal(atom(value)?)?;
     let before = known_political_power_scaled(known.ok_or(HaltReason::MissingPoliticalPower)?)?;

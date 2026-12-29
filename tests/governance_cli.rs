@@ -188,3 +188,72 @@ fn original_hun_focus_and_research_in_loaded_world() {
     ));
     assert!(text.contains("Caller observation country_technology HUN construction2: supplied=false; resulting=Some(true)"));
 }
+
+#[test]
+fn typed_root_literal_governance_rows_bind_only_caller_scopes() {
+    let f = Fixture::new();
+    f.write(
+        "common/country_tags/a.txt",
+        "AAA=\"countries/A.txt\" BBB=\"countries/B.txt\"",
+    );
+    f.write("history/countries/BBB - B.txt", "set_country_flag=known");
+    let observations = "country_flag AAA seen no\ncountry_flag BBB seen no\ncountry_flag AAA current no\ncountry_flag AAA from_state no\n";
+    let plan = format!(
+        "{observations}root_literal country:AAA country:BBB 24 confirmed ROOT={{set_country_flag=seen}} set_country_flag=current\nroot_literal state:1 country:AAA 24 confirmed ROOT={{set_country_flag=from_state}} add_core_of=BBB\n"
+    );
+    let r = f.run(&plan);
+    assert!(r.status.success(), "stdout={} stderr={}", out(&r), err(&r));
+    let text = out(&r);
+    assert!(text.contains("Scenario line 5 root literal"));
+    assert!(text.contains("root literal rows: 2"));
+    assert!(text.contains("primitive effects: 4; hour: 24"));
+    assert!(text.contains(
+        "Caller observation country_flag AAA seen: supplied=false; resulting=Some(false)"
+    ));
+    assert!(text.contains(
+        "Caller observation country_flag BBB seen: supplied=false; resulting=Some(true)"
+    ));
+    assert!(text.contains(
+        "Caller observation country_flag AAA from_state: supplied=false; resulting=Some(true)"
+    ));
+    let failed=f.run(&format!("{observations}root_literal country:AAA country:BBB 24 confirmed ROOT={{set_country_flag=seen}}\nroot_literal country:AAA country:BBB 48 confirmed ROOT={{set_country_flag=current}} unknown_effect=yes\n"));
+    assert!(!failed.status.success());
+    assert!(err(&failed).contains("scenario stopped at plan line 6"));
+    assert!(out(&failed).contains("Committed scenario steps: 1"));
+    assert!(out(&failed).contains(
+        "Caller observation country_flag BBB seen: supplied=false; resulting=Some(true)"
+    ));
+    // The failed row cannot report a receipt or change unrelated observed flags.
+    assert!(!out(&failed).contains("Scenario line 6 root literal"));
+}
+#[test]
+fn typed_root_literal_rejects_ambiguous_missing_or_malformed_rows() {
+    let f = Fixture::new();
+    for (plan, diag) in [
+        (
+            "root_literal AAA country:AAA 0 confirmed set_country_flag=x\n",
+            "typed scope",
+        ),
+        (
+            "root_literal state:01 country:AAA 0 confirmed set_country_flag=x\n",
+            "typed scope",
+        ),
+        (
+            "root_literal country:AAA state:999 0 confirmed ROOT={set_state_flag=x}\n",
+            "unknown or unverified root scope",
+        ),
+        (
+            "root_literal country:AAA country:AAA 0 inferred set_country_flag=x\n",
+            "plan line 1",
+        ),
+        (
+            "root_literal country:AAA country:AAA 0 confirmed ROOT={\n",
+            "plan line 1",
+        ),
+    ] {
+        let r = f.run(plan);
+        assert!(!r.status.success(), "accepted {plan}");
+        assert!(err(&r).contains(diag), "expected {diag}, got {}", err(&r));
+        assert!(!out(&r).contains("Committed scenario steps:"));
+    }
+}

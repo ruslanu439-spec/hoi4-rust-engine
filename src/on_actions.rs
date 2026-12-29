@@ -768,6 +768,25 @@ pub enum IntegerDrawPrepareError {
         error: IntegerDrawPulsePreviewError,
     },
 }
+/// Preparation is all-or-nothing; selection ordinals refer to the caller's plan.
+#[derive(Debug)]
+pub enum PartitionedPulsePrepareError {
+    AlreadyStarted,
+    AlreadyPrepared,
+    Bounds,
+    MissingScriptedSelection {
+        selection: usize,
+    },
+    DuplicateScriptedSelection {
+        selection: usize,
+    },
+    Overlap {
+        scripted_selection: usize,
+        draw_selection: usize,
+    },
+    Scripted(ScriptedPulsePrepareError),
+    Draw(IntegerDrawPrepareError),
+}
 const MAX_DRAW_OCCURRENCES: usize = 4096;
 const MAX_DRAW_WITNESSES: usize = 16384;
 const MAX_DRAW_TEXT_BYTES: usize = 4 * 1024 * 1024;
@@ -857,6 +876,7 @@ pub struct PulseRunner<'a> {
     started: bool,
     prepared_scripted: Option<PreparedScriptedPulses>,
     prepared_integer_draws: Option<BTreeMap<(usize, GameHour), PreparedIntegerDraw>>,
+    partitioned_scripted_selections: Option<BTreeSet<usize>>,
 }
 impl<'a> PulseRunner<'a> {
     pub fn new(
@@ -885,6 +905,7 @@ impl<'a> PulseRunner<'a> {
             started: false,
             prepared_scripted: None,
             prepared_integer_draws: None,
+            partitioned_scripted_selections: None,
         }
     }
     /// Fix an explicit civil epoch/leap policy for this runner. Dates already
@@ -938,6 +959,16 @@ impl<'a> PulseRunner<'a> {
         if self.prepared_scripted.is_some() || self.literal_scope_blocks {
             return Err(ConflictingMode);
         }
+        let prepared = self.build_integer_draws(selections)?;
+        self.prepared_integer_draws = Some(prepared);
+        Ok(())
+    }
+
+    fn build_integer_draws(
+        &self,
+        selections: Vec<PulseIntegerDrawSelection>,
+    ) -> Result<BTreeMap<(usize, GameHour), PreparedIntegerDraw>, IntegerDrawPrepareError> {
+        use IntegerDrawPrepareError::*;
         if selections.is_empty() || selections.len() > MAX_DRAW_OCCURRENCES {
             return Err(Bounds);
         }
@@ -1019,8 +1050,7 @@ impl<'a> PulseRunner<'a> {
                 },
             );
         }
-        self.prepared_integer_draws = Some(prepared);
-        Ok(())
+        Ok(prepared)
     }
 
     pub fn pending_integer_draw_occurrences(&self) -> usize {
@@ -1164,6 +1194,25 @@ impl<'a> PulseRunner<'a> {
             .values()
             .map(|selection| selection.declaration)
             .collect();
+        let prepared = self.build_scripted(
+            scripted,
+            mapping,
+            trigger_selection,
+            limits,
+            declaration_ids,
+        )?;
+        self.prepared_scripted = Some(prepared);
+        Ok(())
+    }
+
+    fn build_scripted(
+        &self,
+        scripted: &ScriptedEffectCatalog,
+        mapping: &BTreeMap<String, PathBuf>,
+        trigger_selection: Option<(&ScriptedTriggerCatalog, &BTreeMap<String, PathBuf>)>,
+        limits: ExpansionLimits,
+        declaration_ids: BTreeSet<usize>,
+    ) -> Result<PreparedScriptedPulses, ScriptedPulsePrepareError> {
         if declaration_ids.is_empty() {
             return Err(ScriptedPulsePrepareError::NoSelectedEffects);
         }
@@ -1277,10 +1326,76 @@ impl<'a> PulseRunner<'a> {
             }
             prepared.insert(declaration, blocks);
         }
-        self.prepared_scripted = Some(PreparedScriptedPulses {
+        Ok(PreparedScriptedPulses {
             blocks: prepared,
             usage,
-        });
+        })
+    }
+
+    /// Opt in to disjoint scripted and explicitly witnessed draw selections.
+    /// Only the explicitly listed scripted ordinals are expanded/routed.
+    /// Literal routing opt-in applies only to those scripted selections;
+    /// all other occurrences retain raw local behavior. The two modes cannot
+    /// share a declaration, even when the selection ordinals differ.
+    pub fn prepare_partitioned_scripted_and_draws(
+        &mut self,
+        scripted_selections: Vec<usize>,
+        scripted: &ScriptedEffectCatalog,
+        mapping: &BTreeMap<String, PathBuf>,
+        triggers: &ScriptedTriggerCatalog,
+        trigger_mapping: &BTreeMap<String, PathBuf>,
+        limits: ExpansionLimits,
+        draws: Vec<PulseIntegerDrawSelection>,
+    ) -> Result<(), PartitionedPulsePrepareError> {
+        use PartitionedPulsePrepareError::*;
+        if self.started {
+            return Err(AlreadyStarted);
+        }
+        if self.prepared_scripted.is_some() || self.prepared_integer_draws.is_some() {
+            return Err(AlreadyPrepared);
+        }
+        if scripted_selections.is_empty() || scripted_selections.len() > MAX_SCENARIO_STEPS {
+            return Err(Bounds);
+        }
+        let selected: BTreeMap<_, _> = self
+            .plan
+            .pending
+            .iter()
+            .map(|(key, s)| (key.1, s.declaration))
+            .collect();
+        let mut ordinals = BTreeSet::new();
+        let mut declarations = BTreeMap::new();
+        for selection in scripted_selections {
+            let declaration = *selected
+                .get(&selection)
+                .ok_or(MissingScriptedSelection { selection })?;
+            if !ordinals.insert(selection) {
+                return Err(DuplicateScriptedSelection { selection });
+            }
+            declarations.entry(declaration).or_insert(selection);
+        }
+        // Validate all exact draw witnesses before checking declaration overlap.
+        let prepared_draws = self.build_integer_draws(draws).map_err(Draw)?;
+        for ((selection, _), p) in &prepared_draws {
+            if let Some(&scripted_selection) = declarations.get(&p.witness.declaration) {
+                return Err(Overlap {
+                    scripted_selection,
+                    draw_selection: *selection,
+                });
+            }
+        }
+        let prepared_scripted = self
+            .build_scripted(
+                scripted,
+                mapping,
+                Some((triggers, trigger_mapping)),
+                limits,
+                declarations.into_keys().collect(),
+            )
+            .map_err(Scripted)?;
+        self.prepared_scripted = Some(prepared_scripted);
+        self.prepared_integer_draws = Some(prepared_draws);
+        self.partitioned_scripted_selections = Some(ordinals);
         Ok(())
     }
 
@@ -1570,7 +1685,8 @@ impl<'a> PulseRunner<'a> {
                 break;
             };
             self.now = occurrence.due;
-            if self.prepared_integer_draws.is_some()
+            if self.partitioned_scripted_selections.is_none()
+                && self.prepared_integer_draws.is_some()
                 && (self.literal_scope_blocks || self.prepared_scripted.is_some())
             {
                 let failure = PulseFailure {
@@ -1599,7 +1715,12 @@ impl<'a> PulseRunner<'a> {
                 }
                 continue;
             }
-            if self.prepared_scripted.is_some() {
+            if self.prepared_scripted.is_some()
+                && self
+                    .partitioned_scripted_selections
+                    .as_ref()
+                    .is_none_or(|ordinals| ordinals.contains(&occurrence.selection))
+            {
                 match self.execute_prepared_scripted_occurrence(&occurrence) {
                     Ok((applied, selected_branches)) => receipts.push(PulseReceipt {
                         occurrence,
@@ -1615,7 +1736,7 @@ impl<'a> PulseRunner<'a> {
                 continue;
             }
 
-            if self.literal_scope_blocks {
+            if self.literal_scope_blocks && self.partitioned_scripted_selections.is_none() {
                 match self.execute_literal_occurrence(&occurrence) {
                     Ok((applied, selected_branches)) => receipts.push(PulseReceipt {
                         occurrence,
@@ -2938,62 +3059,112 @@ impl<'p, 'e> RecurringScenarioRunner<'p, 'e> {
             limits,
         )
     }
-    /// Draw witness selection ordinals refer to the full recurring scenario
-    /// caller list. Event rows are not eligible pulse draw sources.
-    pub fn prepare_integer_draws(
-        &mut self,
-        mut selections: Vec<PulseIntegerDrawSelection>,
+    fn full_draw_error(&self, error: IntegerDrawPrepareError) -> IntegerDrawPrepareError {
+        let full = |ordinal: usize| self.pulse_ordinals.get(ordinal).copied().unwrap_or(ordinal);
+        use IntegerDrawPrepareError::*;
+        match error {
+            MissingSelection { selection } => MissingSelection {
+                selection: full(selection),
+            },
+            WitnessMismatch { selection, due } => WitnessMismatch {
+                selection: full(selection),
+                due,
+            },
+            OutsideSchedule { selection, due } => OutsideSchedule {
+                selection: full(selection),
+                due,
+            },
+            DuplicateOccurrence { selection, due } => DuplicateOccurrence {
+                selection: full(selection),
+                due,
+            },
+            InvalidDraw {
+                selection,
+                due,
+                source,
+                error,
+            } => InvalidDraw {
+                selection: full(selection),
+                due,
+                source,
+                error,
+            },
+            error => error,
+        }
+    }
+    fn remap_draws(
+        &self,
+        draws: &mut [PulseIntegerDrawSelection],
     ) -> Result<(), IntegerDrawPrepareError> {
-        for witness in &mut selections {
+        for witness in draws {
             let selection = witness.selection;
             witness.selection = self
                 .pulse_ordinals
                 .binary_search(&selection)
                 .map_err(|_| IntegerDrawPrepareError::MissingSelection { selection })?;
         }
+        Ok(())
+    }
+    /// Draw witness selection ordinals refer to the full recurring scenario
+    /// caller list. Event rows are not eligible pulse draw sources.
+    pub fn prepare_integer_draws(
+        &mut self,
+        mut selections: Vec<PulseIntegerDrawSelection>,
+    ) -> Result<(), IntegerDrawPrepareError> {
+        self.remap_draws(&mut selections)?;
         self.runner
             .prepare_integer_draws(selections)
+            .map_err(|e| self.full_draw_error(e))
+    }
+    /// Both scripted and draw ordinals refer to the full recurring caller list.
+    pub fn prepare_partitioned_scripted_and_draws(
+        &mut self,
+        mut scripted_selections: Vec<usize>,
+        scripted: &ScriptedEffectCatalog,
+        mapping: &BTreeMap<String, PathBuf>,
+        triggers: &ScriptedTriggerCatalog,
+        trigger_mapping: &BTreeMap<String, PathBuf>,
+        limits: ExpansionLimits,
+        mut draws: Vec<PulseIntegerDrawSelection>,
+    ) -> Result<(), PartitionedPulsePrepareError> {
+        use PartitionedPulsePrepareError::*;
+        for selection in &mut scripted_selections {
+            *selection = self.pulse_ordinals.binary_search(selection).map_err(|_| {
+                MissingScriptedSelection {
+                    selection: *selection,
+                }
+            })?;
+        }
+        self.remap_draws(&mut draws).map_err(Draw)?;
+        self.runner
+            .prepare_partitioned_scripted_and_draws(
+                scripted_selections,
+                scripted,
+                mapping,
+                triggers,
+                trigger_mapping,
+                limits,
+                draws,
+            )
             .map_err(|error| {
-                // Translate native pulse-only error ordinals to the full caller
-                // selection list used by this wrapper and its receipts.
                 let full =
                     |ordinal: usize| self.pulse_ordinals.get(ordinal).copied().unwrap_or(ordinal);
                 match error {
-                    IntegerDrawPrepareError::MissingSelection { selection } => {
-                        IntegerDrawPrepareError::MissingSelection {
-                            selection: full(selection),
-                        }
-                    }
-                    IntegerDrawPrepareError::WitnessMismatch { selection, due } => {
-                        IntegerDrawPrepareError::WitnessMismatch {
-                            selection: full(selection),
-                            due,
-                        }
-                    }
-                    IntegerDrawPrepareError::OutsideSchedule { selection, due } => {
-                        IntegerDrawPrepareError::OutsideSchedule {
-                            selection: full(selection),
-                            due,
-                        }
-                    }
-                    IntegerDrawPrepareError::DuplicateOccurrence { selection, due } => {
-                        IntegerDrawPrepareError::DuplicateOccurrence {
-                            selection: full(selection),
-                            due,
-                        }
-                    }
-                    IntegerDrawPrepareError::InvalidDraw {
-                        selection,
-                        due,
-                        source,
-                        error,
-                    } => IntegerDrawPrepareError::InvalidDraw {
+                    MissingScriptedSelection { selection } => MissingScriptedSelection {
                         selection: full(selection),
-                        due,
-                        source,
-                        error,
                     },
-                    error => error,
+                    DuplicateScriptedSelection { selection } => DuplicateScriptedSelection {
+                        selection: full(selection),
+                    },
+                    Overlap {
+                        scripted_selection,
+                        draw_selection,
+                    } => Overlap {
+                        scripted_selection: full(scripted_selection),
+                        draw_selection: full(draw_selection),
+                    },
+                    Draw(e) => Draw(self.full_draw_error(e)),
+                    e => e,
                 }
             })
     }

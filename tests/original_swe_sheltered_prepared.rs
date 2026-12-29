@@ -210,3 +210,152 @@ fn complete_original_swe_cap_correction_with_explicit_prepared_bindings_and_lite
         triggers_before
     );
 }
+
+#[test]
+#[ignore = "requires installed original HOI4_DIR; independent explicitly selected projections"]
+fn original_swe_and_ins_partitioned_calendar_world() {
+    use hoi4_data_engine::{
+        effects::ExplicitIntegerVariableDraw,
+        events::Catalog,
+        on_actions::{
+            PulseIntegerDrawSelection, RecurringScenarioReceipt, RecurringScenarioRunner,
+            RecurringScenarioSelection,
+        },
+        scheduler::{CalendarMonthSeries, CivilCalendar, ClockLabel, DateLabel, LeapPolicy},
+    };
+    let root = PathBuf::from(std::env::var_os("HOI4_DIR").expect("HOI4_DIR"));
+    let mut p = PulseCatalog::default();
+    for file in [
+        "common/on_actions/09_aat_on_actions.txt",
+        "common/on_actions/16_taog_on_actions.txt",
+    ] {
+        p.add_text(file, &std::fs::read_to_string(root.join(file)).unwrap())
+            .unwrap();
+    }
+    let find = |tag: &str, period: Period, blocks: Option<usize>| {
+        let ids: Vec<_> = p
+            .declarations()
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| {
+                d.hook.tag.as_deref() == Some(tag)
+                    && d.hook.period == period
+                    && blocks.is_none_or(|n| d.effect_members.len() == n)
+            })
+            .collect();
+        assert_eq!(ids.len(), 1);
+        ids[0].0
+    };
+    let swe = find("SWE", Period::Weekly, Some(2));
+    let ins = find("INS", Period::Monthly, None);
+    let mut w = world(120., Some(100.));
+    let mut history =
+        RuntimeWorld::load(&root, hoi4_data_engine::history::Date(1936, 1, 1)).unwrap();
+    let mut f = history.countries.remove("INS").unwrap();
+    let variable = "INS_the_three_year_plan_modifier_production_speed_buildings_factor";
+    assert_eq!(f.variables[variable], -0.1);
+    f.triggers
+        .country
+        .completed_focuses
+        .insert("INS_the_three_year_plan".into(), true);
+    f.triggers
+        .country
+        .flags
+        .insert("INS_three_year_plan_capped".into(), false);
+    w.countries.insert("INS".into(), f);
+    let cal = CivilCalendar::new(DateLabel::new(1936, 1, 1), LeapPolicy::Gregorian).unwrap();
+    let series =
+        CalendarMonthSeries::new(cal, ClockLabel::new(DateLabel::new(1936, 1, 1), 0), 3).unwrap();
+    let scope = PulseScope::Country("INS".into());
+    let event_catalog = Catalog::default();
+    let mut runner = RecurringScenarioRunner::new(
+        w,
+        &p,
+        &event_catalog,
+        vec![
+            RecurringScenarioSelection::Pulse(Selection {
+                declaration: swe,
+                scope: PulseScope::Country("SWE".into()),
+                schedule: Schedule::Once(GameHour(0)),
+            }),
+            RecurringScenarioSelection::Pulse(Selection {
+                declaration: ins,
+                scope: scope.clone(),
+                schedule: Schedule::CalendarMonthly(series),
+            }),
+        ],
+        Some(cal),
+    )
+    .unwrap()
+    .with_literal_scope_blocks();
+    let scripted = ScriptedEffectCatalog::load_original(&root).unwrap();
+    let triggers = ScriptedTriggerCatalog::load_original(&root).unwrap();
+    let effect_bindings =
+        BTreeMap::from_iter(EFFECTS.map(|name| (name.to_string(), PathBuf::from(EFFECT_SOURCE))));
+    let trigger_bindings = BTreeMap::from([(ELIGIBLE.to_owned(), PathBuf::from(TRIGGER_SOURCE))]);
+    let draws = [0, 744, 1440]
+        .into_iter()
+        .map(|due| PulseIntegerDrawSelection {
+            selection: 1,
+            due: GameHour(due),
+            declaration: ins,
+            source: p.declarations()[ins].source.clone(),
+            scope: scope.clone(),
+            draws: vec![ExplicitIntegerVariableDraw {
+                block: 0,
+                entry: 0,
+                variable: "INS_random_seed".into(),
+                min: 1,
+                max: 100,
+                value: 42,
+            }],
+        })
+        .collect();
+    runner
+        .prepare_partitioned_scripted_and_draws(
+            vec![0],
+            &scripted,
+            &effect_bindings,
+            &triggers,
+            &trigger_bindings,
+            ExpansionLimits::default(),
+            draws,
+        )
+        .unwrap();
+    assert_eq!(runner.pending_integer_draw_occurrences(), 3);
+    let a = runner.advance_budgeted(1).unwrap();
+    assert!(
+        matches!(&a.receipts[0],RecurringScenarioReceipt::Pulse{selection:0,receipt} if receipt.applied==1&&receipt.occurrence.due==GameHour(0))
+    );
+    assert_eq!(runner.world().countries["SWE"].variables[CURRENT], 100.);
+    assert_eq!(runner.world().countries["INS"].variables[variable], -0.1);
+    for (due, expected, pending) in [(0, -0.09, 2), (744, -0.08, 1), (1440, -0.07, 0)] {
+        let a = runner.advance_budgeted(1).unwrap();
+        assert!(
+            matches!(&a.receipts[0],RecurringScenarioReceipt::Pulse{selection:1,receipt} if receipt.applied==2&&receipt.occurrence.due==GameHour(due))
+        );
+        assert_eq!(
+            runner.world().countries["INS"].variables[variable],
+            expected
+        );
+        assert_eq!(runner.pending_integer_draw_occurrences(), pending);
+        assert_eq!(
+            runner.committed_integer_draws(1, GameHour(due)).unwrap()[0].value,
+            42
+        );
+        assert!(
+            runner.world().countries["INS"]
+                .triggers
+                .observed_date
+                .is_none()
+        );
+    }
+    assert_eq!(runner.completed_occurrences(), 4);
+    assert_eq!(runner.world().countries["SWE"].variables[CURRENT], 100.);
+    assert!(
+        runner.world().countries["SWE"]
+            .triggers
+            .observed_date
+            .is_none()
+    );
+}

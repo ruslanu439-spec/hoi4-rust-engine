@@ -1,8 +1,8 @@
 use hoi4_data_engine::{WorldMap, script::audit_original_scripts, topology::Topology};
 use std::{path::PathBuf, process::ExitCode, time::Instant};
-const PULSE_PLAN_USAGE: &str = "Usage: hoi4-data-engine <installation> --pulse-plan-calendar <plan.txt> <epoch YYYY.M.D> <gregorian|noleap>\nPlan lines: <declaration_index> <TAG> <first_hour> <interval_hours> <last_hour>. Optional first directive: routing literal (explicit literal country/state wrappers in root and selected branch bodies; default local-only; directly nested/dynamic scopes unsupported). Optional explicit scripted_effect NAME FILENAME and scripted_trigger NAME FILENAME mappings before observations/selections (exact direct .txt basename in common/scripted_effects or common/scripted_triggers; quote a basename containing spaces, no implicit name resolution). Optional caller observations BEFORE selections: global_flag NAME yes|no; country_flag TAG NAME yes|no; country_surrender TAG DECIMAL (0..1); country_variable TAG NAME DECIMAL (signed, abs<=999999.999); country_idea TAG NAME yes|no (observation only); country_political_power TAG DECIMAL (-500..2000); country_completed_focus TAG NAME yes|no; country_original_tag TAG ORIGINAL_TAG; country_technology TAG NAME yes|no; country_dynamic_modifier TAG NAME yes|no; state_dynamic_modifier ID NAME yes|no; state_fully_controlled_by ID TAG yes|no; dlc \"NAME\" yes|no (uniform caller observation, not installed entitlement; max 64). Decimal values use an integer part and at most 3 fractional digits; do not infer missing observations or override known history. Zero interval requires equal first/last (one shot); blank and # comment lines allowed. Explicit caller order for ties; no original dispatch inferred. Limits: 1 MiB plan, 1024 combined scripted-effect/trigger mappings, 4096 observations, 4096 selections, 1000000 occurrences; receipt batches <= 4096.";
-const EVENT_CLI_USAGE: &str = "Usage: hoi4-data-engine <installation> --event-list <offset> <limit 1..256> | --event-inspect <call-index> <TAG> <history-epoch YYYY.M.D> | --event-run <call-index> <TAG> <history-epoch YYYY.M.D> <start-hour> <through-hour> confirmed [option-ordinal] [--observations FILE]\nOptional observations-only file: global_flag NAME yes|no, country_flag TAG NAME yes|no, country_surrender TAG DECIMAL, country_variable TAG NAME DECIMAL, country_idea TAG NAME yes|no, country_political_power TAG DECIMAL, country_completed_focus TAG NAME yes|no, country_original_tag TAG ORIGINAL_TAG, country_technology TAG NAME yes|no, country_dynamic_modifier TAG NAME yes|no, dlc \"NAME\" yes|no (uniform caller observation, max 64); country facts must target TAG; max 1 MiB/4096 observations.\nThe literal confirmed token declares that the caller reached the exact indexed invocation in this country scope. Explicit hours only, no random draws, automatic dispatch, or automatic option choice. Epoch loads history; no runtime calendar or date observation inferred. Options are zero-based and require an observed true gate.";
-const SCENARIO_CLI_USAGE: &str = "Usage: hoi4-data-engine <installation> --scenario-calendar <plan.txt> <epoch YYYY.M.D> <gregorian|noleap>\nFinite ordered rows: pulse DECLARATION TAG HOUR; event CALL TAG SCHEDULED_HOUR DUE_HOUR confirmed OPTION; focus_complete ID TAG HOUR confirmed; research_complete ID TAG HOUR time_confirmed slot_confirmed tree_confirmed root_selected|root_unbound. Focus confirmation means normal selected tree/time/cost paid, not bypassed; research confirmations are explicit elapsed time, eligible slot and chosen tree, not simulated. Known incomplete facts required. OPTION is explicit zero-based ordinal or none for no-option event. Due hours nondecreasing, equal-hour file order. Same observation and optional routing/scripted-binding headers as pulse plans (bindings/routing affect pulses only). Limits: 1 MiB, 4096 rows, 4096 observations including <=64 DLC, 1024 combined bindings. No random draws, inferred dispatch, or auto choices. Failed row rolls back; prior successful rows retained in memory.";
+const PULSE_PLAN_USAGE: &str = "Usage: hoi4-data-engine <installation> --pulse-plan-calendar <plan.txt> <epoch YYYY.M.D> <gregorian|noleap>\nPlan lines: <declaration_index> <TAG> <first_hour> <interval_hours> <last_hour>. Optional first directive: routing literal (explicit literal country/state wrappers in root and selected branch bodies; default local-only; directly nested/dynamic scopes unsupported). Optional explicit scripted_effect NAME FILENAME and scripted_trigger NAME FILENAME mappings before observations/selections (exact direct .txt basename in common/scripted_effects or common/scripted_triggers; quote a basename containing spaces, no implicit name resolution). Optional caller observations BEFORE selections: global_flag NAME yes|no; country_flag TAG NAME yes|no; country_surrender TAG DECIMAL (0..1); country_variable TAG NAME DECIMAL (signed, abs<=999999.999); country_idea TAG NAME yes|no (observation only); country_political_power TAG DECIMAL (-500..2000); country_completed_focus TAG NAME yes|no; country_original_tag TAG ORIGINAL_TAG; country_technology TAG NAME yes|no; country_dynamic_modifier TAG NAME yes|no; country_has_war_with TAG OTHER yes|no; country_capitulated TAG yes|no; country_manpower TAG U64; state_dynamic_modifier ID NAME yes|no; state_fully_controlled_by ID TAG yes|no; dlc \"NAME\" yes|no (uniform caller observation, not installed entitlement; max 64). Decimal values use an integer part and at most 3 fractional digits; do not infer missing observations or override known history. Zero interval requires equal first/last (one shot); blank and # comment lines allowed. Explicit caller order for ties; no original dispatch inferred. Limits: 1 MiB plan, 1024 combined scripted-effect/trigger mappings, 4096 observations, 4096 selections, 1000000 occurrences; receipt batches <= 4096.";
+const EVENT_CLI_USAGE: &str = "Usage: hoi4-data-engine <installation> --event-list <offset> <limit 1..256> | --event-inspect <call-index> <TAG> <history-epoch YYYY.M.D> | --event-run <call-index> <TAG> <history-epoch YYYY.M.D> <start-hour> <through-hour> confirmed [option-ordinal] [--observations FILE]\nOptional observations-only file: global_flag NAME yes|no, country_flag TAG NAME yes|no, country_surrender TAG DECIMAL, country_variable TAG NAME DECIMAL, country_idea TAG NAME yes|no, country_political_power TAG DECIMAL, country_completed_focus TAG NAME yes|no, country_original_tag TAG ORIGINAL_TAG, country_technology TAG NAME yes|no, country_dynamic_modifier TAG NAME yes|no, country_has_war_with TAG OTHER yes|no, country_capitulated TAG yes|no, country_manpower TAG U64, dlc \"NAME\" yes|no (uniform caller observation, max 64); country facts must target TAG; max 1 MiB/4096 observations.\nThe literal confirmed token declares that the caller reached the exact indexed invocation in this country scope. Explicit hours only, no random draws, automatic dispatch, or automatic option choice. Epoch loads history; no runtime calendar or date observation inferred. Options are zero-based and require an observed true gate.";
+const SCENARIO_CLI_USAGE: &str = "Usage: hoi4-data-engine <installation> --scenario-calendar <plan.txt> <epoch YYYY.M.D> <gregorian|noleap>\nFinite ordered rows: pulse DECLARATION TAG HOUR; event CALL TAG SCHEDULED_HOUR DUE_HOUR confirmed OPTION; focus_complete ID TAG HOUR confirmed; research_complete ID TAG HOUR time_confirmed slot_confirmed tree_confirmed root_selected|root_unbound; root_literal CURRENT_SCOPE ROOT_SCOPE HOUR confirmed SCRIPT (typed country:TAG or state:ID, caller-provided single-line script, <=64KiB, no inferred context). Focus confirmation means normal selected tree/time/cost paid, not bypassed; research confirmations are explicit elapsed time, eligible slot and chosen tree, not simulated. Known incomplete facts required. OPTION is explicit zero-based ordinal or none for no-option event. Due hours nondecreasing, equal-hour file order. Same observation and optional routing/scripted-binding headers as pulse plans (bindings/routing affect pulses only). Limits: 1 MiB, 4096 rows, 4096 observations including <=64 DLC, 1024 combined bindings. No random draws, inferred dispatch, or auto choices. Failed row rolls back; prior successful rows retained in memory.";
 const AI_OBSERVE_USAGE: &str = "Usage: hoi4-data-engine <installation> --ai-observe <plan|strategy|focus> <exact filename.txt> <id> <TAG> <history epoch YYYY.M.D> [--observations FILE]\nObservations file: common event-observation directives for selected TAG, plus country_original_tag TAG ORIGINAL_TAG, historical_focus yes|no and game_rule RULE OPTION. Explicit caller facts only; no settings or original identity inferred. Exact UTF-8 source <=16 MiB; max 1 MiB observation file/4096 directives/128 rules/64 DLC, up to 64 ordered focus rows shown with omitted count. Read-only; no assignment, ranking or selection.";
 const PULSE_DRAW_USAGE: &str = "Usage: hoi4-data-engine <installation> --pulse-preview-draw INDEX TAG EPOCH DRAWS.txt [--observations FILE]\nDraw rows: draw BLOCK ENTRY VARIABLE MIN MAX VALUE (zero-based effect block/entry; exact signed integer witness, min inclusive/max exclusive). Max 1 MiB/64 draw witnesses. Optional existing selected-country observation file excludes global_flag: this preview is local-only, no world globals. History epoch only; no clock advancement. All selected declaration blocks must complete. Read-only projected named or changed local variables only; no RNG, automatic dispatch or world mutation.";
 const RECURRING_SCENARIO_USAGE: &str = "Usage: hoi4-data-engine <installation> --recurring-scenario-calendar PLAN EPOCH gregorian|noleap\nRows: pulse_series INDEX TAG FIRST INTERVAL LAST (zero interval only when FIRST==LAST; positive recurrence only for supported daily/weekly hooks); pulse_monthly INDEX TAG YYYY.M.D HOUR COUNT (explicit same day 1..28/hour 0..23 under caller calendar, monthly hooks only); event CALL TAG SCHEDULED DUE confirmed OPTION (zero-based ordinal or none). Rows need not be chronological: due hour then full caller row ordinal. Same strict observation/routing/script-binding headers as pulse plans, routing/bindings pulse-only. Optional recurring-only integer_draw SELECTION DUE INDEX TAG FILENAME WRAPPER MEMBER BLOCK ENTRY VARIABLE MIN MAX VALUE headers before selections; fully explicit zero-based caller selection/source coordinates. Draw mode local-only (no routing/script bindings/global_flag/state observations), <=4096 witnessed occurrences/16384 witnesses; no inferred RNG. Optional report_country_variable TAG NAME headers before rows (read-only initial/final names, max128). Max 1 MiB, 4096 selections, 1000000 occurrences including events; bounded 128 receipt batches and first 128 detailed receipts, aggregate all rows. No auto dispatch or inferred recurrence; failed row rolls back.";
@@ -1194,6 +1194,19 @@ enum PulseObservation {
         tag: String,
         value: bool,
     },
+    CountryHasWarWith {
+        tag: String,
+        other: String,
+        value: bool,
+    },
+    CountryCapitulated {
+        tag: String,
+        value: bool,
+    },
+    CountryManpower {
+        tag: String,
+        value: u64,
+    },
 }
 impl PulseObservation {
     fn key(&self) -> (u8, String, String) {
@@ -1211,6 +1224,9 @@ impl PulseObservation {
             Self::CountryDynamicModifier { tag, name, .. } => (10, tag.clone(), name.clone()),
             Self::StateDynamicModifier { id, name, .. } => (11, id.to_string(), name.clone()),
             Self::StateFullyControlledBy { id, tag, .. } => (12, id.to_string(), tag.clone()),
+            Self::CountryHasWarWith { tag, other, .. } => (13, tag.clone(), other.clone()),
+            Self::CountryCapitulated { tag, .. } => (14, tag.clone(), String::new()),
+            Self::CountryManpower { tag, .. } => (15, tag.clone(), String::new()),
         }
     }
 }
@@ -1398,6 +1414,9 @@ fn parse_pulse_observation(
             | "country_dynamic_modifier"
             | "state_dynamic_modifier"
             | "state_fully_controlled_by"
+            | "country_has_war_with"
+            | "country_capitulated"
+            | "country_manpower"
             | "dlc"
     ) {
         return None;
@@ -1497,6 +1516,41 @@ fn parse_pulse_observation(
                 name: symbol(name)?,
                 value: yes_no(value)?,
             }),
+            ("country_has_war_with", [_, country, other, value]) => {
+                let tag = tag(country)?;
+                if !pulse_plan_tag(other)
+                    || !other.bytes().any(|b| b.is_ascii_uppercase())
+                    || !tag.bytes().any(|b| b.is_ascii_uppercase())
+                {
+                    return Err("expected literal country tags".into());
+                }
+                if tag == *other {
+                    return Err("war observation requires distinct country tags".into());
+                }
+                Ok(PulseObservation::CountryHasWarWith {
+                    tag,
+                    other: (*other).to_owned(),
+                    value: yes_no(value)?,
+                })
+            }
+            ("country_capitulated", [_, country, value]) => {
+                Ok(PulseObservation::CountryCapitulated {
+                    tag: tag(country)?,
+                    value: yes_no(value)?,
+                })
+            }
+            ("country_manpower", [_, country, value]) => {
+                if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err("expected unsigned integer manpower observation".into());
+                }
+                let value = value
+                    .parse::<u64>()
+                    .map_err(|_| "overflowing manpower observation")?;
+                Ok(PulseObservation::CountryManpower {
+                    tag: tag(country)?,
+                    value,
+                })
+            }
             ("country_dynamic_modifier", [_, country, name, value]) => {
                 Ok(PulseObservation::CountryDynamicModifier {
                     tag: tag(country)?,
@@ -2103,6 +2157,55 @@ fn read_pulse_plan(
                     };
                     (tag, GovernanceStep::Scenario(step))
                 }
+                ["root_literal", current, root, at, "confirmed", ..] => {
+                    let scope = |token: &str| -> Result<PulseScope, String> {
+                        if let Some(tag) = token.strip_prefix("country:") {
+                            if pulse_plan_tag(tag) && tag.bytes().any(|b| b.is_ascii_uppercase()) {
+                                return Ok(PulseScope::Country(tag.to_owned()));
+                            }
+                        } else if let Some(id) = token.strip_prefix("state:") {
+                            if !id.is_empty()
+                                && !id.starts_with('0')
+                                && id.bytes().all(|b| b.is_ascii_digit())
+                            {
+                                if let Ok(id) = id.parse::<u32>() {
+                                    return Ok(PulseScope::State(id));
+                                }
+                            }
+                        }
+                        Err(fail("expected typed scope country:TAG or state:ID"))
+                    };
+                    // Preserve the original inline script tail, including its
+                    // whitespace and quoted atoms, rather than rebuilding tokens.
+                    let mut tail = line;
+                    for _ in 0..5 {
+                        let (_, rest) = tail
+                            .trim_start()
+                            .split_once(char::is_whitespace)
+                            .ok_or_else(|| fail("missing root literal source text"))?;
+                        tail = rest;
+                    }
+                    let source_text = tail.trim();
+                    if source_text.is_empty() || source_text.len() > 64 * 1024 {
+                        return Err(fail(
+                            "root literal source text must be nonempty and <=64 KiB",
+                        ));
+                    }
+                    let current = scope(current)?;
+                    let root = scope(root)?;
+                    let step = GovernanceStep::RootBoundLiteral {
+                        at: hour(at, "root literal hour")?,
+                        caller_confirmed: Truth::True,
+                        actions: vec![
+                            hoi4_data_engine::on_actions::RootBoundLiteralActionSelection {
+                                current,
+                                root,
+                                source_text: source_text.to_owned(),
+                            },
+                        ],
+                    };
+                    (String::new(), step)
+                }
                 ["focus_complete", id, country, at, "confirmed"] => {
                     let tag = tag(country)?;
                     if !pulse_observation_symbol(id) || id.len() > 128 {
@@ -2145,7 +2248,7 @@ fn read_pulse_plan(
                 }
                 _ => {
                     return Err(fail(
-                        "expected pulse DECLARATION TAG HOUR, event CALL TAG SCHEDULED_HOUR DUE_HOUR confirmed OPTION, focus_complete ID TAG HOUR confirmed, or research_complete ID TAG HOUR time_confirmed slot_confirmed tree_confirmed root_selected|root_unbound",
+                        "expected pulse DECLARATION TAG HOUR, event CALL TAG SCHEDULED_HOUR DUE_HOUR confirmed OPTION, focus_complete ID TAG HOUR confirmed, research_complete ID TAG HOUR time_confirmed slot_confirmed tree_confirmed root_selected|root_unbound, or root_literal CURRENT_SCOPE ROOT_SCOPE HOUR confirmed SCRIPT",
                     ));
                 }
             };
@@ -2324,6 +2427,53 @@ fn apply_pulse_observations(
                     name.clone(),
                     *value,
                 ),
+                PulseObservation::CountryHasWarWith { tag, other, value } => {
+                    let reciprocal = country(world, other)?
+                        .triggers
+                        .country
+                        .wars_with
+                        .get(tag)
+                        .copied();
+                    if reciprocal.is_some_and(|known| known != *value) {
+                        return Err("conflicting reciprocal war observation".into());
+                    }
+                    // Record exactly the named direction, never the reciprocal.
+                    insert(
+                        &mut country(world, tag)?.triggers.country.wars_with,
+                        other.clone(),
+                        *value,
+                    )
+                }
+                PulseObservation::CountryCapitulated { tag, value } => {
+                    let slot = &mut country(world, tag)?.triggers.country.capitulated;
+                    match *slot {
+                        Some(old) if old == *value => {
+                            Err("duplicate known observation from initialized history/world".into())
+                        }
+                        Some(_) => Err(
+                            "conflicting known observation from initialized history/world".into(),
+                        ),
+                        None => {
+                            *slot = Some(*value);
+                            Ok(())
+                        }
+                    }
+                }
+                PulseObservation::CountryManpower { tag, value } => {
+                    let slot = &mut country(world, tag)?.triggers.country.manpower;
+                    match *slot {
+                        Some(old) if old == *value => {
+                            Err("duplicate known observation from initialized history/world".into())
+                        }
+                        Some(_) => Err(
+                            "conflicting known observation from initialized history/world".into(),
+                        ),
+                        None => {
+                            *slot = Some(*value);
+                            Ok(())
+                        }
+                    }
+                }
                 PulseObservation::CountryDynamicModifier { tag, name, value } => insert(
                     &mut country(world, tag)?.triggers.country.dynamic_modifiers,
                     name.clone(),
@@ -3134,7 +3284,7 @@ fn run_scenario_cli(root: &std::path::Path, flags: &[std::ffi::OsString]) -> Res
         events::Catalog,
         on_actions::{
             GovernanceBuildError, GovernanceReceipt, GovernanceRunError, GovernanceScenarioRunner,
-            GovernanceStep, ScenarioStep,
+            GovernanceStep, PulseScope, ScenarioStep,
         },
         production::Catalog as ProductionCatalog,
         runtime::RuntimeWorld,
@@ -3174,7 +3324,10 @@ fn run_scenario_cli(root: &std::path::Path, flags: &[std::ffi::OsString]) -> Res
     let has_research = rows
         .iter()
         .any(|r| matches!(&r.step, GovernanceStep::Research { .. }));
-    let has_governance = has_focuses || has_research;
+    let has_root_literal = rows
+        .iter()
+        .any(|r| matches!(&r.step, GovernanceStep::RootBoundLiteral { .. }));
+    let has_governance = has_focuses || has_research || has_root_literal;
     let pulses = if has_pulses {
         load_pulse_catalog(root)?
     } else {
@@ -3200,6 +3353,32 @@ fn run_scenario_cli(root: &std::path::Path, flags: &[std::ffi::OsString]) -> Res
     let mut world = RuntimeWorld::load(root, epoch)?;
     apply_pulse_observations(&mut world, &observations, "plan")?;
     for row in &rows {
+        if let GovernanceStep::RootBoundLiteral { actions, .. } = &row.step {
+            let valid = |scope: &PulseScope| match scope {
+                PulseScope::Country(tag) => world.countries.get(tag).is_some_and(|f| {
+                    f.triggers.scope == Scope::Country
+                        && f.triggers.country.tag.as_deref() == Some(tag)
+                }),
+                PulseScope::State(id) => world.states.get(id).is_some_and(|f| {
+                    f.triggers.scope == Scope::State && f.triggers.state.id == Some(*id)
+                }),
+            };
+            for action in actions {
+                if !valid(&action.current) {
+                    return Err(format!(
+                        "plan line {}: unknown or unverified current scope {:?}",
+                        row.line, action.current
+                    ));
+                }
+                if !valid(&action.root) {
+                    return Err(format!(
+                        "plan line {}: unknown or unverified root scope {:?}",
+                        row.line, action.root
+                    ));
+                }
+            }
+            continue;
+        }
         if !world.countries.get(&row.tag).is_some_and(|f| {
             f.triggers.scope == Scope::Country
                 && f.triggers.country.tag.as_deref() == Some(&row.tag)
@@ -3222,7 +3401,11 @@ fn run_scenario_cli(root: &std::path::Path, flags: &[std::ffi::OsString]) -> Res
         let index = match &e {
             GovernanceBuildError::Backwards { index, .. }
             | GovernanceBuildError::FocusUnconfirmed { index, .. }
-            | GovernanceBuildError::ResearchUnconfirmed { index, .. } => Some(*index),
+            | GovernanceBuildError::ResearchUnconfirmed { index, .. }
+            | GovernanceBuildError::RootBoundUnconfirmed { index, .. }
+            | GovernanceBuildError::RootBoundBounds { index, .. }
+            | GovernanceBuildError::RootBoundScopeSyntax { index, .. }
+            | GovernanceBuildError::RootBoundParse { index, .. } => Some(*index),
             GovernanceBuildError::Scenario { index, .. } => *index,
             _ => None,
         };
@@ -3268,6 +3451,7 @@ fn run_scenario_cli(root: &std::path::Path, flags: &[std::ffi::OsString]) -> Res
     }
     let (mut pulse_count, mut event_count, mut focus_count, mut research_count, mut effects) =
         (0usize, 0usize, 0usize, 0usize, 0usize);
+    let mut root_literal_count = 0usize;
     loop {
         let (receipts, complete, failure) = match runner.advance_budgeted(128) {
             Ok(batch) => (batch.receipts, batch.complete, None),
@@ -3356,11 +3540,43 @@ fn run_scenario_cli(root: &std::path::Path, flags: &[std::ffi::OsString]) -> Res
                         receipt.source
                     );
                 }
+                GovernanceReceipt::RootBoundLiteral { index, receipts } => {
+                    let row = rows
+                        .get(index)
+                        .ok_or("invalid root literal receipt index")?;
+                    let GovernanceStep::RootBoundLiteral { actions, .. } = &row.step else {
+                        return Err("invalid root literal receipt row".into());
+                    };
+                    if receipts.len() != actions.len() {
+                        return Err("invalid root literal receipt block count".into());
+                    }
+                    root_literal_count += 1;
+                    for (action, receipt) in actions.iter().zip(receipts) {
+                        effects = effects
+                            .checked_add(receipt.applied)
+                            .ok_or("effect count overflow")?;
+                        println!(
+                            "Scenario line {} root literal hour {} current {:?} root {:?}: caller-confirmed text; primitive effects: {}; selected branches: {}",
+                            row.line,
+                            row.step.at().0,
+                            action.current,
+                            action.root,
+                            receipt.applied,
+                            receipt.selected_branches
+                        );
+                    }
+                }
                 _ => return Err("unexpected unexposed governance receipt".into()),
             }
         }
         if complete || failure.is_some() {
-            if has_governance {
+            if has_root_literal {
+                println!(
+                    "Committed scenario steps: {}; pulses: {pulse_count}; events: {event_count}; focuses: {focus_count}; research: {research_count}; root literal rows: {root_literal_count}; primitive effects: {effects}; hour: {}",
+                    runner.completed_steps(),
+                    runner.now().0
+                );
+            } else if has_governance {
                 println!(
                     "Committed scenario steps: {}; pulses: {pulse_count}; events: {event_count}; focuses: {focus_count}; research: {research_count}; primitive effects: {effects}; hour: {}",
                     runner.completed_steps(),
@@ -3382,7 +3598,7 @@ fn run_scenario_cli(root: &std::path::Path, flags: &[std::ffi::OsString]) -> Res
                     "explicit scenario stopped at plan line {line}: {failure:?}; failed row rolled back, prior rows retained in memory, no replay"
                 ));
             }
-            if has_governance {
+            if has_focuses || has_research {
                 println!(
                     "Focus/research completions are caller-confirmed projections, not simulated costs, tree choice, elapsed research or auto completion. Research changes only explicit technology membership."
                 );
@@ -4160,7 +4376,7 @@ fn read_country_observations(
                 _ => (),
             }
         }
-        let value=parse_pulse_observation(line, &fields).ok_or_else(||fail("only global_flag, country_flag, country_surrender, country_variable, country_idea, country_political_power, country_completed_focus, country_original_tag, country_technology, country_dynamic_modifier or dlc directives are allowed"))?.map_err(|e|fail(&e))?;
+        let value=parse_pulse_observation(line, &fields).ok_or_else(||fail("only global_flag, country_flag, country_surrender, country_variable, country_idea, country_political_power, country_completed_focus, country_original_tag, country_technology, country_dynamic_modifier, country_has_war_with, country_capitulated, country_manpower or dlc directives are allowed"))?.map_err(|e|fail(&e))?;
         if matches!(
             &value,
             PulseObservation::StateDynamicModifier { .. }
@@ -4180,6 +4396,9 @@ fn read_country_observations(
             | PulseObservation::CountryOriginalTag { tag, .. }
             | PulseObservation::CountryTechnology { tag, .. }
             | PulseObservation::CountryDynamicModifier { tag, .. }
+            | PulseObservation::CountryHasWarWith { tag, .. }
+            | PulseObservation::CountryCapitulated { tag, .. }
+            | PulseObservation::CountryManpower { tag, .. }
                 if tag != selected_tag =>
             {
                 return Err(fail(&format!(
@@ -4248,6 +4467,27 @@ fn print_event_observation_outcomes(
                     .countries
                     .get(tag)
                     .and_then(|f| f.triggers.country.ideas.get(name))
+            ),
+            PulseObservation::CountryHasWarWith { tag, other, value } => println!(
+                "Caller observation country_has_war_with {tag} {other}: supplied={value}; resulting={:?}",
+                world
+                    .countries
+                    .get(tag)
+                    .and_then(|f| f.triggers.country.wars_with.get(other))
+            ),
+            PulseObservation::CountryCapitulated { tag, value } => println!(
+                "Caller observation country_capitulated {tag}: supplied={value}; resulting={:?}",
+                world
+                    .countries
+                    .get(tag)
+                    .and_then(|f| f.triggers.country.capitulated)
+            ),
+            PulseObservation::CountryManpower { tag, value } => println!(
+                "Caller observation country_manpower {tag}: supplied={value}; resulting={:?}",
+                world
+                    .countries
+                    .get(tag)
+                    .and_then(|f| f.triggers.country.manpower)
             ),
             PulseObservation::CountryDynamicModifier { tag, name, value } => println!(
                 "Caller observation country_dynamic_modifier {tag} {name}: supplied={value}; resulting={:?}",

@@ -313,3 +313,169 @@ fn original_arg_order_of_battle_division_locations_and_template_paths() {
     assert_eq!(receipt.receipts[0].to, neighbor);
     assert_eq!(movement.placement().province(), 12364);
 }
+
+fn fixture_world_map(ids: &[u32]) -> WorldMap {
+    use hoi4_data_engine::{Province, Raster};
+    WorldMap {
+        provinces: ids
+            .iter()
+            .map(|&key| {
+                (
+                    key,
+                    Province {
+                        id: key,
+                        rgb: [0, 0, 0],
+                        kind: "fixture".into(),
+                        coastal: false,
+                        terrain: "fixture".into(),
+                        continent: 0,
+                    },
+                )
+            })
+            .collect(),
+        states: BTreeMap::new(),
+        province_to_state: Default::default(),
+        raster: Raster {
+            width: 1,
+            height: 1,
+            colors: vec![[0, 0, 0]],
+        },
+        pixels_by_province: Default::default(),
+        unknown_colors: Default::default(),
+        warnings: Vec::new(),
+    }
+}
+
+fn assert_map_parity(oob: &OobProjection<'_>, map: &WorldMap) {
+    let reference = oob.project_division_placements(map.provinces.keys().copied());
+    let direct = oob.project_division_placements_on_map(map);
+    assert_eq!(direct, reference);
+    for (placement, expected) in direct.placements().iter().zip(reference.placements()) {
+        assert!(std::ptr::eq(
+            placement.declaration(),
+            expected.declaration()
+        ));
+        assert!(std::ptr::eq(placement.template(), expected.template()));
+        assert_eq!(
+            direct.placement_by_path(&placement.declaration().path),
+            Some(placement)
+        );
+        assert_eq!(
+            direct.at_province(placement.province()).collect::<Vec<_>>(),
+            reference
+                .at_province(placement.province())
+                .collect::<Vec<_>>()
+        );
+    }
+    for (row, expected) in direct.unresolved().iter().zip(reference.unresolved()) {
+        assert!(std::ptr::eq(row.declaration, expected.declaration));
+        assert_eq!(direct.placement_by_path(&row.declaration.path), None);
+    }
+}
+
+#[test]
+fn map_membership_preserves_exact_source_rows_and_iterator_semantics() {
+    let (countries, units) = fixture(
+        r#"
+        division_template={name=Good}
+        division_template={name=Duplicate}
+        division_template={name=Duplicate}
+        if={limit={has_dlc=X} division_template={name=Conditional}}
+        units={
+            division={name=First location=1 division_template=Good}
+            division={name=Second location=1 division_template=Good}
+            division={name=Third location=2 division_template=Good}
+            division={name=Zero location=0 division_template=Good}
+            division={name=Unknown location=99 division_template=Good}
+            division={name=Ambiguous location=2 division_template=Duplicate}
+            division={name=Conditional location=2 division_template=Conditional}
+            division={name=Missing location=2}
+            division={name=WrongShape location={x=1} division_template=Good}
+        }
+        if={limit={has_dlc=X} units={division={name=Deferred location=1 division_template=Good}}}
+    "#,
+    );
+    let OobResolution::Projected(oob) =
+        units.project_country_oob(&countries, "AAA", OobCommand::Oob, "shared")
+    else {
+        panic!("fixture OOB missing")
+    };
+    for ids in [&[0, 1, 2][..], &[1][..], &[][..]] {
+        let mut map = fixture_world_map(ids);
+        // New path follows map keys exactly, not province record fields or
+        // owner/terrain/raster, just as the existing keys iterator does.
+        if let Some(province) = map.provinces.get_mut(&1) {
+            province.id = 100;
+            province.kind = "unusual".into();
+        }
+        assert_map_parity(&oob, &map);
+    }
+    let map = fixture_world_map(&[0, 1, 2]);
+    let direct = oob.project_division_placements_on_map(&map);
+    assert_eq!(direct, oob.project_division_placements([2, 1, 1, 0]));
+    assert_eq!(direct.placements().len(), 3);
+    assert_eq!(direct.unresolved().len(), 7);
+    assert_eq!(direct.at_province(1).count(), 2);
+    assert_eq!(direct.at_province(0).count(), 0);
+}
+
+#[test]
+fn map_membership_keeps_duplicate_and_stale_source_diagnostics() {
+    for stale in [false, true] {
+        let (countries, mut units) = fixture(
+            "division_template={name=Good} units={division={location=1 division_template=Good} division={location=2 division_template=Good}}",
+        );
+        let file = units.history.get_mut("shared").unwrap();
+        if stale {
+            file.declarations[1].name = Some("stale_name".into());
+        } else {
+            file.declarations[2].path = file.declarations[1].path.clone();
+        }
+        let OobResolution::Projected(oob) =
+            units.project_country_oob(&countries, "AAA", OobCommand::Oob, "shared")
+        else {
+            panic!("fixture missing")
+        };
+        let map = fixture_world_map(&[1, 2]);
+        assert_map_parity(&oob, &map);
+        let result = oob.project_division_placements_on_map(&map);
+        assert!(result.unresolved().iter().any(|row| row.issue
+            == if stale {
+                PlacementIssue::InvalidSourcePath
+            } else {
+                PlacementIssue::DuplicateSourcePath
+            }));
+    }
+}
+
+#[test]
+#[ignore = "requires original HOI4 installation via HOI4_DIR"]
+fn map_membership_matches_all_original_resolved_explicit_oobs() {
+    let root = PathBuf::from(std::env::var_os("HOI4_DIR").expect("set HOI4_DIR"));
+    let countries = CountryDataset::load(&root, Date(1936, 1, 1)).unwrap();
+    let units = UnitsDataset::load(&root).unwrap();
+    let map = WorldMap::load(&root).unwrap();
+    let (mut selected, mut resolved, mut placements, mut unresolved) = (0, 0, 0, 0);
+    for (tag, snapshot) in &countries.snapshots {
+        for command in OobCommand::ALL {
+            let Some(key) = snapshot.explicit.get(command.key()) else {
+                continue;
+            };
+            selected += 1;
+            let OobResolution::Projected(oob) =
+                units.project_country_oob(&countries, tag, command, key)
+            else {
+                continue;
+            };
+            resolved += 1;
+            assert_map_parity(&oob, &map);
+            let result = oob.project_division_placements_on_map(&map);
+            placements += result.placements().len();
+            unresolved += result.unresolved().len();
+        }
+    }
+    eprintln!(
+        "original map-backed OOB parity: {selected} selected, {resolved} resolved sources, {placements} direct placements, {unresolved} unresolved"
+    );
+    assert_eq!((selected, resolved, placements), (101, 89, 640));
+}

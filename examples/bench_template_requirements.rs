@@ -40,7 +40,7 @@ fn main() {
                 continue;
             };
             resolved += 1;
-            let projection = oob.project_division_placements(map.provinces.keys().copied());
+            let projection = oob.project_division_placements_on_map(&map);
             unresolved_placements += projection.unresolved().len();
             placements.extend(projection.placements().iter().copied());
         }

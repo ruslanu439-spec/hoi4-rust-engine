@@ -729,7 +729,7 @@ pub enum PlacementIssue {
 /// This source record's literal location and same-file template reference are
 /// resolved. Unmodeled fields (including experience/equipment factors) stay in
 /// the raw AST, not inferred unit strength, ownership, identity or game state.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DivisionPlacement<'a> {
     source: PlacementSource<'a>,
     declaration: &'a Declaration,
@@ -810,7 +810,7 @@ impl<'a> DivisionPlacementMovement<'a> {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct UnresolvedDivisionPlacement<'a> {
     pub declaration: &'a Declaration,
     /// First blocking issue, in deterministic validation order.
@@ -820,7 +820,7 @@ pub struct UnresolvedDivisionPlacement<'a> {
 /// Read-only, one-source index. Repeated distinct raw paths are never merged
 /// into a guessed identity; multiple placements can share the same province.
 /// Missing or unresolved records do not imply an empty active OOB.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct DivisionPlacementIndex<'a> {
     source: PlacementSource<'a>,
     placements: Vec<DivisionPlacement<'a>>,
@@ -917,6 +917,24 @@ impl<'a> OobProjection<'a> {
         known_province_ids: impl IntoIterator<Item = u32>,
     ) -> DivisionPlacementIndex<'a> {
         let known: BTreeSet<_> = known_province_ids.into_iter().collect();
+        self.project_division_placements_with_membership(|id| known.contains(&id))
+    }
+
+    /// Resolve against the already-loaded caller-selected world map. Only
+    /// province-key membership is observed, identical to the existing keys
+    /// iterator path, without rebuilding a province set for each OOB source.
+    /// No terrain, ownership, topology or game-state inference.
+    pub fn project_division_placements_on_map(
+        &self,
+        map: &crate::WorldMap,
+    ) -> DivisionPlacementIndex<'a> {
+        self.project_division_placements_with_membership(|id| map.provinces.contains_key(&id))
+    }
+
+    fn project_division_placements_with_membership(
+        &self,
+        known_province: impl Fn(u32) -> bool,
+    ) -> DivisionPlacementIndex<'a> {
         let source = PlacementSource {
             selected_country_tag: self.country_tag,
             command: self.command,
@@ -1022,7 +1040,7 @@ impl<'a> OobProjection<'a> {
                     .ok_or(PlacementIssue::Location(
                         PlacementFieldIssue::InvalidLiteral,
                     ))?;
-                if !known.contains(&province) {
+                if !known_province(province) {
                     return Err(PlacementIssue::UnknownProvince(province));
                 }
                 let name =

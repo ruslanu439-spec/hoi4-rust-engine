@@ -2112,6 +2112,43 @@ pub struct ObservedManpowerBook {
     counts: BTreeMap<String, u64>,
 }
 
+/// A selected canonical runtime observation cannot initialize the independent
+/// scenario manpower ledger. A missing count is unknown, never zero.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ManpowerObservationError {
+    InvalidCountry {
+        country: String,
+    },
+    DuplicateSelection {
+        country: String,
+    },
+    MissingCountry {
+        country: String,
+    },
+    WrongScope {
+        country: String,
+        observed: crate::triggers::Scope,
+    },
+    IdentityMismatch {
+        country: String,
+        observed: Option<String>,
+    },
+    UnknownManpower {
+        country: String,
+    },
+    AlreadyObserved {
+        country: String,
+        existing: u64,
+        runtime: u64,
+    },
+}
+
+impl std::fmt::Display for ManpowerObservationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+impl std::error::Error for ManpowerObservationError {}
 fn valid_need_country(tag: &str) -> bool {
     tag.len() == 3
         && tag
@@ -2139,6 +2176,70 @@ impl ObservedManpowerBook {
         Ok(())
     }
 
+    /// Initialize only explicitly selected, known canonical country manpower
+    /// observations from this runtime snapshot. Exact current tag and country
+    /// scope must match the selected key. Every selection is validated before
+    /// any insertion; even an equal existing count rejects reimport, so an
+    /// already spent balance in this book cannot silently be replenished.
+    ///
+    /// A successful receipt contains only newly observed initial balances.
+    /// The runtime is read-only, and later runtime effects or ledger debits do
+    /// not synchronize either direction. This is independent scenario input,
+    /// not a transfer of game manpower, a recruitment rule, or a global
+    /// reservation across separate scenario books.
+    pub fn observe_initial_from_runtime(
+        &mut self,
+        world: &crate::runtime::RuntimeWorld,
+        countries: &[&str],
+    ) -> Result<BTreeMap<String, u64>, ManpowerObservationError> {
+        use ManpowerObservationError::*;
+        let mut staged = BTreeMap::new();
+        for &country in countries {
+            if !valid_need_country(country) {
+                return Err(InvalidCountry {
+                    country: country.to_owned(),
+                });
+            }
+            if staged.contains_key(country) {
+                return Err(DuplicateSelection {
+                    country: country.to_owned(),
+                });
+            }
+            let facts = &world
+                .countries
+                .get(country)
+                .ok_or_else(|| MissingCountry {
+                    country: country.to_owned(),
+                })?
+                .triggers;
+            if facts.scope != crate::triggers::Scope::Country {
+                return Err(WrongScope {
+                    country: country.to_owned(),
+                    observed: facts.scope,
+                });
+            }
+            if facts.country.tag.as_deref() != Some(country) {
+                return Err(IdentityMismatch {
+                    country: country.to_owned(),
+                    observed: facts.country.tag.clone(),
+                });
+            }
+            let runtime = facts.country.manpower.ok_or_else(|| UnknownManpower {
+                country: country.to_owned(),
+            })?;
+            if let Some(existing) = self.count(country) {
+                return Err(AlreadyObserved {
+                    country: country.to_owned(),
+                    existing,
+                    runtime,
+                });
+            }
+            staged.insert(country.to_owned(), runtime);
+        }
+        self.counts
+            .extend(staged.iter().map(|(tag, &count)| (tag.clone(), count)));
+        Ok(staged)
+    }
     pub fn count(&self, country: &str) -> Option<u64> {
         self.counts.get(country).copied()
     }
