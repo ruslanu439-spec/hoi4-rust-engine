@@ -1,7 +1,11 @@
 //! Read-only pulse declarations from installed common/on_actions. Scheduling and
 //! scope are explicit caller observations, not reconstructed engine behavior.
 use crate::{
-    effects::{self, HaltReason, RuntimeFacts},
+    diplomacy::{LiteralDiplomaticError, LiteralDiplomaticReceipt},
+    effects::{
+        self, ExplicitIntegerVariableDraw, HaltReason, IntegerDrawPreview, IntegerDrawPreviewError,
+        RuntimeFacts,
+    },
     event_runtime::{
         self, EventProjectionError, EventProjectionReceipt, EventRuntime, ExplicitEventOccurrence,
         Issue as EventIssue,
@@ -262,6 +266,50 @@ impl PulseCatalog {
         self.preview_with_observations(declaration, scope, facts, None, None, None)
     }
 
+    /// Explicitly preview the selected original declaration with caller-drawn
+    /// integer variable witnesses at exact effect block/entry positions.
+    /// All blocks must complete; no RNG, clock advancement or world mutation.
+    /// Default preview and PulseRunner remain unchanged.
+    pub fn preview_with_explicit_integer_draws(
+        &self,
+        declaration: usize,
+        scope: &PulseScope,
+        facts: &RuntimeFacts,
+        draws: &[ExplicitIntegerVariableDraw],
+    ) -> Result<IntegerDrawPreview, IntegerDrawPulsePreviewError> {
+        let d = self
+            .checked_declaration(declaration, scope)
+            .map_err(IntegerDrawPulsePreviewError::Plan)?;
+        if !scope.matches(facts) {
+            return Err(IntegerDrawPulsePreviewError::Plan(PlanError::ScopeMismatch));
+        }
+        let blocks = (0..d.effect_members.len())
+            .map(|effect| {
+                self.effect_entries(declaration, effect)
+                    .ok_or(IntegerDrawPulsePreviewError::Plan(
+                        PlanError::UnverifiedShape,
+                    ))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        effects::preview_effect_blocks_with_explicit_integer_draws(&blocks, facts, draws).map_err(
+            |error| {
+                let block = match &error {
+                    IntegerDrawPreviewError::DuplicateDraw { block, .. }
+                    | IntegerDrawPreviewError::MissingDraw { block, .. }
+                    | IntegerDrawPreviewError::UnexpectedDraw { block, .. }
+                    | IntegerDrawPreviewError::WitnessMismatch { block, .. }
+                    | IntegerDrawPreviewError::InvalidShape { block, .. }
+                    | IntegerDrawPreviewError::OutOfRange { block, .. }
+                    | IntegerDrawPreviewError::Halt { block, .. } => *block,
+                };
+                IntegerDrawPulsePreviewError::Draw {
+                    member: d.effect_members.get(block).copied(),
+                    error,
+                }
+            },
+        )
+    }
+
     /// Preview with explicit immutable world-global observations; the returned
     /// projected scope owns only its local facts, not these observations.
     pub fn preview_with_global_flags(
@@ -398,6 +446,14 @@ pub struct Preview {
     pub projected: RuntimeFacts,
     pub applied: usize,
     pub selected_branches: usize,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IntegerDrawPulsePreviewError {
+    Plan(PlanError),
+    Draw {
+        member: Option<usize>,
+        error: IntegerDrawPreviewError,
+    },
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PreviewError {
@@ -1591,6 +1647,24 @@ impl<'p, 'e> ScenarioRunner<'p, 'e> {
     }
 }
 
+/// A caller-selected actor and exact direct literal action source. No history
+/// date or automatically inferred original execution is attached.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiplomaticActionSelection {
+    pub country: String,
+    pub source_text: String,
+}
+const MAX_DIPLOMATIC_BLOCKS: usize = 64;
+const MAX_DIPLOMATIC_ROW_BYTES: usize = 64 * 1024;
+const MAX_DIPLOMATIC_ROW_ENTRIES: usize = 256;
+const MAX_DIPLOMATIC_TOTAL_BYTES: usize = 4 * 1024 * 1024;
+const MAX_DIPLOMATIC_TOTAL_ENTRIES: usize = 16384;
+#[derive(Debug)]
+struct PreparedDiplomaticAction {
+    country: String,
+    entries: Vec<Entry>,
+}
+
 /// Additive governance rows; the original pulse/event scenario API is unchanged.
 /// Dates/times are caller observations, not calculated completion schedules.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1608,12 +1682,17 @@ pub enum GovernanceStep {
         id: String,
         confirmation: ResearchCompletionConfirmation,
     },
+    Diplomatic {
+        at: GameHour,
+        caller_confirmed: Truth,
+        actions: Vec<DiplomaticActionSelection>,
+    },
 }
 impl GovernanceStep {
     pub fn at(&self) -> GameHour {
         match self {
             Self::Scenario(step) => step.at(),
-            Self::Focus { at, .. } | Self::Research { at, .. } => *at,
+            Self::Focus { at, .. } | Self::Research { at, .. } | Self::Diplomatic { at, .. } => *at,
         }
     }
 }
@@ -1632,6 +1711,22 @@ pub enum GovernanceBuildError {
     ResearchUnconfirmed {
         index: usize,
         confirmation: ResearchCompletionConfirmation,
+    },
+    DiplomaticUnconfirmed {
+        index: usize,
+        caller_confirmed: Truth,
+    },
+    DiplomaticBounds {
+        index: usize,
+    },
+    DiplomaticActorSyntax {
+        index: usize,
+        action_index: usize,
+    },
+    DiplomaticParse {
+        index: usize,
+        action_index: usize,
+        message: String,
     },
     /// Original ScenarioRunner error; index, when available, is remapped to
     /// the outer governance row rather than the filtered pulse/event list.
@@ -1658,12 +1753,17 @@ pub enum GovernanceReceipt {
         index: usize,
         receipt: ResearchCompletionReceipt,
     },
+    Diplomatic {
+        index: usize,
+        receipts: Vec<LiteralDiplomaticReceipt>,
+    },
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GovernanceIssue {
     Scenario(ScenarioIssue),
     Focus(FocusCompletionError),
     Research(ResearchCompletionError),
+    Diplomatic(LiteralDiplomaticError),
     MissingCountry { country: String },
     Calendar(TimingError),
     ConflictingDateObservation,
@@ -1699,6 +1799,7 @@ pub struct GovernanceScenarioRunner<'p, 'e, 't> {
     steps: Vec<GovernanceStep>,
     cursor: usize,
     failure: Option<GovernanceFailure>,
+    prepared_diplomatic: BTreeMap<usize, Vec<PreparedDiplomaticAction>>,
 }
 impl<'p, 'e, 't> GovernanceScenarioRunner<'p, 'e, 't> {
     pub fn new(
@@ -1715,6 +1816,9 @@ impl<'p, 'e, 't> GovernanceScenarioRunner<'p, 'e, 't> {
         let mut prior = GameHour(0);
         let mut scenario = Vec::new();
         let mut row_indices = Vec::new();
+        let mut prepared_diplomatic = BTreeMap::new();
+        let mut diplomatic_bytes = 0usize;
+        let mut diplomatic_entries = 0usize;
         for (index, step) in steps.iter().enumerate() {
             let at = step.at();
             if at < prior {
@@ -1744,6 +1848,70 @@ impl<'p, 'e, 't> GovernanceScenarioRunner<'p, 'e, 't> {
                         confirmation: *confirmation,
                     });
                 }
+                GovernanceStep::Diplomatic {
+                    caller_confirmed,
+                    actions,
+                    ..
+                } => {
+                    if *caller_confirmed != Truth::True {
+                        return Err(GovernanceBuildError::DiplomaticUnconfirmed {
+                            index,
+                            caller_confirmed: *caller_confirmed,
+                        });
+                    }
+                    let bounds = || GovernanceBuildError::DiplomaticBounds { index };
+                    if actions.is_empty() || actions.len() > MAX_DIPLOMATIC_BLOCKS {
+                        return Err(bounds());
+                    }
+                    let mut row_bytes = 0usize;
+                    let mut row_entries = 0usize;
+                    let mut prepared = Vec::with_capacity(actions.len());
+                    for (action_index, action) in actions.iter().enumerate() {
+                        // Match the literal diplomatic transaction tag grammar
+                        // before copying any actor text. Valid but absent tags
+                        // still reach the native staged transaction at run time.
+                        let tag = action.country.as_bytes();
+                        if tag.len() != 3
+                            || !tag[0].is_ascii_uppercase()
+                            || !tag
+                                .iter()
+                                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+                        {
+                            return Err(GovernanceBuildError::DiplomaticActorSyntax {
+                                index,
+                                action_index,
+                            });
+                        }
+                        row_bytes = row_bytes.saturating_add(action.source_text.len());
+                        diplomatic_bytes =
+                            diplomatic_bytes.saturating_add(action.source_text.len());
+                        if row_bytes > MAX_DIPLOMATIC_ROW_BYTES
+                            || diplomatic_bytes > MAX_DIPLOMATIC_TOTAL_BYTES
+                        {
+                            return Err(bounds());
+                        }
+                        let entries = script::parse(&action.source_text).map_err(|message| {
+                            GovernanceBuildError::DiplomaticParse {
+                                index,
+                                action_index,
+                                message,
+                            }
+                        })?;
+                        row_entries = row_entries.saturating_add(entries.len());
+                        diplomatic_entries = diplomatic_entries.saturating_add(entries.len());
+                        if entries.is_empty()
+                            || row_entries > MAX_DIPLOMATIC_ROW_ENTRIES
+                            || diplomatic_entries > MAX_DIPLOMATIC_TOTAL_ENTRIES
+                        {
+                            return Err(bounds());
+                        }
+                        prepared.push(PreparedDiplomaticAction {
+                            country: action.country.clone(),
+                            entries,
+                        });
+                    }
+                    prepared_diplomatic.insert(index, prepared);
+                }
                 _ => {}
             }
         }
@@ -1766,6 +1934,7 @@ impl<'p, 'e, 't> GovernanceScenarioRunner<'p, 'e, 't> {
             steps,
             cursor: 0,
             failure: None,
+            prepared_diplomatic,
         })
     }
     pub fn with_literal_scope_blocks(mut self) -> Self {
@@ -1888,6 +2057,29 @@ impl<'p, 'e, 't> GovernanceScenarioRunner<'p, 'e, 't> {
         inner.runner.started = true;
         Ok(GovernanceReceipt::Research { index, receipt })
     }
+    fn diplomatic_row(
+        inner: &mut ScenarioRunner<'p, 'e>,
+        index: usize,
+        at: GameHour,
+        actions: &[PreparedDiplomaticAction],
+    ) -> Result<GovernanceReceipt, GovernanceIssue> {
+        // Calendar hour is validated, but diplomatic direct actions contain
+        // no predicate requiring a country date; never publish a date or
+        // infer an occurrence from a history source timestamp.
+        Self::row_date(&inner.runner, at)?;
+        let actions: Vec<_> = actions
+            .iter()
+            .map(|a| RuntimeAction::Country(&a.country, &a.entries))
+            .collect();
+        let receipts = inner
+            .runner
+            .world
+            .project_literal_diplomatic_relations(&actions)
+            .map_err(GovernanceIssue::Diplomatic)?;
+        inner.runner.now = at;
+        inner.runner.started = true;
+        Ok(GovernanceReceipt::Diplomatic { index, receipts })
+    }
     pub fn advance_budgeted(
         &mut self,
         max_steps: usize,
@@ -1951,6 +2143,10 @@ impl<'p, 'e, 't> GovernanceScenarioRunner<'p, 'e, 't> {
                     id,
                     *confirmation,
                 ),
+                GovernanceStep::Diplomatic { .. } => match self.prepared_diplomatic.get(&index) {
+                    Some(actions) => Self::diplomatic_row(&mut self.inner, index, at, actions),
+                    None => Err(GovernanceIssue::UnexpectedScenarioPlan),
+                },
             };
             match outcome {
                 Ok(receipt) => {

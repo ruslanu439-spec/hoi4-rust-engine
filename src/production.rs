@@ -1388,6 +1388,7 @@ impl std::error::Error for ProductionBookError {}
 struct NamedCreditLine {
     key: ProductionKey,
     progress: CreditProgress,
+    research_declaration: Option<ResearchLineEvidence>,
 }
 
 /// Deterministic multi-line arithmetic over *caller-provided* credits and
@@ -1443,6 +1444,16 @@ impl ProductionBook {
         key: ProductionKey,
         progress: CreditProgress,
     ) -> Result<(), ProductionBookError> {
+        self.add_line_with_evidence(name, key, progress, None)
+    }
+
+    fn add_line_with_evidence(
+        &mut self,
+        name: &str,
+        key: ProductionKey,
+        progress: CreditProgress,
+        research_declaration: Option<ResearchLineEvidence>,
+    ) -> Result<(), ProductionBookError> {
         if !key.valid() {
             return Err(ProductionBookError::InvalidKey { key });
         }
@@ -1469,8 +1480,14 @@ impl ProductionBook {
                 });
             }
         }
-        self.lines
-            .insert(name.to_owned(), NamedCreditLine { key, progress });
+        self.lines.insert(
+            name.to_owned(),
+            NamedCreditLine {
+                key,
+                progress,
+                research_declaration,
+            },
+        );
         Ok(())
     }
 
@@ -3245,5 +3262,161 @@ impl ObservedEconomyBook {
         max_arrivals: usize,
     ) -> Result<crate::logistics::StockRailBatch, crate::logistics::StockRailError> {
         shipment.advance_budgeted(world, &mut self.production, horizon, max_arrivals)
+    }
+}
+
+/// The caller chooses the arithmetic cost source separately from research
+/// declaration evidence. Neither choice establishes actual production cost.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResearchLineCost {
+    CatalogRaw,
+    CallerObservedEffective { unit_cost_milli: u64 },
+}
+
+/// Persistent evidence captured when an explicit credit line is registered.
+/// It describes a canonical researched observation and the exact direct
+/// technology token, plus a separately verified direct variant/archetype
+/// relation. It is not an ongoing eligibility gate, a game unlock, or a
+/// declaration that the item is actually buildable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResearchLineEvidence {
+    pub country: String,
+    pub technology: String,
+    pub technology_source: String,
+    pub declaration_path: [usize; 4],
+    pub equipment: String,
+    pub equipment_source: String,
+    pub equipment_path: [usize; 2],
+    pub archetype: String,
+    pub archetype_source: String,
+    pub archetype_path: [usize; 2],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResearchLineResolutionIssue {
+    MissingDefinition,
+    AmbiguousDefinition { count: usize },
+    InvalidSource,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResearchLineError {
+    Projection(crate::tech_rules::ResearchEquipmentProjectionError),
+    NotDirectlyDeclared {
+        technology: String,
+        equipment: String,
+    },
+    UnresolvedEquipment {
+        equipment: String,
+        issue: ResearchLineResolutionIssue,
+    },
+    VariantIdentity(crate::units::EquipmentIdentityError),
+    ProvenanceMismatch,
+    Cost(CreditProgressError),
+    Line(ProductionBookError),
+}
+
+impl std::fmt::Display for ResearchLineError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+impl std::error::Error for ResearchLineError {}
+
+impl ProductionBook {
+    /// Register a caller-selected exact variant only after freshly validating
+    /// the same raw catalog and matching country's canonical researched fact.
+    /// The technology must directly declare that exact token, not its category
+    /// or another variant. The raw direct equipment source and independently
+    /// checked variant/archetype relation must agree in exact identity and
+    /// source path. No parent cost, unlock, inheritance, DLC or buildability is
+    /// inferred. Initial stock remains unknown until explicitly observed, just
+    /// like an ordinary credit line.
+    pub fn add_line_from_researched_declaration(
+        &mut self,
+        name: &str,
+        key: ProductionKey,
+        catalog: &Catalog,
+        technology_id: &str,
+        facts: &crate::triggers::TriggerFacts,
+        cost: ResearchLineCost,
+    ) -> Result<(), ResearchLineError> {
+        use crate::tech_rules::{
+            DirectEquipmentResolution, project_researched_equipment_declarations,
+        };
+        use ResearchLineError::*;
+        let projection =
+            project_researched_equipment_declarations(catalog, &key.country, technology_id, facts)
+                .map_err(Projection)?;
+        let item = projection
+            .direct_items
+            .as_ref()
+            .and_then(|items| items.iter().find(|item| item.token == key.equipment))
+            .ok_or_else(|| NotDirectlyDeclared {
+                technology: technology_id.to_owned(),
+                equipment: key.equipment.clone(),
+            })?;
+        let (definition, source_path) = match item.equipment {
+            DirectEquipmentResolution::Exact {
+                definition,
+                source_path,
+            } => (definition, source_path),
+            other => {
+                let issue = match other {
+                    DirectEquipmentResolution::MissingDefinition => {
+                        ResearchLineResolutionIssue::MissingDefinition
+                    }
+                    DirectEquipmentResolution::AmbiguousDefinition { count } => {
+                        ResearchLineResolutionIssue::AmbiguousDefinition { count }
+                    }
+                    DirectEquipmentResolution::InvalidSource => {
+                        ResearchLineResolutionIssue::InvalidSource
+                    }
+                    DirectEquipmentResolution::Exact { .. } => unreachable!(),
+                };
+                return Err(UnresolvedEquipment {
+                    equipment: key.equipment.clone(),
+                    issue,
+                });
+            }
+        };
+        let identity = crate::units::declared_equipment_archetype(catalog, &key.equipment)
+            .map_err(VariantIdentity)?;
+        if identity.variant.id != key.equipment
+            || identity.variant.source_path != source_path
+            || identity.variant.ast_path != [definition.outer, definition.inner]
+            || definition.id != key.equipment
+        {
+            return Err(ProvenanceMismatch);
+        }
+        let evidence = ResearchLineEvidence {
+            country: key.country.clone(),
+            technology: projection.technology.id.clone(),
+            technology_source: projection.technology_source.to_owned(),
+            declaration_path: item.raw_path,
+            equipment: identity.variant.id.to_owned(),
+            equipment_source: identity.variant.source_path.to_owned(),
+            equipment_path: identity.variant.ast_path,
+            archetype: identity.archetype.id.to_owned(),
+            archetype_source: identity.archetype.source_path.to_owned(),
+            archetype_path: identity.archetype.ast_path,
+        };
+        let progress = match cost {
+            ResearchLineCost::CatalogRaw => {
+                CreditProgress::from_catalog_equipment_cost(catalog, &key.equipment, self.hour)
+            }
+            ResearchLineCost::CallerObservedEffective { unit_cost_milli } => {
+                CreditProgress::from_observed_effective_cost(unit_cost_milli, self.hour)
+            }
+        }
+        .map_err(Cost)?;
+        self.add_line_with_evidence(name, key, progress, Some(evidence))
+            .map_err(Line)
+    }
+
+    /// Read-only provenance captured by this optional registration path, if
+    /// present. Ordinary caller-observed lines have no research evidence.
+    pub fn line_research_declaration(&self, name: &str) -> Option<&ResearchLineEvidence> {
+        self.lines.get(name)?.research_declaration.as_ref()
     }
 }

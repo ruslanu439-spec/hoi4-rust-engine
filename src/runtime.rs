@@ -1,6 +1,7 @@
 //! In-memory initial-state runtime for the supported explicit facts. No game saves/executable are modified.
 use crate::{
     country::{CountryDataset, CountrySnapshot},
+    diplomacy::{ObservedRelationKind, decode_directional_entry},
     effects::{
         ExecutionReport, HaltReason, RuntimeFacts, conditional_ladder,
         execute_with_global_flag_draft,
@@ -137,6 +138,7 @@ struct LiteralScopeDraft<'w> {
     countries: BTreeMap<String, RuntimeFacts>,
     states: BTreeMap<u32, RuntimeFacts>,
     staged_globals: BTreeMap<String, bool>,
+    directional_writes: BTreeMap<(String, ObservedRelationKind, String), bool>,
     occurrence_date: Option<DateLabel>,
 }
 
@@ -147,6 +149,7 @@ impl LiteralScopeDraft<'_> {
             countries: BTreeMap::new(),
             states: BTreeMap::new(),
             staged_globals: BTreeMap::new(),
+            directional_writes: BTreeMap::new(),
             occurrence_date,
         }
     }
@@ -199,6 +202,42 @@ impl LiteralScopeDraft<'_> {
         )
     }
 
+    /// Relation effects are the only newly admitted cross-country primitive.
+    /// Validate the counterpart identity without cloning it just for a read;
+    /// ensure the country whose canonical map changes on this same draft.
+    fn directional_relation(
+        &mut self,
+        action: RuntimeAction<'_>,
+        entry: &Entry,
+    ) -> Option<Result<(), HaltReason>> {
+        let actor = match action {
+            RuntimeAction::Country(tag, _) => Some(tag),
+            RuntimeAction::State(_, _) => None,
+        };
+        let decoded = decode_directional_entry(actor, entry)?;
+        Some((|| {
+            let (kind, country, other, active) = decoded?;
+            let key = (country.to_owned(), kind, other.to_owned());
+            if self
+                .directional_writes
+                .get(&key)
+                .is_some_and(|prior| *prior != active)
+            {
+                return Err(HaltReason::InvalidShape);
+            }
+            self.base
+                .validate_literal_scope(RuntimeAction::Country(other, &[]), self.occurrence_date)?;
+            self.ensure(RuntimeAction::Country(country, &[]))?;
+            let facts = self
+                .countries
+                .get_mut(country)
+                .expect("ensured canonical country");
+            kind.map_mut(&mut facts.triggers.country)
+                .insert(other.into(), active);
+            self.directional_writes.insert(key, active);
+            Ok(())
+        })())
+    }
     fn execute_entry<'a>(
         &mut self,
         action: RuntimeAction<'_>,
@@ -312,6 +351,10 @@ impl LiteralScopeDraft<'_> {
                 let result = self.list(target, body_of(target), 0, false, block, parent, receipt);
                 parent.pop();
                 result?;
+            } else if let Some(projected) = self.directional_relation(action, entry) {
+                projected
+                    .map_err(|reason| literal_scope_error(block, parent, offset + i, reason))?;
+                receipt.applied += 1;
             } else {
                 let report = self.execute_entry(action, entry);
                 if let Some(halt) = report.halt {
@@ -1142,5 +1185,49 @@ mod tests {
             w.eval_state(7, &parse("is_core_of=ITA").unwrap()),
             Truth::Unknown
         );
+    }
+}
+
+#[cfg(test)]
+mod directional_calendar_tests {
+    use super::*;
+    use crate::script::parse;
+
+    #[test]
+    fn reached_relation_recipient_cannot_carry_stale_manual_calendar_observation() {
+        let mut world = RuntimeWorld::default();
+        for tag in ["GER", "FRA"] {
+            world.insert_country(tag, &CountrySnapshot::default());
+        }
+        world
+            .countries
+            .get_mut("FRA")
+            .unwrap()
+            .triggers
+            .observed_date = Some(DateLabel::new(1935, 1, 1));
+        let body = parse("set_global_flag=before give_military_access=FRA").unwrap();
+        let e = world
+            .execute_literal_scoped_batch_at_date(
+                &[RuntimeAction::Country("GER", &body)],
+                Some(DateLabel::new(1936, 1, 2)),
+            )
+            .unwrap_err();
+        assert_eq!(
+            (e.block, e.path, e.reason),
+            (0, vec![1], HaltReason::InvalidShape)
+        );
+        assert!(world.global_flags.is_empty());
+        assert!(
+            world.countries["FRA"]
+                .triggers
+                .country
+                .military_access_to
+                .is_empty()
+        );
+        assert_eq!(
+            world.countries["FRA"].triggers.observed_date,
+            Some(DateLabel::new(1935, 1, 1))
+        );
+        assert_eq!(world.countries["GER"].triggers.observed_date, None);
     }
 }

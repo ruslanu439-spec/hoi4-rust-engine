@@ -672,7 +672,10 @@ impl ObservedRelationKind {
             Self::NonAggressionPact => &facts.non_aggression_pacts,
         }
     }
-    fn map_mut(self, facts: &mut crate::triggers::CountryFacts) -> &mut BTreeMap<String, bool> {
+    pub(crate) fn map_mut(
+        self,
+        facts: &mut crate::triggers::CountryFacts,
+    ) -> &mut BTreeMap<String, bool> {
         match self {
             Self::Guarantee => &mut facts.guarantees,
             Self::MilitaryAccessTo => &mut facts.military_access_to,
@@ -751,6 +754,38 @@ fn decode_relation<'a>(
     literal_tag_format(decoded.target).then_some(decoded)
 }
 
+/// Recognize direct directional relation assignments only in an admitted
+/// literal effect-list position. Standalone reciprocal NAP batches are a
+/// separate API; never expose a one-sided pact to an intermediate guard.
+pub(crate) fn decode_directional_entry<'a>(
+    actor: Option<&'a str>,
+    entry: &'a Entry,
+) -> Option<Result<(ObservedRelationKind, &'a str, &'a str, bool), crate::effects::HaltReason>> {
+    use crate::effects::HaltReason::*;
+    let Entry::Assign { key, op, value } = entry else {
+        return None;
+    };
+    if !matches!(
+        key.as_str(),
+        "give_guarantee" | "give_military_access" | "diplomatic_relation"
+    ) {
+        return None;
+    }
+    Some((|| {
+        let actor = actor
+            .filter(|tag| literal_tag_format(tag))
+            .ok_or(WrongOrUnknownScope)?;
+        let decoded = decode_relation(key, op, value).ok_or(InvalidShape)?;
+        if actor == decoded.target {
+            return Err(InvalidShape);
+        }
+        if decoded.kind == ObservedRelationKind::NonAggressionPact {
+            return Err(UnsupportedEffect);
+        }
+        let (country, other) = decoded.canonical(actor);
+        Ok((decoded.kind, country, other, decoded.active))
+    })())
+}
 fn literal_relation(d: &Declaration) -> Option<(ObservedRelationKind, &str, &str, bool)> {
     if d.resolution != Resolution::Explicit {
         return None;

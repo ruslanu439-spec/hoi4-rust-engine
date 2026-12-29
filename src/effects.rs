@@ -116,6 +116,230 @@ impl ExecutionReport<'_> {
     }
 }
 
+/// A caller-observed integer draw associated with one exact top-level source
+/// effect. Expected variable and bounds are a witness against stale selections.
+/// No distribution, seeding, automatic draws or random-list choices are inferred.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExplicitIntegerVariableDraw {
+    pub block: usize,
+    pub entry: usize,
+    pub variable: String,
+    pub min: i64,
+    pub max: i64,
+    pub value: i64,
+}
+
+#[derive(Debug)]
+pub struct IntegerDrawPreview {
+    pub projected: RuntimeFacts,
+    pub applied: usize,
+    pub selected_branches: usize,
+    /// Draw witnesses in executed source order, not caller-list order.
+    pub draws: Vec<ExplicitIntegerVariableDraw>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IntegerDrawPreviewError {
+    DuplicateDraw {
+        block: usize,
+        entry: usize,
+    },
+    MissingDraw {
+        block: usize,
+        entry: usize,
+    },
+    UnexpectedDraw {
+        block: usize,
+        entry: usize,
+    },
+    WitnessMismatch {
+        block: usize,
+        entry: usize,
+    },
+    InvalidShape {
+        block: usize,
+        entry: usize,
+    },
+    OutOfRange {
+        block: usize,
+        entry: usize,
+    },
+    Halt {
+        block: usize,
+        path: Vec<usize>,
+        reason: HaltReason,
+    },
+}
+
+fn random_variable_entry(entry: &Entry) -> bool {
+    matches!(entry, Entry::Assign { key, .. } if key == "set_variable_to_random")
+}
+
+fn exact_random_integer(text: &str) -> Option<i64> {
+    let digits = text
+        .strip_prefix('-')
+        .or_else(|| text.strip_prefix('+'))
+        .unwrap_or(text);
+    if digits.is_empty() || digits.len() > 6 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse::<i64>()
+        .ok()
+        .filter(|n| n.unsigned_abs() <= (MAX_SCALED / SCALE) as u64)
+}
+
+fn random_integer_shape(entry: &Entry) -> Option<(&str, i64, i64)> {
+    let (_, "=", Value::Block(fields)) = assign(entry)? else {
+        return None;
+    };
+    let (mut variable, mut min, mut max, mut integer) = (None, None, None, None);
+    for field in fields {
+        let (key, "=", value) = assign(field)? else {
+            return None;
+        };
+        let slot = match key {
+            "var" => &mut variable,
+            "min" => &mut min,
+            "max" => &mut max,
+            "integer" => &mut integer,
+            _ => return None,
+        };
+        if slot.replace(atom(value).ok()?).is_some() {
+            return None;
+        }
+    }
+    let variable = variable.filter(|name| symbol(name))?;
+    let min = exact_random_integer(min?)?;
+    let max = exact_random_integer(max?)?;
+    (integer == Some("yes") && min < max).then_some((variable, min, max))
+}
+
+fn execute_integer_draw_segment(
+    entries: &[Entry],
+    block: usize,
+    offset: usize,
+    projected: &mut RuntimeFacts,
+    applied: &mut usize,
+    selected_branches: &mut usize,
+) -> Result<(), IntegerDrawPreviewError> {
+    let report = execute(entries, projected);
+    if let Some(halt) = report.halt {
+        let mut path = halt.path;
+        if let Some(first) = path.first_mut() {
+            *first += offset;
+        }
+        return Err(IntegerDrawPreviewError::Halt {
+            block,
+            path,
+            reason: halt.reason,
+        });
+    }
+    *applied += report.applied;
+    *selected_branches += report.selected_branches;
+    Ok(())
+}
+
+/// Preview complete caller-selected local effect blocks, admitting only the
+/// explicitly witnessed top-level integer form of set_variable_to_random:
+/// exact var/min/max/integer=yes, documented bounds [min,max). Every direct
+/// occurrence needs precisely one matching witness. Nested, scoped, dynamic,
+/// fractional, default-bound and other random effects remain unsupported.
+///
+/// Validate all direct draws before execution. Interpret unchanged source
+/// segments in order, with just each random assignment replaced by one exact
+/// literal set_variable. No original AST mutation, RNG state, global writes or
+/// automatic dispatch. Any invalid draw or ordinary execution halt returns no
+/// projected facts. Original path offsets are retained when reporting a halt.
+pub fn preview_effect_blocks_with_explicit_integer_draws(
+    blocks: &[&[Entry]],
+    facts: &RuntimeFacts,
+    draws: &[ExplicitIntegerVariableDraw],
+) -> Result<IntegerDrawPreview, IntegerDrawPreviewError> {
+    let mut selected = BTreeMap::new();
+    for draw in draws {
+        let (block, entry) = (draw.block, draw.entry);
+        if selected.insert((block, entry), draw).is_some() {
+            return Err(IntegerDrawPreviewError::DuplicateDraw { block, entry });
+        }
+    }
+    for (&(block, entry), draw) in &selected {
+        let Some(source) = blocks
+            .get(block)
+            .and_then(|body| body.get(entry))
+            .filter(|e| random_variable_entry(e))
+        else {
+            return Err(IntegerDrawPreviewError::UnexpectedDraw { block, entry });
+        };
+        let (variable, min, max) = random_integer_shape(source)
+            .ok_or(IntegerDrawPreviewError::InvalidShape { block, entry })?;
+        if variable != draw.variable || min != draw.min || max != draw.max {
+            return Err(IntegerDrawPreviewError::WitnessMismatch { block, entry });
+        }
+        if !(min..max).contains(&draw.value) {
+            return Err(IntegerDrawPreviewError::OutOfRange { block, entry });
+        }
+    }
+    for (block, body) in blocks.iter().enumerate() {
+        for (entry, source) in body.iter().enumerate() {
+            if random_variable_entry(source) && !selected.contains_key(&(block, entry)) {
+                return Err(IntegerDrawPreviewError::MissingDraw { block, entry });
+            }
+        }
+    }
+    let mut projected = facts.clone();
+    let mut applied = 0;
+    let mut selected_branches = 0;
+    let mut receipts = Vec::new();
+    for (block, body) in blocks.iter().enumerate() {
+        let mut start = 0;
+        for (entry, _) in body.iter().enumerate() {
+            let Some(draw) = selected.get(&(block, entry)) else {
+                continue;
+            };
+            execute_integer_draw_segment(
+                &body[start..entry],
+                block,
+                start,
+                &mut projected,
+                &mut applied,
+                &mut selected_branches,
+            )?;
+            let replacement = Entry::Assign {
+                key: "set_variable".into(),
+                op: "=".into(),
+                value: Value::Block(vec![Entry::Assign {
+                    key: draw.variable.clone(),
+                    op: "=".into(),
+                    value: Value::Atom(draw.value.to_string()),
+                }]),
+            };
+            execute_integer_draw_segment(
+                std::slice::from_ref(&replacement),
+                block,
+                entry,
+                &mut projected,
+                &mut applied,
+                &mut selected_branches,
+            )?;
+            receipts.push((*draw).clone());
+            start = entry + 1;
+        }
+        execute_integer_draw_segment(
+            &body[start..],
+            block,
+            start,
+            &mut projected,
+            &mut applied,
+            &mut selected_branches,
+        )?;
+    }
+    Ok(IntegerDrawPreview {
+        projected,
+        applied,
+        selected_branches,
+        draws: receipts,
+    })
+}
 /// Apply only the prefix supported under the supplied runtime facts. Unknown
 /// commands or conditions stop the sequence rather than letting possibly stale
 /// facts select a later effect. Already applied mutations are not rolled back.

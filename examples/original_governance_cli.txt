@@ -1,0 +1,8 @@
+# Explicit synthetic observations and confirmations, not actual research/focus timing.
+country_completed_focus HUN HUN_balanced_budget no
+country_completed_focus HUN HUN_economic_intervention no
+country_political_power HUN 50
+country_technology HUN construction1 yes
+country_technology HUN construction2 no
+focus_complete HUN_balanced_budget HUN 24 confirmed
+research_complete construction2 HUN 24 time_confirmed slot_confirmed tree_confirmed root_unbound

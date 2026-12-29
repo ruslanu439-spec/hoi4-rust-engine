@@ -110,6 +110,8 @@ fn reserved_name(key: &str) -> bool {
             | "or"
             | "NOT"
             | "not"
+            | "custom_override_tooltip"
+            | "custom_trigger_tooltip"
             | "check_variable"
             | "date"
             | "always"
@@ -367,6 +369,9 @@ impl ExpandedTriggers {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TriggerExpansionError {
     InvalidLimits,
+    MalformedTooltip {
+        at: ExpansionLocation,
+    },
     Resolution {
         name: String,
         source: PathBuf,
@@ -453,6 +458,8 @@ impl ScriptedTriggerCatalog {
     /// predicate so OR and HOI4 NOT (NOR) never see its children flattened.
     /// A negative call wraps that AND in a single NOT, rather than applying
     /// NOR individually to its children (stock DEN_aat and FIN_lone_wolf idioms).
+    /// Exact custom tooltip predicates preserve metadata and expand only
+    /// their conjunctive predicate children.
     /// Other block contexts remain opaque, including scope selectors, unknown
     /// handlers and ordinary trigger operands. No automatic evaluation.
     pub fn expand(
@@ -593,6 +600,48 @@ impl Expansion<'_> {
         path: &[usize],
         logical: bool,
     ) -> Result<Entry, TriggerExpansionError> {
+        if logical
+            && let Some((name, _)) = named_entry(entry)
+            && crate::triggers::predicate_tooltip_name(name)
+        {
+            let Entry::Assign {
+                key,
+                op,
+                value: Value::Block(body),
+            } = entry
+            else {
+                return Err(TriggerExpansionError::MalformedTooltip { at });
+            };
+            if op != "=" {
+                return Err(TriggerExpansionError::MalformedTooltip { at });
+            }
+            // Bound the direct source list before scanning metadata. One
+            // entry is required for the wrapper itself.
+            if body.len() >= self.limits.max_entries.saturating_sub(self.usage.entries) {
+                return Err(self.limit(ExpansionLimit::Entries, &at));
+            }
+            if !crate::triggers::predicate_tooltip_valid(body) {
+                return Err(TriggerExpansionError::MalformedTooltip { at });
+            }
+            self.record(&at, path)?;
+            self.charge(key.len() + op.len(), &at)?;
+            let mut projected = Vec::new();
+            for (index, entry) in body.iter().enumerate() {
+                let origin = ExpansionLocation {
+                    tree: at.tree,
+                    path: child(&at.path, index),
+                };
+                // Metadata itself is exact and opaque even when its name
+                // happens to match a caller-selected scripted trigger.
+                let predicate = crate::triggers::predicate_tooltip_metadata(entry).is_none();
+                projected.push(self.entry(entry, origin, &child(path, index), predicate)?);
+            }
+            return Ok(Entry::Assign {
+                key: key.clone(),
+                op: op.clone(),
+                value: Value::Block(projected),
+            });
+        }
         if logical {
             // Existing logical controls have their original meaning even when
             // a catalog contains a malformed declaration with that name.

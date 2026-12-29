@@ -619,6 +619,82 @@ pub(crate) fn evaluate_with_runtime_flag_view(
 pub fn evaluate_entry(entry: &Entry, facts: &TriggerFacts) -> Truth {
     eval_entry(entry, facts, RuntimeObservations::default(), 0)
 }
+/// Both documented names are the same conjunction with presentation-only
+/// localization metadata. Exact lowercase names only.
+pub(crate) fn predicate_tooltip_name(key: &str) -> bool {
+    matches!(key, "custom_trigger_tooltip" | "custom_override_tooltip")
+}
+
+pub(crate) fn predicate_tooltip_metadata(entry: &Entry) -> Option<&str> {
+    let key = match entry {
+        Entry::Assign { key, .. } | Entry::Bare(Value::Atom(key) | Value::Tagged(key, _)) => key,
+        _ => return None,
+    };
+    matches!(key.as_str(), "tooltip" | "not_tooltip").then_some(key.as_str())
+}
+
+/// Admit a deliberately narrow simple-localization form. Bound/dynamic
+/// localization is not rendered or interpreted; missing/duplicate metadata
+/// and an empty conjunction are unsupported.
+pub(crate) fn predicate_tooltip_valid(entries: &[Entry]) -> bool {
+    let (mut positive, mut negative, mut predicate) = (false, false, false);
+    for entry in entries {
+        if let Some(key) = predicate_tooltip_metadata(entry) {
+            let Entry::Assign {
+                op,
+                value: Value::Atom(atom),
+                ..
+            } = entry
+            else {
+                return false;
+            };
+            if op != "="
+                || !literal_symbol(atom)
+                || matches!(
+                    atom.as_str(),
+                    "ROOT" | "FROM" | "PREV" | "THIS" | "OWNER" | "CONTROLLER"
+                )
+            {
+                return false;
+            }
+            let found = if key == "tooltip" {
+                &mut positive
+            } else {
+                &mut negative
+            };
+            if std::mem::replace(found, true) {
+                return false;
+            }
+        } else if matches!(entry, Entry::Assign { .. }) {
+            predicate = true;
+        } else {
+            return false;
+        }
+    }
+    positive && predicate
+}
+
+fn evaluate_predicate_tooltip(
+    entries: &[Entry],
+    facts: &TriggerFacts,
+    observations: RuntimeObservations<'_>,
+    depth: usize,
+) -> Truth {
+    if !predicate_tooltip_valid(entries) {
+        return Truth::Unknown;
+    }
+    let mut result = Truth::True;
+    for entry in entries
+        .iter()
+        .filter(|entry| predicate_tooltip_metadata(entry).is_none())
+    {
+        result = result.and(eval_entry(entry, facts, observations, depth));
+        if result == Truth::False {
+            break;
+        }
+    }
+    result
+}
 fn evaluate_and(
     entries: &[Entry],
     facts: &TriggerFacts,
@@ -674,6 +750,9 @@ fn eval_entry(
         return match key.as_str() {
             "check_variable" => check_variable(entries, facts.scope, observations),
             "AND" | "and" => evaluate_and(entries, facts, observations, depth + 1),
+            "custom_override_tooltip" | "custom_trigger_tooltip" => {
+                evaluate_predicate_tooltip(entries, facts, observations, depth + 1)
+            }
             "OR" | "or" => evaluate_or(entries, facts, observations, depth + 1),
             // NOT is NOR over its children; NOT={AND={...}} is NAND.
             // Literal NOR is not an alias: it names the Norway country scope.

@@ -1,0 +1,4 @@
+# Deliberately synthetic caller DLC observation, not actual installed entitlement.
+scripted_trigger has_aat 00_scripted_triggers.txt
+dlc "Arms Against Tyranny" yes
+11 MEX 0 0 0
