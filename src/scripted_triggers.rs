@@ -149,6 +149,7 @@ fn reserved_name(key: &str) -> bool {
             | "has_non_aggression_pact_with"
             | "is_neighbor_of"
             | "has_government"
+            | "has_cosmetic_tag"
             | "has_country_flag"
             | "has_idea"
             | "has_tech"

@@ -170,3 +170,11 @@ fn nested_draw_and_other_country_do_not_get_inferred() {
     );
     assert!(!out(&nested).contains("Previewed primitive effects:"));
 }
+
+#[test]
+fn state_only_observation_is_rejected_in_local_draw_preview() {
+    let f = Fixture::new();
+    let r = f.run(DRAWS, Some("state_dynamic_modifier 1 blocked no\n"), "AAA");
+    assert!(!r.status.success());
+    assert!(err(&r).contains("state-only observation is not supported"));
+}

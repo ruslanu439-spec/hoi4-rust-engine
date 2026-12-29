@@ -10,7 +10,8 @@
 use crate::{
     script::{Entry, Value},
     triggers::{
-        GlobalFlagView, Scope, TriggerFacts, Truth, evaluate_with_runtime_flag_view, literal_symbol,
+        CosmeticTagObservation, GlobalFlagView, Scope, TriggerFacts, Truth,
+        evaluate_with_runtime_flag_view, literal_symbol,
     },
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -785,6 +786,7 @@ pub(crate) fn reserved_projection_effect_name(key: &str) -> bool {
             | "set_state_flag"
             | "clr_state_flag"
             | "set_state_category"
+            | "drop_cosmetic_tag"
             | "swap_ideas"
             | "add_ideas"
             | "remove_ideas"
@@ -846,6 +848,16 @@ fn primitive(
                 // command. Do not manufacture a zero-age observation.
                 facts.triggers.country.flag_ages.remove(name);
             }
+            Ok(())
+        }
+        "drop_cosmetic_tag" => {
+            require_scope(scope, Scope::Country)?;
+            if atom(value)? != "yes" {
+                return Err(HaltReason::InvalidShape);
+            }
+            // Explicit stock drop affects only the cosmetic tag observation.
+            // No real tag, identity, ownership, subject or rendering change.
+            facts.triggers.country.cosmetic_tag = CosmeticTagObservation::NoTag;
             Ok(())
         }
         "set_state_category" => {

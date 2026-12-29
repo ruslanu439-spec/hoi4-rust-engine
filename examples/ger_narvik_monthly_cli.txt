@@ -1,0 +1,10 @@
+# Explicit synthetic full-control/modifier observations on original known history.
+# No actual state of the historical game or inferred game calendar.
+routing literal
+state_fully_controlled_by 144 GER yes
+state_dynamic_modifier 666 SWE_blown_up_mines no
+country_dynamic_modifier GER GER_mefo_bills_modifier no
+country_dynamic_modifier GER GER_economy_of_conquest_modifier no
+report_country_variable GER GER_narvik_shipments
+report_country_variable GER GER_narvik_civs
+pulse_monthly 5 GER 1936.1.1 0 3

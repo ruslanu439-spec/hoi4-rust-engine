@@ -295,3 +295,159 @@ fn recurring_multi_draw_group_consumes_native_source_order() {
                 .unwrap()
     );
 }
+
+#[test]
+fn monthly_calendar_rows_use_exact_labels_and_explicit_state_facts() {
+    let f = Fixture::new();
+    f.write("common/on_actions/a.txt","on_actions={on_monthly_AAA={effect={if={limit={1={is_fully_controlled_by=AAA} 2={NOT={has_dynamic_modifier=blocked}} NOT={has_dynamic_modifier=country_blocked}} add_to_variable={x=1}}}}}");
+    f.write("history/states/2.txt", "state={id=2 history={owner=AAA}}");
+    let headers = "routing literal\nstate_fully_controlled_by 1 AAA yes\nstate_dynamic_modifier 2 blocked no\ncountry_dynamic_modifier AAA country_blocked no\nreport_country_variable AAA x\n";
+    let plan = format!("{headers}pulse_monthly 0 AAA 1936.1.1 0 3\n");
+    let r = f.run(&plan);
+    assert!(r.status.success(), "stdout={} stderr={}", out(&r), err(&r));
+    let text = out(&r);
+    assert!(text.contains("pulse declaration 0 hour 0"));
+    assert!(text.contains("pulse declaration 0 hour 744"));
+    assert!(text.contains("pulse declaration 0 hour 1440"));
+    assert!(text.contains(
+        "Committed recurring occurrences: 3; pulses: 3; events: 0; primitive effects: 3; hour: 1440"
+    ));
+    assert!(text.contains("Reported country variable AAA x: before=Some(0.0); after=Some(3.0)"));
+    let false_gate = f.run(&plan.replace(
+        "state_fully_controlled_by 1 AAA yes",
+        "state_fully_controlled_by 1 AAA no",
+    ));
+    assert!(false_gate.status.success(), "{}", err(&false_gate));
+    assert!(out(&false_gate).contains("primitive effects: 0; hour: 1440"));
+    let unknown = f.run(&plan.replace("state_fully_controlled_by 1 AAA yes\n", ""));
+    assert!(!unknown.status.success());
+    assert!(err(&unknown).contains("UnknownCondition"));
+}
+#[test]
+fn monthly_and_state_observations_are_strict() {
+    let f = Fixture::new();
+    f.write(
+        "common/country_tags/a.txt",
+        "AAA=\"countries/A.txt\" BBB=\"countries/B.txt\"",
+    );
+    f.write("history/countries/BBB - B.txt", "set_country_flag=known");
+    for (plan, diag) in [
+        (
+            "state_fully_controlled_by 1 AAA yes\nstate_fully_controlled_by 1 BBB yes\npulse_series 0 AAA 0 0 0\n",
+            "conflicting full controllers",
+        ),
+        (
+            "state_fully_controlled_by 1 AAA yes\nstate_fully_controlled_by 1 AAA no\npulse_series 0 AAA 0 0 0\n",
+            "conflicting observation",
+        ),
+        (
+            "state_dynamic_modifier 01 a no\npulse_series 0 AAA 0 0 0\n",
+            "canonical positive state ID",
+        ),
+        (
+            "state_dynamic_modifier 999 a no\npulse_series 0 AAA 0 0 0\n",
+            "unknown state 999",
+        ),
+        (
+            "state_fully_controlled_by 1 123 yes\npulse_series 0 AAA 0 0 0\n",
+            "literal country tag",
+        ),
+        (
+            "country_dynamic_modifier AAA nope yes\ncountry_dynamic_modifier AAA nope no\npulse_series 0 AAA 0 0 0\n",
+            "conflicting observation",
+        ),
+        ("pulse_monthly 2 AAA 1936.1.29 0 2\n", "calendar monthly"),
+        ("pulse_monthly 2 AAA 1936.1.1 24 2\n", "monthly hour"),
+        ("pulse_monthly 2 AAA 1936.1.1 0 0\n", "calendar monthly"),
+        ("pulse_monthly 0 AAA 1936.1.1 0 2\n", "UnverifiedRecurrence"),
+        (
+            "pulse_monthly 2 AAA 1936.1.1 0 1000001\n",
+            "total occurrences exceed 1000000",
+        ),
+        (
+            "report_country_variable AAA x\nreport_country_variable AAA x\npulse_series 0 AAA 0 0 0\n",
+            "duplicate variable report",
+        ),
+        (
+            "state_dynamic_modifier 1 x no\ninteger_draw 0 0 0 AAA a.txt 0 0 0 0 r 1 100 42\npulse_series 0 AAA 0 0 0\n",
+            "local-only",
+        ),
+    ] {
+        let r = f.run(plan);
+        assert!(!r.status.success(), "accepted {plan}");
+        assert!(err(&r).contains(diag), "expected {diag}, got {}", err(&r));
+    }
+}
+#[test]
+#[ignore = "installed original monthly GER Narvik, caller synthetic full-control/dynamic-modifier facts, existing history counters only"]
+fn original_narvik_three_calendar_months_and_factory_boundary() {
+    let root = PathBuf::from(std::env::var_os("HOI4_DIR").expect("set HOI4_DIR"));
+    let f = Fixture::new();
+    let headers = "routing literal\nstate_fully_controlled_by 144 GER yes\nstate_dynamic_modifier 666 SWE_blown_up_mines no\ncountry_dynamic_modifier GER GER_mefo_bills_modifier no\ncountry_dynamic_modifier GER GER_economy_of_conquest_modifier no\nreport_country_variable GER GER_narvik_shipments\nreport_country_variable GER GER_narvik_civs\n";
+    let run = |count: u32| {
+        f.write(
+            "plan.txt",
+            &format!("{headers}pulse_monthly 5 GER 1936.1.1 0 {count}\n"),
+        );
+        Command::new(env!("CARGO_BIN_EXE_hoi4-data-engine"))
+            .arg(&root)
+            .arg("--recurring-scenario-calendar")
+            .arg(f.0.join("plan.txt"))
+            .args(["1936.1.1", "gregorian"])
+            .output()
+            .unwrap()
+    };
+    let r = run(3);
+    assert!(r.status.success(), "stdout={} stderr={}", out(&r), err(&r));
+    let text = out(&r);
+    println!("{text}");
+    assert!(text.contains(
+        "Committed recurring occurrences: 3; pulses: 3; events: 0; primitive effects: 3; hour: 1440"
+    ));
+    assert!(text.contains(
+        "Reported country variable GER GER_narvik_shipments: before=Some(0.0); after=Some(3.0)"
+    ));
+    assert!(text.contains(
+        "Reported country variable GER GER_narvik_civs: before=Some(0.0); after=Some(0.0)"
+    ));
+    let halted = run(6);
+    assert!(!halted.status.success());
+    assert!(err(&halted).contains("UnsupportedEffect"));
+    assert!(out(&halted).contains(
+        "Committed recurring occurrences: 5; pulses: 5; events: 0; primitive effects: 5"
+    ));
+    assert!(out(&halted).contains(
+        "Reported country variable GER GER_narvik_shipments: before=Some(0.0); after=Some(5.0)"
+    ));
+}
+
+#[test]
+fn monthly_draw_witnesses_match_exact_calendar_due_and_noleap_policy() {
+    let f = Fixture::new();
+    f.write("common/on_actions/a.txt","on_actions={on_monthly_AAA={effect={set_variable_to_random={var=r min=1 max=100 integer=yes}}}}");
+    let plan = "integer_draw 0 0 0 AAA a.txt 0 0 0 0 r 1 100 41\ninteger_draw 0 744 0 AAA a.txt 0 0 0 0 r 1 100 42\ninteger_draw 0 1416 0 AAA a.txt 0 0 0 0 r 1 100 43\npulse_monthly 0 AAA 1936.1.1 0 3\n";
+    let gregorian = f.run(plan);
+    assert!(!gregorian.status.success());
+    assert!(err(&gregorian).contains("OutsideSchedule"));
+    f.write("plan.txt", plan);
+    let noleap = Command::new(env!("CARGO_BIN_EXE_hoi4-data-engine"))
+        .arg(&f.0)
+        .arg("--recurring-scenario-calendar")
+        .arg(f.0.join("plan.txt"))
+        .args(["1936.1.1", "noleap"])
+        .output()
+        .unwrap();
+    assert!(
+        noleap.status.success(),
+        "stdout={} stderr={}",
+        out(&noleap),
+        err(&noleap)
+    );
+    assert!(out(&noleap).contains(
+        "Committed recurring occurrences: 3; pulses: 3; events: 0; primitive effects: 3; hour: 1416"
+    ));
+    assert!(
+        out(&noleap)
+            .contains("Draw receipts: committed occurrences 3; witnesses 3; pending occurrences 0")
+    );
+}

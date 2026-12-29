@@ -338,3 +338,149 @@ fn original_arg_literal_declared_template_requirements_exact() {
     }
     assert_eq!(sums, (60_000, 6420));
 }
+
+#[test]
+fn immutable_projector_reuses_exact_token_results_without_hiding_errors_or_foreign_sources() {
+    let source = r#"
+        division_template={name=A regiments={
+            good={x=0 y=0} good={x=0 y=1}
+            missing={x=0 y=2} shadow={x=0 y=3}
+            conditional_unit={x=0 y=4} duplicate={x=0 y=5}
+            invalid_unused={x=bad y=6}
+            duplicate_coord_1={x=1 y=0} duplicate_coord_2={x=1 y=0}
+        }}
+        division_template={name=B regiments={good={x=0 y=0} missing={x=0 y=1} shadow={x=0 y=2} new_missing={x=0 y=3}} support={engineer={x=0 y=0}}}
+        units={division={location=1 division_template=A} division={location=1 division_template=A} division={location=1 division_template=B}}
+    "#;
+    let definitions = [(
+        "main",
+        r#"sub_units={
+        good={manpower=10 need={eq=7}}
+        shadow={manpower=1 need={eq=1}}
+        if={limit={always=yes} shadow=yes conditional_unit={manpower=1 need={eq=1}}}
+        duplicate={manpower=1 need={eq=1}} duplicate={manpower=1 need={eq=1}}
+        engineer={manpower=5 need={eq2=2}}
+    }"#,
+    )];
+    let (countries, units) = fixture(source, &definitions);
+    let placements = select(&countries, &units).project_division_placements([1]);
+    let mut projector = units.template_requirement_projector();
+    assert_eq!(projector.cached_definition_count(), 0);
+    for (i, expected_cached) in [5, 5, 7].into_iter().enumerate() {
+        let p = &placements.placements()[i];
+        let baseline = units.project_template_requirements(p).unwrap();
+        let cached = projector.project(p).unwrap();
+        assert_eq!(cached, baseline);
+        assert!(std::ptr::eq(cached.template_path, baseline.template_path));
+        for (slot, expected) in cached.slots.iter().zip(&baseline.slots) {
+            if let (Some(a), Some(b)) = (slot.definition, expected.definition) {
+                assert!(std::ptr::eq(a.file_path, b.file_path));
+                assert!(std::ptr::eq(a.declaration_path, b.declaration_path));
+            }
+        }
+        assert_eq!(projector.cached_definition_count(), expected_cached);
+    }
+    let (foreign_countries, foreign_units) = fixture(source, &definitions);
+    let foreign = select(&foreign_countries, &foreign_units).project_division_placements([1]);
+    assert_eq!(
+        projector.project(&foreign.placements()[0]).unwrap_err(),
+        TemplateProjectionError::ForeignPlacement
+    );
+    assert_eq!(projector.cached_definition_count(), 7);
+    let repeat = projector.project(&placements.placements()[0]).unwrap();
+    assert_eq!(
+        repeat,
+        units
+            .project_template_requirements(&placements.placements()[0])
+            .unwrap()
+    );
+    assert_eq!(projector.cached_definition_count(), 7);
+}
+
+#[test]
+fn incomplete_definition_catalog_result_is_cached_as_unknown_not_zero() {
+    let (countries, mut units) = fixture(
+        "division_template={name=A regiments={one={x=0 y=0} one={x=0 y=1}}} units={division={location=1 division_template=A} division={location=1 division_template=A}}",
+        &[("base", "sub_units={one={manpower=10 need={eq=1}}}")],
+    );
+    units.definitions_attempted += 1;
+    let placements = select(&countries, &units).project_division_placements([1]);
+    let mut projector = units.template_requirement_projector();
+    for p in placements.placements() {
+        let report = projector.project(p).unwrap();
+        assert_eq!(report, units.project_template_requirements(p).unwrap());
+        assert_eq!(
+            (report.declared_manpower, report.declared_need),
+            (None, None)
+        );
+        assert!(
+            report
+                .slots
+                .iter()
+                .all(|slot| slot.issues == [RequirementSlotIssue::IncompleteDefinitionCatalog])
+        );
+        assert_eq!(projector.cached_definition_count(), 1);
+    }
+}
+
+#[test]
+#[ignore = "requires original HOI4 installation (HOI4_DIR)"]
+fn original_selected_explicit_oobs_cached_projection_matches_single_shot_and_provenance() {
+    let root = PathBuf::from(std::env::var_os("HOI4_DIR").expect("set HOI4_DIR"));
+    let countries = CountryDataset::load(&root, Date(1936, 1, 1)).unwrap();
+    let units = UnitsDataset::load(&root).unwrap();
+    let map = WorldMap::load(&root).unwrap();
+    let mut cached = units.template_requirement_projector();
+    let mut checked = Vec::new();
+    let mut placements_total = 0;
+    // ARG is the existing fixed stock fixture. Other deterministic direct
+    // OOB facts are explicitly selected here, never DLC/launcher defaults.
+    let mut choices = vec![("ARG", OobCommand::Oob, "ARG_1936")];
+    for (tag, snapshot) in &countries.snapshots {
+        if tag == "ARG" {
+            continue;
+        }
+        if let Some(key) = snapshot.explicit.get("oob") {
+            choices.push((tag.as_str(), OobCommand::Oob, key.as_str()));
+        }
+    }
+    for (tag, command, key) in choices {
+        let OobResolution::Projected(oob) =
+            units.project_country_oob(&countries, tag, command, key)
+        else {
+            continue;
+        };
+        let placements = oob.project_division_placements(map.provinces.keys().copied());
+        if placements.placements().is_empty() {
+            continue;
+        }
+        for placement in placements.placements() {
+            let expected = units.project_template_requirements(placement).unwrap();
+            let projected = cached.project(placement).unwrap();
+            assert_eq!(projected, expected, "{tag}:{key}");
+            assert!(std::ptr::eq(
+                projected.template_path,
+                expected.template_path
+            ));
+            for (slot, baseline) in projected.slots.iter().zip(&expected.slots) {
+                if let (Some(a), Some(b)) = (slot.definition, baseline.definition) {
+                    assert!(std::ptr::eq(a.file_path, b.file_path));
+                    assert!(std::ptr::eq(a.declaration_path, b.declaration_path));
+                }
+            }
+            placements_total += 1;
+        }
+        checked.push((tag, key, placements.placements().len()));
+        if checked.len() == 6 {
+            break;
+        }
+    }
+    eprintln!(
+        "cached exact original OOBs {checked:?}; placements={placements_total}; distinct tokens={}",
+        cached.cached_definition_count()
+    );
+    assert_eq!(checked.len(), 6);
+    assert_eq!(checked[0], ("ARG", "ARG_1936", 8));
+    assert!(placements_total > 8);
+    assert!(cached.cached_definition_count() > 0);
+}

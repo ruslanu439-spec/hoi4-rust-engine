@@ -377,6 +377,144 @@ impl ClockLabel {
     }
 }
 
+/// Failure to construct a finite, caller-labelled calendar month series.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CalendarMonthSeriesError {
+    Empty,
+    /// Days 29..31 may not exist in each selected month. We deliberately
+    /// reject rather than clamp, skip or infer an engine-specific policy.
+    UnsupportedAnchorDay(u8),
+    Timing(TimingError),
+}
+
+/// One occurrence per successive civil month under the caller's explicit
+/// calendar, preserving the first label's day (1..=28) and hour (0..=23).
+/// The entire finite series is validated by its endpoints; no date vector,
+/// original-game calendar inference, or entity/hook dispatch is performed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CalendarMonthSeries {
+    calendar: CivilCalendar,
+    first: ClockLabel,
+    count: u64,
+    first_due: GameHour,
+    last_due: GameHour,
+}
+
+fn civil_month_index(date: DateLabel) -> Option<u64> {
+    if !(1..=12).contains(&date.month) {
+        return None;
+    }
+    u64::from(date.year.checked_sub(1)?)
+        .checked_mul(12)?
+        .checked_add(u64::from(date.month - 1))
+}
+
+fn month_series_label(first: ClockLabel, index: u64) -> Option<ClockLabel> {
+    let month = civil_month_index(first.date)?.checked_add(index)?;
+    let year = u32::try_from((month / 12).checked_add(1)?).ok()?;
+    Some(ClockLabel::new(
+        DateLabel::new(year, (month % 12 + 1) as u8, first.date.day),
+        first.hour,
+    ))
+}
+
+impl CalendarMonthSeries {
+    /// Explicit finite count, rather than an assumed monthly interval or
+    /// automatically discovered game dispatch. Because every month contains
+    /// days 1..=28, checked valid endpoints in a supported civil calendar
+    /// prove that every intermediate label exists in increasing order.
+    pub fn new(
+        calendar: CivilCalendar,
+        first: ClockLabel,
+        count: u64,
+    ) -> Result<Self, CalendarMonthSeriesError> {
+        use CalendarMonthSeriesError::*;
+        if count == 0 {
+            return Err(Empty);
+        }
+        if !(1..=28).contains(&first.date.day) {
+            return Err(UnsupportedAnchorDay(first.date.day));
+        }
+        let first_due = first.to_hour(&calendar).map_err(Timing)?;
+        let last = month_series_label(first, count - 1)
+            .ok_or(Timing(TimingError::CalendarDateUnavailable))?;
+        let last_due = last.to_hour(&calendar).map_err(Timing)?;
+        Ok(Self {
+            calendar,
+            first,
+            count,
+            first_due,
+            last_due,
+        })
+    }
+    pub const fn calendar(&self) -> CivilCalendar {
+        self.calendar
+    }
+    pub const fn first_label(&self) -> ClockLabel {
+        self.first
+    }
+    pub const fn count(&self) -> u64 {
+        self.count
+    }
+    pub const fn first_due(&self) -> GameHour {
+        self.first_due
+    }
+    pub const fn last_due(&self) -> GameHour {
+        self.last_due
+    }
+
+    /// Random access without materializing preceding occurrences.
+    pub fn due_at(&self, index: u64) -> Option<GameHour> {
+        if index >= self.count {
+            return None;
+        }
+        month_series_label(self.first, index)?
+            .to_hour(&self.calendar)
+            .ok()
+    }
+
+    /// Exact series membership, not proximity or a rounded calendar day.
+    pub fn index_of(&self, due: GameHour) -> Option<u64> {
+        if due < self.first_due || due > self.last_due {
+            return None;
+        }
+        let label = ClockLabel::from_hour(due, &self.calendar).ok()?;
+        if label.date.day != self.first.date.day || label.hour != self.first.hour {
+            return None;
+        }
+        let index =
+            civil_month_index(label.date)?.checked_sub(civil_month_index(self.first.date)?)?;
+        (index < self.count).then_some(index)
+    }
+    pub fn contains(&self, due: GameHour) -> bool {
+        self.index_of(due).is_some()
+    }
+
+    /// Only a verified member has a successor. A nonmember cannot be used to
+    /// silently advance a caller's recurrence cursor.
+    pub fn next_after(&self, due: GameHour) -> Option<GameHour> {
+        self.due_at(self.index_of(due)?.checked_add(1)?)
+    }
+
+    /// Number of occurrences at or before the inclusive horizon, including
+    /// arbitrary nonmember hours. Constant-space, independent of series size.
+    pub fn count_through(&self, through: GameHour) -> u64 {
+        if through < self.first_due {
+            return 0;
+        }
+        if through >= self.last_due {
+            return self.count;
+        }
+        // The horizon is strictly within the verified civil date interval;
+        // the bounded label and month offset must exist.
+        let label = ClockLabel::from_hour(through, &self.calendar)
+            .expect("within validated calendar endpoints");
+        let index = civil_month_index(label.date).expect("valid calendar label")
+            - civil_month_index(self.first.date).expect("validated anchor");
+        let at = self.due_at(index).expect("within validated month series");
+        index + u64::from(at <= through)
+    }
+}
 /// Original engine event tie order is not assumed. This queue's contract is
 /// ascending explicit time, then FIFO based on successful insertion order.
 #[derive(Debug)]

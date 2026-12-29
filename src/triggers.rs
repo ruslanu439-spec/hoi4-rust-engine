@@ -57,12 +57,24 @@ pub struct CountryFlagAgeObservation {
     pub days_since_set: u32,
 }
 
+/// Independent cosmetic-tag observation. It neither changes nor follows
+/// the country's actual or original identity. Rendering is out of scope.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum CosmeticTagObservation {
+    #[default]
+    Unknown,
+    NoTag,
+    Tag(String),
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct CountryFacts {
     pub tag: Option<String>,
     /// Explicit original identity, which can differ from the current tag for
     /// civil-war countries. Never infer it from `tag`.
     pub original_tag: Option<String>,
+    pub cosmetic_tag: CosmeticTagObservation,
+
     /// Explicit completed/not-completed observations for this country. An
     /// absent focus is unknown, not evidence that it is incomplete.
     pub completed_focuses: BTreeMap<String, bool>,
@@ -172,6 +184,26 @@ fn match_text(actual: &Option<String>, expected: &str) -> Truth {
         .as_deref()
         .map(|value| Truth::from(value == expected))
         .unwrap_or(Truth::Unknown)
+}
+fn cosmetic_tag_literal(name: &str) -> bool {
+    literal_symbol(name)
+        && !matches!(
+            name,
+            "ROOT" | "FROM" | "PREV" | "THIS" | "OWNER" | "CONTROLLER"
+        )
+}
+
+fn cosmetic_tag_presence(current: &CosmeticTagObservation, requested: &str) -> Truth {
+    if !cosmetic_tag_literal(requested) {
+        return Truth::Unknown;
+    }
+    match current {
+        CosmeticTagObservation::NoTag => Truth::False,
+        CosmeticTagObservation::Tag(tag) if cosmetic_tag_literal(tag) => {
+            Truth::from(tag == requested)
+        }
+        _ => Truth::Unknown,
+    }
 }
 fn membership(facts: &BTreeMap<String, bool>, key: &str) -> Truth {
     facts
@@ -924,6 +956,9 @@ fn eval_entry(
         }
         "has_government" if facts.scope == Scope::Country => {
             match_text(&facts.country.government, arg)
+        }
+        "has_cosmetic_tag" if facts.scope == Scope::Country => {
+            cosmetic_tag_presence(&facts.country.cosmetic_tag, arg)
         }
         "has_country_flag" if facts.scope == Scope::Country => {
             membership(&facts.country.flags, arg)

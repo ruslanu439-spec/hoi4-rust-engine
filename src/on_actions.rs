@@ -16,7 +16,7 @@ use crate::{
         LiteralRootBinding, LiteralScopeError, LiteralScopeReceipt, RootBoundAction, RuntimeAction,
         RuntimeBatchError, RuntimeWorld,
     },
-    scheduler::{CivilCalendar, ClockLabel, DateLabel, GameHour, TimingError},
+    scheduler::{CalendarMonthSeries, CivilCalendar, ClockLabel, DateLabel, GameHour, TimingError},
     script::{self, Entry, Value},
     scripted_effects::{
         ExpandedEffects, ExpansionFailure, ExpansionLimit, ExpansionLimits, ExpansionLocation,
@@ -412,6 +412,9 @@ pub enum Schedule {
         interval_hours: u64,
         last: GameHour,
     },
+    /// Explicit same-day/hour civil month labels, not a fixed hour interval
+    /// or an inferred original monthly hook schedule.
+    CalendarMonthly(CalendarMonthSeries),
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Selection {
@@ -426,6 +429,9 @@ pub enum PlanError {
     ScopeMismatch,
     InvalidSchedule,
     UnverifiedRecurrence,
+    CalendarMonthlyNeedsCalendar,
+    CalendarMonthlyCalendarMismatch,
+    CalendarMonthlyOccurrenceLimit,
     /// Explicit calendar runners cannot mix in independently observed dates.
     ConflictingDateObservation,
 }
@@ -485,8 +491,40 @@ pub struct PulsePlan<'a> {
     catalog: &'a PulseCatalog,
     pending: BTreeMap<(GameHour, usize), Selection>,
 }
+fn verify_calendar_monthly(
+    period: Period,
+    series: CalendarMonthSeries,
+    calendar: Option<CivilCalendar>,
+) -> Result<(), PlanError> {
+    if period != Period::Monthly {
+        return Err(PlanError::UnverifiedRecurrence);
+    }
+    let calendar = calendar.ok_or(PlanError::CalendarMonthlyNeedsCalendar)?;
+    if series.calendar() != calendar {
+        return Err(PlanError::CalendarMonthlyCalendarMismatch);
+    }
+    Ok(())
+}
 impl<'a> PulsePlan<'a> {
     pub fn new(catalog: &'a PulseCatalog, selections: Vec<Selection>) -> Result<Self, PlanError> {
+        Self::new_with_calendar_option(catalog, selections, None)
+    }
+    pub fn new_with_calendar(
+        catalog: &'a PulseCatalog,
+        selections: Vec<Selection>,
+        calendar: CivilCalendar,
+    ) -> Result<Self, PlanError> {
+        Self::new_with_calendar_option(catalog, selections, Some(calendar))
+    }
+    fn new_with_calendar_option(
+        catalog: &'a PulseCatalog,
+        selections: Vec<Selection>,
+        calendar: Option<CivilCalendar>,
+    ) -> Result<Self, PlanError> {
+        let has_monthly = selections
+            .iter()
+            .any(|s| matches!(s.schedule, Schedule::CalendarMonthly(_)));
+        let mut total = 0u64;
         let mut pending = BTreeMap::new();
         for (ordinal, selection) in selections.into_iter().enumerate() {
             let d = catalog.checked_declaration(selection.declaration, &selection.scope)?;
@@ -505,7 +543,30 @@ impl<'a> PulsePlan<'a> {
                     }
                     first
                 }
+                Schedule::CalendarMonthly(series) => {
+                    verify_calendar_monthly(d.hook.period, series, calendar)?;
+                    series.first_due()
+                }
             };
+            // Retain legacy unbounded fixed-hour plan semantics when there
+            // is no monthly row. Opt-in monthly-containing plans are finite
+            // and share the same global occurrence ceiling as scenarios.
+            if has_monthly {
+                let count = match selection.schedule {
+                    Schedule::Once(_) => Some(1),
+                    Schedule::Repeat {
+                        first,
+                        interval_hours,
+                        last,
+                    } => ((last.0 - first.0) / interval_hours).checked_add(1),
+                    Schedule::CalendarMonthly(series) => Some(series.count()),
+                }
+                .ok_or(PlanError::CalendarMonthlyOccurrenceLimit)?;
+                total = total
+                    .checked_add(count)
+                    .filter(|n| *n <= MAX_RECURRING_SCENARIO_OCCURRENCES)
+                    .ok_or(PlanError::CalendarMonthlyOccurrenceLimit)?;
+            }
             pending.insert((due, ordinal), selection);
         }
         Ok(Self { catalog, pending })
@@ -529,14 +590,19 @@ impl<'a> PulsePlan<'a> {
             declaration: series.declaration,
             scope: series.scope.clone(),
         };
-        if let Schedule::Repeat {
-            interval_hours,
-            last,
-            ..
-        } = series.schedule
-            && let Ok(next) = due.checked_add(interval_hours)
-            && next <= last
-        {
+        let next = match series.schedule {
+            Schedule::Once(_) => None,
+            Schedule::Repeat {
+                interval_hours,
+                last,
+                ..
+            } => due
+                .checked_add(interval_hours)
+                .ok()
+                .filter(|next| *next <= last),
+            Schedule::CalendarMonthly(series) => series.next_after(due),
+        };
+        if let Some(next) = next {
             self.pending.insert((next, selection), series);
         }
         Some(occurrence)
@@ -798,17 +864,28 @@ impl<'a> PulseRunner<'a> {
         catalog: &'a PulseCatalog,
         selections: Vec<Selection>,
     ) -> Result<Self, PlanError> {
-        Ok(Self {
-            plan: PulsePlan::new(catalog, selections)?,
+        Ok(Self::from_plan(
+            world,
+            PulsePlan::new(catalog, selections)?,
+            None,
+        ))
+    }
+    fn from_plan(
+        world: RuntimeWorld,
+        plan: PulsePlan<'a>,
+        calendar: Option<CivilCalendar>,
+    ) -> Self {
+        Self {
+            plan,
             world,
             now: GameHour(0),
             failure: None,
-            calendar: None,
+            calendar,
             literal_scope_blocks: false,
             started: false,
             prepared_scripted: None,
             prepared_integer_draws: None,
-        })
+        }
     }
     /// Fix an explicit civil epoch/leap policy for this runner. Dates already
     /// present in the supplied world are rejected, never mixed with the
@@ -829,9 +906,11 @@ impl<'a> PulseRunner<'a> {
         {
             return Err(PlanError::ConflictingDateObservation);
         }
-        let mut runner = Self::new(world, catalog, selections)?;
-        runner.calendar = Some(calendar);
-        Ok(runner)
+        Ok(Self::from_plan(
+            world,
+            PulsePlan::new_with_calendar(catalog, selections, calendar)?,
+            Some(calendar),
+        ))
     }
     /// Opt into literal country/tag and state-ID blocks in selected effect lists within an
     /// occurrence. The caller still supplies the actual hook and root scope.
@@ -894,6 +973,7 @@ impl<'a> PulseRunner<'a> {
                     interval_hours,
                     last,
                 } => due >= first && due <= last && (due.0 - first.0) % interval_hours == 0,
+                Schedule::CalendarMonthly(series) => series.contains(due),
             };
             if !contains {
                 return Err(OutsideSchedule { selection, due });
@@ -2757,6 +2837,11 @@ impl<'p, 'e> RecurringScenarioRunner<'p, 'e> {
                             ((last.0 - first.0) / interval_hours)
                                 .checked_add(1)
                                 .ok_or(RecurringScenarioBuildError::TooManyOccurrences)?
+                        }
+                        Schedule::CalendarMonthly(series) => {
+                            verify_calendar_monthly(d.hook.period, series, calendar)
+                                .map_err(error)?;
+                            series.count()
                         }
                     };
                     pulse_selections.push(p);

@@ -1,31 +1,48 @@
-# HOI4 Rust compatibility research — 0.1.0
+# HOI4 Rust Engine
 
-This standalone Rust project reads the original installed game's province definitions, province image and state files. It does not contain Paradox assets, does not alter HOI4, does not launch a new game, and does not replace hoi4.exe. It is the first data-loading milestone of an independent compatibility engine. Simulation, UI, saves and DLC semantics are not implemented.
+Independent, AI-assisted Rust compatibility research for Hearts of Iron IV data. The goal is a faster, reproducible headless implementation of existing data-driven mechanics, not a fictional clone. **Work in progress: this is not a playable replacement for HOI4 or an official Paradox project.**
 
-## Run (PowerShell)
+[Current verification and limitations](docs/PROJECT_STATUS.md) | [Examples](examples/) | [Issues and feedback](https://github.com/ruslanu439-spec/hoi4-rust-engine/issues)
+
+## Quick start (no game installation needed)
+
+Install stable Rust and Git, then run:
 
 ```powershell
-cargo test --offline
-cargo run --release --offline -- 'C:\Program Files (x86)\Steam\steamapps\common\Hearts of Iron IV'
+git clone https://github.com/ruslanu439-spec/hoi4-rust-engine.git
+cd hoi4-rust-engine
+cargo test --release --locked
+cargo run --release --locked --example timeline -- examples/bay.txt 12
+cargo run --release --locked --example bench_reserved_unit_roster
 ```
 
-The command reports counts, raster dimensions, consistency issues, and load time. Successful data loading is not proof of game-performance improvement or gameplay compatibility. Use the original legally installed game locally; no assets are redistributed.
+The first build may download the pinned Cargo dependencies. Subsequent builds can use `--offline`. The timeline and benchmark are synthetic, local demonstrations; they do not contain game assets.
 
-Second data milestone: derives physical pixel borders, loads original special adjacency, railways and supply records, and structurally parses Clausewitz text in common/events/history with --audit-scripts. Structural parsing does not imply game-effect execution, dynamic passability, or save compatibility.
+## Try with your installed HOI4 data
 
+Point this read-only prototype at your own legitimate installation:
 
-Use --snapshot for the initial 1936 state history subset. See docs/PROJECT_STATUS.md for measured compatibility and remaining work; local-only verification notes are not tracked.
-
-
-Opt-in regression test against the original 1.20.2.1 installation:
 ```powershell
 $env:HOI4_DIR = 'C:\Program Files (x86)\Steam\steamapps\common\Hearts of Iron IV'
-cargo test --offline --test original_install -- --ignored
+$env:HOI4_INSTALL = $env:HOI4_DIR
+$env:HOI4_ROOT = $env:HOI4_DIR
+cargo run --release --locked -- $env:HOI4_DIR
+cargo run --release --locked --example headless_arg_economy -- $env:HOI4_DIR
+cargo test --release --locked --no-fail-fast -- --include-ignored
 ```
 
+Implemented subsets include map and history loading, streaming text/ZIP save observations, selected script and event projections, caller-confirmed calendar scheduling, observed production and construction budget arithmetic, and transactional stock reservation/static movement. Missing or unsupported facts deliberately halt or remain Unknown; actual gameplay ticks, combat, AI, complete save restoration and the UI are not implemented. **No measured claim about overall game speed or late-game FPS is made.**
 
-Local analysis and detailed verification notes are excluded from the source-only repository. See docs/PROJECT_STATUS.md for the current shareable checkpoint. Full original-engine conversion is not complete.
+## What the measurements mean
 
+- Exact sparse unit reservation: approximately 273–307x faster than full-ledger cloning in a synthetic 50,000-unrelated-key test, with identical receipts and balances.
+- Jomini state extraction: measured 2.727x parse-only acceleration with exact parity across 1,081 installed state files; unsupported shapes fall back to the native parser.
+- Original unit requirement projection: tested 640 placements, first median 28.178 to 5.212 ms (5.407x), independent repeat 16.608 to 4.026 ms (4.125x), exact result and provenance parity.
+- Every checkpoint reports the verified test split and bounded capabilities in [project status](docs/PROJECT_STATUS.md).
+
+These are specific subsystem benchmarks, not gameplay benchmarks. Please report reproducible issues with the command, expected result and actual result; do not attach proprietary game binaries, assets, raw decompiled scripts or private saves. This repository distributes original implementation code and synthetic examples only. It never writes to the original game installation or replaces `hoi4.exe`.
+
+## Detailed examples and API notes
 
 ## Standalone timeline demo
 
@@ -309,3 +326,16 @@ cargo run --release --locked --offline --example bench_reserved_unit_roster
 ```
 
 Exact atomic reservation now touches only stock and manpower keys required by the caller-selected declarations instead of cloning whole ledgers. In the isolated synthetic benchmark with 50,000 unrelated stock keys and three selected declarations, all five alternating runs matched the previous clone-and-sequential reference receipts and entire final ledgers. The first five-round median was 20.322 ms vs 0.066 ms (about 307x); an independent post-test five-round repeat was 10.793 ms vs 0.040 ms (about 273x). Setup and parity comparisons are outside the timed sections. The reference reproduces the former validation/debit path and returns receipts rather than retaining the finished roster. This is not a game-tick or campaign performance measurement. In the original ARG declaration test, explicit factory and construction credits produce 500 of a verified direct infantry equipment variant and infrastructure 1 to 2, then exact 400/500 stock and 9,000 manpower are reserved for a static caller-selected route. No actual output rate or unit spawn is inferred.
+
+### Calendar-labelled monthly series and template lookup cache
+
+```powershell
+cargo run --release --locked --offline -- '<installation>' --recurring-scenario-calendar examples/ins_monthly_draw_cli.txt 1936.1.1 gregorian
+cargo run --release --locked --offline -- '<installation>' --recurring-scenario-calendar examples/ger_narvik_monthly_cli.txt 1936.1.1 gregorian
+cargo run --release --locked --offline --example bench_template_requirements -- '<installation>'
+cargo run --release --locked --offline --example headless_arg_economy -- '<installation>'
+```
+
+A caller-labelled month series preserves the same day (1 through 28) and hour under the selected Gregorian or no-leap calendar. Each series retains only its next occurrence, not a materialized future schedule; exact date/membership/count and draw source checks remain mandatory. The directly verified INS example independently supplies three draw42 witnesses at hours 0/744/1440, applies six primitives, and evolves initialized -0.1 to -0.07. The directly verified GER Narvik example uses known initial counters without overwriting them and explicit synthetic full-control/modifier observations; three selected months increase shipments 0 to 3 while civs remain 0. A sixth occurrence in the test hits an unsupported operation and preserves the earlier five commits. These are caller-selected dates, not original dispatch rules.
+
+The immutable template-requirement projector caches complete and unresolved subunit definition results by exact token for one borrowed dataset. On 101 explicit original 1936 OOB choices, 89 resolved sources, 640 projected placements and 11 distinct subunit tokens, 7,040 complete comparisons matched results, diagnostics, slots and source provenance. First five-round median 28.178 to 5.212 ms (5.407x); independent repeat 16.608 to 4.026 ms (4.125x). This measures projection including result materialization, excluding discovery/loading/comparison/destruction, not game speed. The original ARG executable integrates explicit synthetic factory credits, production, construction, shortage rollback, reservation and a static selected route. The selected original SWE weekly hook also completes with a synthetic manpower cap correction 120 to 100 and exact script bindings; selected SYR/LEB hooks remove a known cosmetic tag without changing country identity. No actual recruitment, cosmetic rendering, automatic game schedule or campaign parity is implied.

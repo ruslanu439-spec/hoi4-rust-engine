@@ -104,6 +104,12 @@ fn ai_observer_refuses_unsafe_ambiguous_or_conflicting_inputs() {
         (
             "selected.txt",
             "p",
+            Some("state_fully_controlled_by 1 AAA yes\n"),
+            "state-only observation is not supported",
+        ),
+        (
+            "selected.txt",
+            "p",
             Some("country_original_tag AAA AAA\ncountry_original_tag AAA BBB\n"),
             "conflicting observation",
         ),

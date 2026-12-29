@@ -1327,7 +1327,7 @@ pub enum TemplateProjectionError {
 /// Direct literal requirements for a single declared regiment/support slot.
 /// Independently missing components remain None. This is raw source data, not
 /// present strength, issued equipment, availability or an actual game unit.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct TemplateSlotRequirements<'a> {
     pub group: RequirementSlotGroup,
     pub path: Vec<usize>,
@@ -1344,7 +1344,7 @@ pub struct TemplateSlotRequirements<'a> {
 /// not zero; per-slot observations remain visible. No effective variants,
 /// modifiers, replacement equipment, supply consumption or actual game formula
 /// is simulated.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct DivisionTemplateRequirements<'a> {
     pub source: PlacementSource<'a>,
     pub template_path: &'a [usize],
@@ -1437,6 +1437,40 @@ impl<'a> DefinitionRequirements<'a> {
             issues: vec![issue],
             ..Default::default()
         }
+    }
+}
+
+/// Reuses exact subunit-definition resolution results for a series of
+/// caller-selected template projections against one immutably borrowed
+/// dataset. Missing, ambiguous and structurally unsupported definitions are
+/// cached with the same diagnostics; invalid placement/slot identities are
+/// still checked on every request before consulting the token cache.
+/// No source mutation, global index or inferred gameplay state.
+pub struct TemplateRequirementProjector<'a> {
+    dataset: &'a UnitsDataset,
+    definitions: BTreeMap<&'a str, DefinitionRequirements<'a>>,
+}
+
+impl<'a> TemplateRequirementProjector<'a> {
+    pub fn new(dataset: &'a UnitsDataset) -> Self {
+        Self {
+            dataset,
+            definitions: BTreeMap::new(),
+        }
+    }
+
+    pub fn project(
+        &mut self,
+        placement: &DivisionPlacement<'a>,
+    ) -> Result<DivisionTemplateRequirements<'a>, TemplateProjectionError> {
+        self.dataset
+            .project_template_requirements_cached(placement, &mut self.definitions)
+    }
+
+    /// Distinct validated slot tokens examined in this immutable projector;
+    /// unresolved definitions count, but invalid coordinate/layout slots do not.
+    pub fn cached_definition_count(&self) -> usize {
+        self.definitions.len()
     }
 }
 
@@ -1650,6 +1684,19 @@ impl UnitsDataset {
         &'a self,
         placement: &DivisionPlacement<'a>,
     ) -> Result<DivisionTemplateRequirements<'a>, TemplateProjectionError> {
+        self.template_requirement_projector().project(placement)
+    }
+
+    /// Start a lazy per-token cache tied to this immutable source dataset.
+    pub fn template_requirement_projector(&self) -> TemplateRequirementProjector<'_> {
+        TemplateRequirementProjector::new(self)
+    }
+
+    fn project_template_requirements_cached<'a>(
+        &'a self,
+        placement: &DivisionPlacement<'a>,
+        definitions: &mut BTreeMap<&'a str, DefinitionRequirements<'a>>,
+    ) -> Result<DivisionTemplateRequirements<'a>, TemplateProjectionError> {
         let source = placement.source();
         let template = placement.template();
         let file = self
@@ -1780,7 +1827,6 @@ impl UnitsDataset {
                 *counts.entry((slot.group, coordinate)).or_insert(0usize) += 1;
             }
         }
-        let mut definitions = BTreeMap::new();
         for slot in &mut result.slots {
             if let Some(coordinate) = slot.coordinate
                 && counts[&(slot.group, coordinate)] > 1
@@ -2389,6 +2435,7 @@ impl<'a> ReservedUnitMovementRoster<'a> {
         let reservation_hour = production.last_hour();
         let mut motions = Vec::with_capacity(selections.len());
         let mut mappings = Vec::with_capacity(selections.len());
+        let mut projector = units.template_requirement_projector();
         for (selection, selected) in selections.into_iter().enumerate() {
             let placement = &selected.motion.placement;
             // The path values carry stable provenance. The borrowed path
@@ -2409,12 +2456,9 @@ impl<'a> ReservedUnitMovementRoster<'a> {
                     reservation_hour,
                 });
             }
-            let requirements = units
-                .project_template_requirements(placement)
-                .map_err(|error| ReservedUnitMovementError::TemplateProjection {
-                    selection,
-                    error,
-                })?;
+            let requirements = projector.project(placement).map_err(|error| {
+                ReservedUnitMovementError::TemplateProjection { selection, error }
+            })?;
             if !same_mapped_declared_requirements(selected.mapped, &requirements) {
                 return Err(ReservedUnitMovementError::MappedRequirementsMismatch { selection });
             }
