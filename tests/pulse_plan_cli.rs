@@ -1001,3 +1001,95 @@ fn original_mtg_selected_trigger_and_effect_bindings_one_explicit_noop() {
     );
     assert!(out.contains("Committed pulses: 1; primitive effects: 0; hour: 0"));
 }
+
+#[test]
+fn explicit_dlc_and_focus_observations_preserve_scope_and_unknowns() {
+    let f = Fixture::new();
+    f.write(
+        "common/country_tags/00.txt",
+        "AAA=\"countries/A.txt\" BBB=\"countries/B.txt\"",
+    );
+    f.write("history/countries/BBB - B.txt", "set_country_flag=present");
+    f.write("common/on_actions/00.txt", "on_actions={on_daily_AAA={effect={if={limit={has_dlc=\"Test Pack\" has_completed_focus=chosen} set_country_flag=chosen 1={if={limit={has_dlc=\"Test Pack\"} set_state_flag=chosen}}}}} on_daily_BBB={effect={if={limit={has_dlc=\"Test Pack\"} set_country_flag=present}}}}");
+    let run = |obs: &str| {
+        f.run(
+            &format!("routing literal\n{obs}0 AAA 0 0 0\n1 BBB 0 0 0\n"),
+            "gregorian",
+        )
+    };
+    let yes = run("dlc \"Test Pack\" yes\ncountry_completed_focus AAA chosen yes\n");
+    assert!(
+        yes.status.success(),
+        "stdout={} stderr={}",
+        stdout(&yes),
+        stderr(&yes)
+    );
+    assert!(stdout(&yes).contains("Committed pulses: 2; primitive effects: 3"));
+    let no = run("dlc \"Test Pack\" no\n");
+    assert!(no.status.success(), "{}", stderr(&no));
+    assert!(stdout(&no).contains("Committed pulses: 2; primitive effects: 0"));
+    let unknown = run("dlc \"Test Pack\" yes\n");
+    assert!(!unknown.status.success());
+    assert!(stderr(&unknown).contains("UnknownCondition"));
+    for (obs, diagnostic) in [
+        ("dlc Test Pack yes\n", "expected quoted DLC name"),
+        ("dlc \"\" yes\n", "invalid DLC name"),
+        ("dlc \"Test Pack\" yes extra\n", "expected yes or no"),
+        (
+            "dlc \"Test Pack\" yes\ndlc \"Test Pack\" no\n",
+            "conflicting observation",
+        ),
+        (
+            "country_completed_focus AAA chosen yes\ncountry_completed_focus AAA chosen yes\n",
+            "duplicate observation",
+        ),
+        (
+            "country_completed_focus FRA chosen no\n",
+            "unknown country FRA",
+        ),
+        (
+            "country_completed_focus AAA var:chosen yes\n",
+            "invalid observation symbol",
+        ),
+    ] {
+        let result = run(obs);
+        assert!(!result.status.success(), "accepted {obs}");
+        assert!(stderr(&result).contains(diagnostic), "{}", stderr(&result));
+    }
+    let many = (0..65)
+        .map(|i| format!("dlc \"Pack {i}\" no\n"))
+        .collect::<String>();
+    let result = run(&many);
+    assert!(!result.status.success());
+    assert!(
+        stderr(&result).contains("DLC observation count exceeds 64"),
+        "{}",
+        stderr(&result)
+    );
+}
+
+#[test]
+#[ignore = "installed original; explicit synthetic DLC and focus negatives, no actual entitlement/dispatch"]
+fn original_dlc_and_focus_negatives_allow_three_caller_selected_noops() {
+    let f = Fixture::new();
+    let root = PathBuf::from(std::env::var_os("HOI4_DIR").expect("set HOI4_DIR"));
+    let plan = "dlc \"No Step Back\" no\ndlc \"Gotterdammerung\" no\ncountry_completed_focus AFG AFG_electrification no\n19 USA 0 0 0\n41 AUS 0 0 0\n42 AFG 0 0 0\n";
+    f.write("plan.txt", plan);
+    let result = Command::new(env!("CARGO_BIN_EXE_hoi4-data-engine"))
+        .arg(root)
+        .arg("--pulse-plan-calendar")
+        .arg(f.0.join("plan.txt"))
+        .args(["1936.1.1", "gregorian"])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "stdout={} stderr={}",
+        stdout(&result),
+        stderr(&result)
+    );
+    let out = stdout(&result);
+    println!("{out}");
+    assert!(out.contains("Explicit caller observations: 3"));
+    assert!(out.contains("Committed pulses: 3; primitive effects: 0; hour: 0"));
+}

@@ -173,6 +173,118 @@ fn original_finnish_weapon_cache_notice_projects_hidden_effects_not_tooltips() {
     );
     assert_eq!(state.triggers.state.dynamic_modifiers, state_modifiers);
     assert!(runner.world().global_flags.is_empty());
+
+    // Separately select the known complete stock MTG pulse before this
+    // original Finnish event. The supplied observations make MTG a no-op;
+    // no causal relationship, automatic hook or actual campaign is claimed.
+    use hoi4_data_engine::{
+        history::Date,
+        on_actions::{PulseScope, ScenarioReceipt, ScenarioRunner, ScenarioStep},
+        scheduler::{CivilCalendar, DateLabel, LeapPolicy},
+        scripted_effects::{ExpansionLimits, ScriptedEffectCatalog},
+        scripted_triggers::ScriptedTriggerCatalog,
+    };
+    let mut pulses = PulseCatalog::default();
+    let mut files: Vec<_> = std::fs::read_dir(root.join("common/on_actions"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("txt")))
+        .collect();
+    files.sort();
+    for file in files {
+        pulses
+            .add_text(&file, &std::fs::read_to_string(&file).unwrap())
+            .unwrap();
+    }
+    let mut world = RuntimeWorld::load(&root, Date(1936, 1, 1)).unwrap();
+    let f = world.countries.get_mut("GER").unwrap();
+    for idea in [
+        "MTG_naval_treaty_adherent",
+        "MTG_naval_treaty_cheating",
+        "MTG_naval_treaty_adherent_reduced",
+        "MTG_naval_treaty_cheating_reduced",
+    ] {
+        f.triggers.country.ideas.insert(idea.into(), false);
+    }
+    f.triggers.country.flags.insert(FLAG.into(), false);
+    f.variables.insert(VARIABLE.into(), 7.);
+    let before = f.triggers.country.dynamic_modifiers.clone();
+    let mut s = ScenarioRunner::new(
+        world,
+        &pulses,
+        &catalog,
+        vec![
+            ScenarioStep::Pulse {
+                at: GameHour(0),
+                declaration: 9,
+                scope: PulseScope::Country("GER".into()),
+            },
+            ScenarioStep::Event {
+                at: GameHour(1),
+                request: ExplicitEventOccurrence {
+                    call_index,
+                    scope: EventScope::Country("GER".into()),
+                    scheduled_at: GameHour(0),
+                    caller_reached: Truth::True,
+                    draws: None,
+                    option: Some(0),
+                },
+                progress: FocusProgress::default(),
+            },
+        ],
+        Some(CivilCalendar::new(DateLabel::new(1936, 1, 1), LeapPolicy::Gregorian).unwrap()),
+    )
+    .unwrap();
+    let effects = ScriptedEffectCatalog::load_original(&root).unwrap();
+    let triggers = ScriptedTriggerCatalog::load_original(&root).unwrap();
+    let emap = [
+        "MTG_naval_treaty_sync_ui_compliance_effect",
+        "MTG_naval_treaty_mark_over_allowance_effect",
+        "MTG_naval_treaty_clear_over_allowance_effect",
+    ]
+    .into_iter()
+    .map(|name| {
+        (
+            name.into(),
+            PathBuf::from("common/scripted_effects/00_scripted_effects.txt"),
+        )
+    })
+    .collect();
+    let tmap = [
+        "has_naval_treaty_trigger",
+        "has_naval_treaty_over_allowance_trigger",
+    ]
+    .into_iter()
+    .map(|name| {
+        (
+            name.into(),
+            PathBuf::from("common/scripted_triggers/00_scripted_triggers.txt"),
+        )
+    })
+    .collect();
+    s.prepare_scripted_effects_and_triggers(
+        &effects,
+        &emap,
+        &triggers,
+        &tmap,
+        ExpansionLimits::default(),
+    )
+    .unwrap();
+    let first = s.advance_budgeted(1).unwrap();
+    assert!(!first.complete);
+    assert!(
+        matches!(&first.receipts[0],ScenarioReceipt::Pulse{index:0,receipt} if receipt.applied==0)
+    );
+    assert_eq!(s.world().countries["GER"].variables[VARIABLE], 7.);
+    let second = s.advance_budgeted(1).unwrap();
+    assert!(second.complete);
+    assert!(
+        matches!(&second.receipts[0],ScenarioReceipt::Event{index:1,receipt} if receipt.applied==2 && receipt.event_id==ID)
+    );
+    let f = &s.world().countries["GER"];
+    assert!(f.triggers.country.flags[FLAG]);
+    assert!(!f.variables.contains_key(VARIABLE));
+    assert_eq!(f.triggers.country.dynamic_modifiers, before);
 }
 
 #[test]

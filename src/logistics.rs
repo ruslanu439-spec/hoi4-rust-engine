@@ -189,9 +189,12 @@ impl TimedShipment {
         if self.complete() {
             return None;
         }
-        let edge = self.completed_edges;
+        Some(self.arrival_at(self.completed_edges))
+    }
+
+    fn arrival_at(&self, edge: usize) -> TimedShipmentArrival {
         let step = &self.allocation.steps[edge];
-        Some(TimedShipmentArrival {
+        TimedShipmentArrival {
             edge,
             from: step.from,
             to: step.to,
@@ -199,7 +202,7 @@ impl TimedShipment {
             arrive_hour: self.arrival_hours[edge + 1],
             allocated_quantity: self.allocation.delivered,
             destination: edge + 1 == self.allocation.steps.len(),
-        })
+        }
     }
 
     /// Advance through an inclusive horizon, bounded by max_arrivals.
@@ -212,6 +215,19 @@ impl TimedShipment {
         horizon: u64,
         max_arrivals: usize,
     ) -> Result<TimedShipmentBatch, TimedSupplyError> {
+        let (completed_edges, batch) = self.plan_advance(horizon, max_arrivals)?;
+        self.completed_edges = completed_edges;
+        self.clock = batch.clock;
+        Ok(batch)
+    }
+
+    /// Prepare only the bounded receipts and resulting cursor; static route
+    /// and arrival schedule remain borrowed and are never copied.
+    fn plan_advance(
+        &self,
+        horizon: u64,
+        max_arrivals: usize,
+    ) -> Result<(usize, TimedShipmentBatch), TimedSupplyError> {
         if max_arrivals == 0 {
             return Err(TimedSupplyError::ZeroBudget);
         }
@@ -222,31 +238,44 @@ impl TimedShipment {
             });
         }
         let mut receipts = Vec::new();
-        while let Some(receipt) = self.next_arrival() {
+        let mut edge = self.completed_edges;
+        let mut clock = self.clock;
+        while self.allocation.delivered != 0 && edge < self.allocation.steps.len() {
+            let receipt = self.arrival_at(edge);
             if receipt.arrive_hour > horizon {
                 break;
             }
             if receipts.len() == max_arrivals {
-                return Ok(TimedShipmentBatch {
-                    receipts,
-                    clock: self.clock,
-                    reached_horizon: false,
-                    complete: false,
-                    delivered_quantity: 0,
-                });
+                return Ok((
+                    edge,
+                    TimedShipmentBatch {
+                        receipts,
+                        clock,
+                        reached_horizon: false,
+                        complete: false,
+                        delivered_quantity: 0,
+                    },
+                ));
             }
-            self.completed_edges += 1;
-            self.clock = receipt.arrive_hour;
+            clock = receipt.arrive_hour;
             receipts.push(receipt);
+            edge += 1;
         }
-        self.clock = horizon;
-        Ok(TimedShipmentBatch {
-            receipts,
-            clock: self.clock,
-            reached_horizon: true,
-            complete: self.complete(),
-            delivered_quantity: self.delivered_quantity(),
-        })
+        let complete = self.allocation.delivered == 0 || edge == self.allocation.steps.len();
+        Ok((
+            edge,
+            TimedShipmentBatch {
+                receipts,
+                clock: horizon,
+                reached_horizon: true,
+                complete,
+                delivered_quantity: if complete {
+                    self.allocation.delivered
+                } else {
+                    0
+                },
+            },
+        ))
     }
 }
 
@@ -289,6 +318,19 @@ impl SupplyCapacityLedger<'_> {
         travel_hours: &[u64],
         dispatch_hour: u64,
     ) -> Result<TimedShipment, TimedSupplyError> {
+        let shipment =
+            self.prepare_timed_shipment(route, requested, travel_hours, dispatch_hour)?;
+        self.commit_allocation(shipment.allocation());
+        Ok(shipment)
+    }
+
+    fn prepare_timed_shipment(
+        &self,
+        route: &[u32],
+        requested: u64,
+        travel_hours: &[u64],
+        dispatch_hour: u64,
+    ) -> Result<TimedShipment, TimedSupplyError> {
         if route.len() < 2 {
             return Err(SupplyError::RouteTooShort.into());
         }
@@ -311,9 +353,9 @@ impl SupplyCapacityLedger<'_> {
                 .ok_or(TimedSupplyError::ClockOverflow { edge })?;
             arrival_hours.push(clock);
         }
-        // All time errors are now ruled out. No fallible schedule validation
-        // follows this atomic debit.
-        let allocation = self.allocate_shipment(route, requested)?;
+        // All time errors are now ruled out. Prepare the route without
+        // debiting; callers commit the validated touched edges.
+        let allocation = self.prepare_allocation(route, requested)?;
         Ok(TimedShipment {
             allocation,
             arrival_hours,
@@ -330,6 +372,16 @@ impl SupplyCapacityLedger<'_> {
     /// u64::MAX. An invalid request leaves every observation unchanged.
     pub fn allocate_shipment(
         &mut self,
+        route: &[u32],
+        requested: u64,
+    ) -> Result<ShipmentAllocation, SupplyError> {
+        let allocation = self.prepare_allocation(route, requested)?;
+        self.commit_allocation(&allocation);
+        Ok(allocation)
+    }
+
+    fn prepare_allocation(
+        &self,
         route: &[u32],
         requested: u64,
     ) -> Result<ShipmentAllocation, SupplyError> {
@@ -360,14 +412,10 @@ impl SupplyCapacityLedger<'_> {
             });
         }
         let delivered = requested.min(bottleneck);
-        // Commit only after completing all fallible route and budget checks.
+        // Compute bounded post-reservation values after all validation.
         // Every debit is bounded by the already-computed minimum residual.
         for step in &mut steps {
             step.capacity_after = step.capacity_before - delivered;
-            *self
-                .residual
-                .get_mut(&undirected_pair(step.from, step.to))
-                .expect("all route budgets were validated") = step.capacity_after;
         }
         Ok(ShipmentAllocation {
             route: route.to_vec(),
@@ -377,6 +425,18 @@ impl SupplyCapacityLedger<'_> {
             bottleneck_observed_capacity: bottleneck,
             steps,
         })
+    }
+    /// Only called immediately with a plan prepared against this same ledger.
+    /// Route uniqueness ensures every affected pair is committed exactly once.
+    fn commit_allocation(&mut self, allocation: &ShipmentAllocation) {
+        for step in &allocation.steps {
+            let residual = self
+                .residual
+                .get_mut(&undirected_pair(step.from, step.to))
+                .expect("all route budgets were validated");
+            debug_assert_eq!(*residual, step.capacity_before);
+            *residual = step.capacity_after;
+        }
     }
 }
 
@@ -1375,7 +1435,7 @@ impl SupplyCapacityLedger<'_> {
     /// distinct country-level stock keys. Endpoint state ownership must be
     /// witnessed in the supplied RuntimeWorld; rail access/control, stockpile
     /// geography, trade and supply are not inferred. Capacity and source stock
-    /// are reserved together on private drafts; partial capacity is rejected,
+    /// are reserved together after private preparation; partial capacity is rejected,
     /// not silently accepted as a reduced transfer.
     pub fn dispatch_equipment_transfer(
         &mut self,
@@ -1404,12 +1464,8 @@ impl SupplyCapacityLedger<'_> {
         )
         .map_err(StockRailError::Endpoint)?;
 
-        let mut capacity_draft = SupplyCapacityLedger {
-            index: self.index,
-            residual: self.residual.clone(),
-        };
-        let shipment = capacity_draft
-            .dispatch_timed_shipment(route, quantity, travel_hours, dispatch_hour)
+        let shipment = self
+            .prepare_timed_shipment(route, quantity, travel_hours, dispatch_hour)
             .map_err(StockRailError::Timed)?;
         if shipment.allocation().delivered != quantity {
             return Err(StockRailError::CapacityShortfall {
@@ -1420,10 +1476,10 @@ impl SupplyCapacityLedger<'_> {
         let due_hour = shipment
             .planned_delivery_hour()
             .ok_or(StockRailError::InvalidCompletion)?;
-        let mut book_draft = book.clone();
-        let ticket = book_draft
-            .reserve_stock_escrow(source, destination, quantity, dispatch_hour, due_hour)
+        let escrow = book
+            .prepare_stock_escrow(source, destination, quantity, dispatch_hour, due_hour)
             .map_err(StockRailError::Stock)?;
+        let ticket = escrow.ticket();
         let dispatch = StockRailDispatchReceipt {
             id: ticket.id(),
             source_key: ticket.source().clone(),
@@ -1439,8 +1495,8 @@ impl SupplyCapacityLedger<'_> {
         };
         // All schedule/route/owner/stock checks succeeded. Publish both
         // reservations atomically; no fallible work follows.
-        self.residual = capacity_draft.residual;
-        *book = book_draft;
+        self.commit_allocation(shipment.allocation());
+        let ticket = escrow.commit();
         Ok(StockRailShipment {
             shipment,
             ticket,
@@ -1460,7 +1516,7 @@ impl StockRailShipment {
     /// Bound the explicit arrival projection. Each in-flight call verifies the
     /// same pending stock escrow, and intermediate hops never credit inventory.
     /// Before a call that would reach the final hop, re-check the current
-    /// destination owner and stage the exact-hour settlement on a book draft.
+    /// destination owner and prepare exact-hour settlement without copying the book.
     /// If that fails, no hop from the call advances and no book changes;
     /// escrow remains pending. The external book must be explicitly advanced
     /// to the scheduled final hour (never backdated or implicitly progressed).
@@ -1521,21 +1577,12 @@ impl StockRailShipment {
             &destination.owner,
         )
         .map_err(StockRailError::Endpoint)?;
-        let mut book_draft = book.clone();
-        let import = book_draft
-            .settle_stock_escrow(&self.ticket)
+        let import = book
+            .prepare_stock_import(&self.ticket)
             .map_err(StockRailError::Stock)?;
-        // Private one-time final-route draft keeps both progress and inventory
-        // atomic even if a future scheduler change violates our expectation
-        // that a fully affordable due final hop is processed here.
-        let mut shipment_draft = TimedShipment {
-            allocation: self.shipment.allocation.clone(),
-            arrival_hours: self.shipment.arrival_hours.clone(),
-            completed_edges: self.shipment.completed_edges,
-            clock: self.shipment.clock,
-        };
-        let timed = shipment_draft
-            .advance_budgeted(horizon, max_arrivals)
+        let (completed_edges, timed) = self
+            .shipment
+            .plan_advance(horizon, max_arrivals)
             .map_err(StockRailError::Timed)?;
         if !timed.complete
             || !timed.receipts.last().is_some_and(|receipt| {
@@ -1547,8 +1594,9 @@ impl StockRailShipment {
         {
             return Err(StockRailError::InvalidCompletion);
         }
-        self.shipment = shipment_draft;
-        *book = book_draft;
+        self.shipment.completed_edges = completed_edges;
+        self.shipment.clock = timed.clock;
+        let import = import.commit();
         Ok(StockRailBatch {
             timed,
             import: Some(import),

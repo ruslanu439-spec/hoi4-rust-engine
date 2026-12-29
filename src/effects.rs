@@ -896,7 +896,7 @@ fn variable(key: &str, value: &Value, facts: &mut BTreeMap<String, f64>) -> Resu
             return Err(HaltReason::InvalidShape);
         };
         (name, atom(value)?)
-    } else if key == "set_variable" {
+    } else {
         let (mut name, mut operand, mut tooltip) = (None, None, None);
         for entry in entries {
             let (field, "=", value) = assign(entry).ok_or(HaltReason::InvalidShape)? else {
@@ -905,19 +905,29 @@ fn variable(key: &str, value: &Value, facts: &mut BTreeMap<String, f64>) -> Resu
             let target = match field {
                 "var" => &mut name,
                 "value" => &mut operand,
-                "tooltip" => &mut tooltip,
+                "tooltip"
+                    if matches!(
+                        key,
+                        "set_variable" | "add_to_variable" | "subtract_from_variable"
+                    ) =>
+                {
+                    &mut tooltip
+                }
                 _ => return Err(HaltReason::InvalidShape),
             };
             if target.replace(atom(value)?).is_some() {
                 return Err(HaltReason::InvalidShape);
             }
         }
+        // Stock named add/subtract forms use a literal tooltip localization ID.
+        // Preserve legacy set_variable metadata behavior; no new tooltip effects.
+        if key != "set_variable" && tooltip.is_some_and(|id| !symbol(id)) {
+            return Err(HaltReason::InvalidShape);
+        }
         (
             name.ok_or(HaltReason::InvalidShape)?,
             operand.ok_or(HaltReason::InvalidShape)?,
         )
-    } else {
-        return Err(HaltReason::InvalidShape);
     };
     if !symbol(name) {
         return Err(HaltReason::InvalidShape);

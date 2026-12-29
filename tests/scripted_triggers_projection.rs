@@ -24,7 +24,7 @@ fn binds(items: &[(&str, &str)]) -> BTreeMap<String, PathBuf> {
 }
 
 #[test]
-fn exact_file_selection_and_parameter_no_inversion_or_reserved_override() {
+fn exact_file_selection_and_parameter_rejection_or_reserved_override() {
     let mut catalog = ScriptedTriggerCatalog::default();
     catalog.add_text(Path::new(A),"sample={always=yes} duplicate={} duplicate=wrong param={has_country_flag=$ARG$} bracket={[[ARG] always=yes ]} always={always=no} bare {always=yes}").unwrap();
     catalog
@@ -43,12 +43,10 @@ fn exact_file_selection_and_parameter_no_inversion_or_reserved_override() {
         triggers::evaluate(b.body, &TriggerFacts::default()),
         Truth::False
     );
-    assert_eq!(
-        catalog
-            .resolve(Path::new(A), &one("sample=no"))
-            .unwrap_err(),
-        ResolveError::InvalidCall
-    );
+    let negative = catalog.resolve(Path::new(A), &one("sample=no")).unwrap();
+    assert!(negative.negated);
+    assert!(!a.negated && !b.negated);
+    assert_eq!(negative.body, a.body);
     assert_eq!(
         catalog
             .resolve(Path::new(A), &one("sample={x=1}"))
@@ -210,7 +208,7 @@ fn explicit_bindings_cycles_and_limits_fail_closed() {
     ));
     assert!(matches!(
         catalog.expand(
-            &script::parse("known=no").unwrap(),
+            &script::parse("known=maybe").unwrap(),
             &binds(&[("known", A)]),
             ExpansionLimits::default()
         ),
@@ -366,4 +364,231 @@ fn original_fra_trigger_literal_calls_resolve_but_scope_not_inferred() {
         triggers::evaluate(&projected.entries, &facts),
         Truth::Unknown
     );
+}
+
+#[test]
+fn negative_scripted_trigger_negates_the_whole_conjunction_with_exact_provenance() {
+    let mut catalog = ScriptedTriggerCatalog::default();
+    catalog
+        .add_text(
+            Path::new(A),
+            "eligible={has_country_flag=approved has_war=yes}",
+        )
+        .unwrap();
+    let selected = binds(&[("eligible", A)]);
+    let expanded = catalog
+        .expand(
+            &script::parse("eligible=no").unwrap(),
+            &selected,
+            ExpansionLimits::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        expanded.entries,
+        script::parse("NOT={AND={has_country_flag=approved has_war=yes}}").unwrap()
+    );
+    assert_eq!(expanded.invocations.len(), 1);
+    assert_eq!(expanded.invocations[0].output_path, vec![0]);
+    assert!(expanded.invocations[0].negated);
+    for path in [&[0][..], &[0, 0][..]] {
+        let origin = expanded.origin_at(path).unwrap();
+        assert_eq!(origin.tree, OriginTree::Input);
+        assert_eq!(origin.path, vec![0]);
+    }
+    for index in [0, 1] {
+        let origin = expanded.origin_at(&[0, 0, index]).unwrap();
+        assert_eq!(origin.tree, OriginTree::Invocation(0));
+        assert_eq!(origin.path, vec![index]);
+    }
+    for (approved, war, expected) in [
+        (Some(true), Some(true), Truth::False),
+        (Some(true), Some(false), Truth::True),
+        (Some(false), Some(true), Truth::True),
+        (Some(false), Some(false), Truth::True),
+        (Some(false), None, Truth::True),
+        (None, Some(false), Truth::True),
+        (Some(true), None, Truth::Unknown),
+        (None, Some(true), Truth::Unknown),
+        (None, None, Truth::Unknown),
+    ] {
+        let mut facts = TriggerFacts::default();
+        facts.scope = Scope::Country;
+        if let Some(approved) = approved {
+            facts.country.flags.insert("approved".into(), approved);
+        }
+        facts.country.has_war = war;
+        assert_eq!(
+            triggers::evaluate(&expanded.entries, &facts),
+            expected,
+            "{approved:?} / {war:?}"
+        );
+        let positive = catalog
+            .expand(
+                &script::parse("NOT={eligible=no}").unwrap(),
+                &selected,
+                ExpansionLimits::default(),
+            )
+            .unwrap();
+        let or = catalog
+            .expand(
+                &script::parse("OR={eligible=no always=no}").unwrap(),
+                &selected,
+                ExpansionLimits::default(),
+            )
+            .unwrap();
+        assert_eq!(triggers::evaluate(&or.entries, &facts), expected);
+        assert_eq!(
+            triggers::evaluate(&positive.entries, &facts),
+            match expected {
+                Truth::True => Truth::False,
+                Truth::False => Truth::True,
+                Truth::Unknown => Truth::Unknown,
+            }
+        );
+    }
+    let exact = expanded.usage();
+    assert_eq!(exact.entries, 4);
+    assert_eq!(exact.calls, 1);
+    assert_eq!(exact.max_call_depth, 1);
+    assert_eq!(exact.max_ast_depth, 3);
+    let positive = catalog
+        .expand(
+            &script::parse("eligible=yes").unwrap(),
+            &selected,
+            ExpansionLimits::default(),
+        )
+        .unwrap()
+        .usage();
+    assert_eq!(exact.text_bytes, positive.text_bytes + "NOT=".len());
+    let limits = ExpansionLimits {
+        max_calls: exact.calls,
+        max_entries: exact.entries,
+        max_text_bytes: exact.text_bytes,
+        max_call_depth: exact.max_call_depth,
+        max_ast_depth: exact.max_ast_depth,
+    };
+    assert_eq!(
+        catalog
+            .expand(&script::parse("eligible=no").unwrap(), &selected, limits)
+            .unwrap()
+            .usage(),
+        exact
+    );
+    for (limit, kind) in [
+        (
+            ExpansionLimits {
+                max_entries: limits.max_entries - 1,
+                ..limits
+            },
+            ExpansionLimit::Entries,
+        ),
+        (
+            ExpansionLimits {
+                max_text_bytes: limits.max_text_bytes - 1,
+                ..limits
+            },
+            ExpansionLimit::TextBytes,
+        ),
+        (
+            ExpansionLimits {
+                max_ast_depth: limits.max_ast_depth - 1,
+                ..limits
+            },
+            ExpansionLimit::AstDepth,
+        ),
+    ] {
+        assert!(
+            matches!(catalog.expand(&script::parse("eligible=no").unwrap(),&selected,limit),Err(TriggerExpansionError::LimitExceeded{limit,..}) if limit==kind)
+        );
+    }
+    let input = script::parse("OVERLORD={eligible=no}").unwrap();
+    let result = catalog.expand(&input, &selected, limits).unwrap();
+    assert_eq!(result.entries, input);
+    assert!(result.invocations.is_empty());
+}
+
+#[test]
+fn mixed_polarity_cycles_are_not_distinct_calls() {
+    let mut catalog = ScriptedTriggerCatalog::default();
+    catalog
+        .add_text(
+            Path::new(A),
+            "a={b=no} b={a=yes} self_cycle={self_cycle=no}",
+        )
+        .unwrap();
+    for (input, selected) in [
+        ("a=no", binds(&[("a", A), ("b", A)])),
+        ("self_cycle=yes", binds(&[("self_cycle", A)])),
+    ] {
+        let failure = catalog
+            .expand_with_diagnostics(
+                &script::parse(input).unwrap(),
+                &selected,
+                ExpansionLimits::default(),
+            )
+            .unwrap_err();
+        assert!(matches!(failure.error, TriggerExpansionError::Cycle { .. }));
+        assert_eq!(failure.active_invocations.len(), failure.invocations.len());
+        assert!(failure.usage.calls > 0);
+    }
+}
+
+#[test]
+#[ignore = "requires original local HOI4 installation via HOI4_DIR"]
+fn original_lone_wolf_finland_negative_call_negates_original_multi_clause_group() {
+    let root = PathBuf::from(std::env::var_os("HOI4_DIR").expect("set HOI4_DIR"));
+    let path = root.join("events/AAT_Sweden.txt");
+    let before = std::fs::read(&path).unwrap();
+    let parsed = script::parse(std::str::from_utf8(&before).unwrap()).unwrap();
+    fn find<'a>(entries: &'a [Entry], out: &mut Vec<&'a Entry>) {
+        for entry in entries {
+            let value = match entry {
+                Entry::Assign { key, op, value } => {
+                    if key == "FIN_is_lone_wolf_finland"
+                        && op == "="
+                        && matches!(value,Value::Atom(atom) if atom=="no")
+                    {
+                        out.push(entry);
+                    }
+                    value
+                }
+                Entry::Bare(value) => value,
+            };
+            if let Value::Block(body) | Value::Tagged(_, body) = value {
+                find(body, out);
+            }
+        }
+    }
+    let mut calls = Vec::new();
+    find(&parsed, &mut calls);
+    assert_eq!(calls.len(), 2);
+    let catalog = ScriptedTriggerCatalog::load_original(&root).unwrap();
+    let source = "common/scripted_triggers/FIN_scripted_triggers.txt";
+    let resolved = catalog.resolve(Path::new(source), calls[0]).unwrap();
+    assert_eq!(
+        resolved.body,
+        script::parse("original_tag=FIN has_idea=FIN_the_lone_wolf").unwrap()
+    );
+    let expanded = catalog
+        .expand(
+            std::slice::from_ref(calls[0]),
+            &binds(&[("FIN_is_lone_wolf_finland", source)]),
+            ExpansionLimits::default(),
+        )
+        .unwrap();
+    for (tag, idea, expected) in [
+        ("FIN", Some(true), Truth::False),
+        ("FIN", Some(false), Truth::True),
+        ("GER", None, Truth::True),
+        ("FIN", None, Truth::Unknown),
+    ] {
+        let mut facts = TriggerFacts::default();
+        facts.scope = Scope::Country;
+        facts.country.original_tag = Some(tag.into());
+        if let Some(idea) = idea {
+            facts.country.ideas.insert("FIN_the_lone_wolf".into(), idea);
+        }
+        assert_eq!(triggers::evaluate(&expanded.entries, &facts), expected);
+    }
+    assert_eq!(std::fs::read(path).unwrap(), before);
 }

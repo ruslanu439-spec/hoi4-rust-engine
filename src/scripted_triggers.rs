@@ -1,5 +1,5 @@
 //! Read-only, explicitly selected scripted triggers. No launcher/mod order,
-//! argument substitution, inversion of no-calls, or scope routing is inferred.
+//! argument substitution or scope routing is inferred.
 use crate::{
     script::{self, Entry, Value},
     scripted_effects::{
@@ -50,7 +50,10 @@ pub enum ResolveError {
 #[derive(Debug)]
 pub struct ResolvedTrigger<'a> {
     pub definition: &'a DefinitionRef,
+    /// Original unnegated definition; apply polarity only via expansion.
     pub body: &'a [Entry],
+    /// The exact literal call was = no.
+    pub negated: bool,
 }
 
 #[derive(Debug, Default)]
@@ -180,13 +183,15 @@ fn parameterized(entries: &[Entry]) -> bool {
     })
 }
 
-fn literal_call(entry: &Entry) -> Option<&str> {
+fn literal_call(entry: &Entry) -> Option<(&str, bool)> {
     match entry {
         Entry::Assign {
             key,
             op,
             value: Value::Atom(value),
-        } if op == "=" && value == "yes" && literal_name(key) => Some(key),
+        } if op == "=" && matches!(value.as_str(), "yes" | "no") && literal_name(key) => {
+            Some((key, value == "no"))
+        }
         _ => None,
     }
 }
@@ -287,10 +292,10 @@ impl ScriptedTriggerCatalog {
     }
 
     /// Resolve one unique ordinary top-level block in precisely the supplied
-    /// file. Trigger inversion via no-calls and substitution are unimplemented.
+    /// file. Returns literal call polarity separately from the raw body.
     pub fn resolve(&self, path: &Path, call: &Entry) -> Result<ResolvedTrigger<'_>, ResolveError> {
         let path = source_path(path).ok_or(ResolveError::InvalidSource)?;
-        let name = literal_call(call).ok_or(ResolveError::InvalidCall)?;
+        let (name, negated) = literal_call(call).ok_or(ResolveError::InvalidCall)?;
         if reserved_name(name) {
             return Err(ResolveError::ReservedName);
         }
@@ -323,7 +328,11 @@ impl ScriptedTriggerCatalog {
         if parameterized(body) {
             return Err(ResolveError::ParameterizedDefinition);
         }
-        Ok(ResolvedTrigger { definition, body })
+        Ok(ResolvedTrigger {
+            definition,
+            body,
+            negated,
+        })
     }
 }
 
@@ -331,7 +340,10 @@ impl ScriptedTriggerCatalog {
 pub struct TriggerInvocation {
     pub definition: DefinitionRef,
     pub site: ExpansionLocation,
-    /// Path of the synthetic single AND wrapper replacing this call.
+    /// The exact literal call was = no.
+    pub negated: bool,
+    /// Path of the synthetic AND (yes) or NOT (no) replacing this call.
+    /// Negative calls also contain one synthetic AND child.
     pub output_path: Vec<usize>,
 }
 
@@ -436,9 +448,11 @@ struct Expansion<'a> {
 }
 
 impl ScriptedTriggerCatalog {
-    /// Expand only caller-selected parameterless yes-calls in exact logical
+    /// Expand only caller-selected parameterless yes/no-calls in exact logical
     /// lists. A scripted trigger body is one conjunction: wrap it as one AND
     /// predicate so OR and HOI4 NOT (NOR) never see its children flattened.
+    /// A negative call wraps that AND in a single NOT, rather than applying
+    /// NOR individually to its children (stock DEN_aat and FIN_lone_wolf idioms).
     /// Other block contexts remain opaque, including scope selectors, unknown
     /// handlers and ordinary trigger operands. No automatic evaluation.
     pub fn expand(
@@ -592,13 +606,14 @@ impl Expansion<'_> {
                             at,
                         });
                     }
-                    if literal_call(entry) != Some(name) {
+                    let Some((literal, negated)) = literal_call(entry) else {
                         return Err(TriggerExpansionError::InvalidCall {
                             name: name.into(),
                             at,
                         });
-                    }
-                    return self.invoke(name, at, path);
+                    };
+                    debug_assert_eq!(literal, name);
+                    return self.invoke(name, negated, at, path);
                 }
                 if parameter_token(name)
                     || matches!(entry,Entry::Assign{value:Value::Atom(_),..} if !literal_name(name))
@@ -654,6 +669,7 @@ impl Expansion<'_> {
     fn invoke(
         &mut self,
         name: &str,
+        negated: bool,
         at: ExpansionLocation,
         path: &[usize],
     ) -> Result<Entry, TriggerExpansionError> {
@@ -688,26 +704,45 @@ impl Expansion<'_> {
             return Err(self.limit(ExpansionLimit::CallDepth, &at));
         }
         self.record(&at, path)?;
-        // Charge the wrapper's actual payload plus per-invocation provenance.
+        // Charge every synthetic wrapper and per-invocation provenance.
+        // Both wrappers of a negative invocation point to the original call.
+        let and_path = if negated {
+            self.charge("NOT=".len(), &at)?;
+            let inner = child(path, 0);
+            self.record(&at, &inner)?;
+            inner
+        } else {
+            path.to_vec()
+        };
         self.charge(
-            "AND".len() + 1 + definition.name.len() + definition.path.as_os_str().len(),
+            "AND=".len() + definition.name.len() + definition.path.as_os_str().len(),
             &at,
         )?;
         let id = self.invocations.len();
         self.invocations.push(TriggerInvocation {
             definition: definition.clone(),
             site: at,
+            negated,
             output_path: path.to_vec(),
         });
         self.usage.calls += 1;
         self.active.push(id);
         self.usage.max_call_depth = self.usage.max_call_depth.max(self.active.len());
-        let body = self.list(body, OriginTree::Invocation(id), &[], path, true)?;
+        let body = self.list(body, OriginTree::Invocation(id), &[], &and_path, true)?;
         self.active.pop();
-        Ok(Entry::Assign {
+        let conjunction = Entry::Assign {
             key: "AND".into(),
             op: "=".into(),
             value: Value::Block(body),
+        };
+        Ok(if negated {
+            Entry::Assign {
+                key: "NOT".into(),
+                op: "=".into(),
+                value: Value::Block(vec![conjunction]),
+            }
+        } else {
+            conjunction
         })
     }
 }

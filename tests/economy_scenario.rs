@@ -487,3 +487,199 @@ fn observed_economy_reserves_verified_mapped_needs_and_plans_movement_without_ec
     assert!(arrivals.roster_complete);
     assert_eq!(book, before_tick);
 }
+
+#[test]
+fn synchronized_economy_dispatches_and_settles_exact_rail_stock_only_at_explicit_due_hour() {
+    use hoi4_data_engine::{
+        Province, Raster, WorldMap,
+        country::CountrySnapshot,
+        history::{Date, Snapshot, read_state_snapshot},
+        logistics::{LogisticsIndex, StockRailError},
+        navigation::NavigationGraph,
+        production::StockTransferError,
+        runtime::RuntimeWorld,
+        topology::{Railway, Topology},
+    };
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
+    let topology = Topology {
+        physical_borders: BTreeMap::new(),
+        special_links: vec![],
+        railways: vec![Railway {
+            level: 3,
+            provinces: vec![1, 2, 3],
+        }],
+        supply_nodes: vec![],
+        warnings: vec![],
+    };
+    let nav = NavigationGraph::from_topology([1, 2, 3], &topology, BTreeMap::new()).unwrap();
+    let map = WorldMap {
+        provinces: (1..=3)
+            .map(|id| {
+                (
+                    id,
+                    Province {
+                        id,
+                        rgb: [id as u8, 0, 0],
+                        kind: "land".into(),
+                        coastal: false,
+                        terrain: "fixture".into(),
+                        continent: 1,
+                    },
+                )
+            })
+            .collect(),
+        states: BTreeMap::new(),
+        province_to_state: HashMap::from([(1, 10), (2, 20), (3, 30)]),
+        raster: Raster {
+            width: 1,
+            height: 1,
+            colors: vec![[1, 0, 0]],
+        },
+        pixels_by_province: HashMap::new(),
+        unknown_colors: HashMap::new(),
+        warnings: vec![],
+    };
+    let snapshot = Snapshot {
+        states: BTreeMap::new(),
+        country_tags: BTreeSet::new(),
+        unknown_owners: BTreeSet::new(),
+        deferred_commands: 0,
+    };
+    let index = LogisticsIndex::from_original(&map, &nav, &snapshot).unwrap();
+    let mut current = RuntimeWorld::default();
+    for tag in ["AAA", "BBB"] {
+        current.insert_country(tag, &CountrySnapshot::default());
+    }
+    for (state, owner) in [(10, "AAA"), (30, "BBB")] {
+        current.insert_state(
+            &read_state_snapshot(
+                &format!("state={{id={state} history={{owner={owner}}}}}"),
+                Date(1936, 1, 1),
+            )
+            .unwrap(),
+        );
+    }
+    let mut capacity = index
+        .project_supply_capacity(&[(1, 2, 5), (2, 3, 5)])
+        .unwrap();
+    let src = equipment();
+    let dst = ProductionKey {
+        country: "BBB".into(),
+        equipment: "item".into(),
+    };
+    let mut p = ProductionBook::new(0);
+    p.observe_initial_stock(src.clone(), 5).unwrap();
+    p.observe_initial_stock(dst.clone(), 0).unwrap();
+    p.add_line(
+        "item",
+        src.clone(),
+        CreditProgress::from_observed_effective_cost(3, 0).unwrap(),
+    )
+    .unwrap();
+    let mut c = ConstructionBook::new(0, 12);
+    c.observe_initial_count(building(), 0).unwrap();
+    c.add_line(
+        "road",
+        building(),
+        2,
+        ConstructionCost::from_observed_effective(5).unwrap(),
+    )
+    .unwrap();
+    let mut manpower = ObservedManpowerBook::default();
+    manpower.observe_initial("AAA", 2).unwrap();
+    let mut book = ObservedEconomyBook::new(p, c, manpower, 15).unwrap();
+
+    let before = book.clone();
+    let residual = capacity.observed_residuals().clone();
+    assert!(
+        book.dispatch_rail_equipment_transfer(
+            &mut capacity,
+            &current,
+            &src,
+            &dst,
+            3,
+            &[1, 3],
+            &[2]
+        )
+        .is_err()
+    );
+    assert_eq!(book, before);
+    assert_eq!(capacity.observed_residuals(), &residual);
+
+    let mut shipment = book
+        .dispatch_rail_equipment_transfer(
+            &mut capacity,
+            &current,
+            &src,
+            &dst,
+            3,
+            &[1, 2, 3],
+            &[1, 1],
+        )
+        .unwrap();
+    assert_eq!(shipment.dispatch_receipt().dispatch_hour, 0);
+    assert_eq!(shipment.dispatch_receipt().due_hour, 2);
+    assert_eq!(book.production().stock_count(&src), Some(2));
+    assert_eq!(book.production().stock_count(&dst), Some(0));
+    assert_eq!(book.production().pending_stock_escrow_count(), 1);
+    assert_eq!(book.last_hour(), 0);
+    assert_eq!(book.construction(), before.construction());
+    assert_eq!(book.manpower(), before.manpower());
+    assert_eq!(book.remaining_equipment_budget_milli(), 15);
+
+    let before_hop = book.clone();
+    let intermediate = book
+        .advance_rail_shipment(&mut shipment, &current, 1, 1)
+        .unwrap();
+    assert_eq!(intermediate.timed.receipts.len(), 1);
+    assert!(intermediate.import.is_none());
+    assert_eq!(book, before_hop);
+    assert!(matches!(
+        book.advance_rail_shipment(&mut shipment, &current, 2, 1),
+        Err(StockRailError::Stock(
+            StockTransferError::SettlementClockMismatch { current: 0, due: 2 }
+        ))
+    ));
+    assert_eq!(shipment.shipment().clock(), 1);
+    assert_eq!(book, before_hop);
+
+    book.apply_credit_slice(
+        2,
+        &[LineCredit {
+            line: "item",
+            credit_milli: 0,
+        }],
+        &[LineCredit {
+            line: "road",
+            credit_milli: 0,
+        }],
+    )
+    .unwrap();
+    let before_import = book.clone();
+    let final_batch = book
+        .advance_rail_shipment(&mut shipment, &current, 2, 1)
+        .unwrap();
+    assert_eq!(final_batch.import.as_ref().unwrap().destination_after, 3);
+    assert_eq!(book.production().stock_count(&dst), Some(3));
+    assert_eq!(book.production().pending_stock_escrow_count(), 0);
+    assert_eq!(book.last_hour(), 2);
+    assert_eq!(
+        book.production().line("item"),
+        before_import.production().line("item")
+    );
+    assert_eq!(book.construction(), before_import.construction());
+    assert_eq!(book.manpower(), before_import.manpower());
+    assert_eq!(
+        book.remaining_equipment_budget_milli(),
+        before_import.remaining_equipment_budget_milli()
+    );
+
+    let after = book.clone();
+    assert!(
+        book.advance_rail_shipment(&mut shipment, &current, 3, 1)
+            .unwrap()
+            .import
+            .is_none()
+    );
+    assert_eq!(book, after);
+}

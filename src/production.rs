@@ -2932,6 +2932,7 @@ impl ProductionBook {
     /// destination count is unchanged until terminal settlement at due_hour.
     /// Route validation, full observed capacity, and endpoint identity are
     /// prerequisites established separately by the transport caller.
+    #[cfg(test)]
     pub(crate) fn reserve_stock_escrow(
         &mut self,
         source: &ProductionKey,
@@ -2940,6 +2941,22 @@ impl ProductionBook {
         dispatch_hour: u64,
         due_hour: u64,
     ) -> Result<StockEscrowTicket, StockTransferError> {
+        Ok(self
+            .prepare_stock_escrow(source, destination, quantity, dispatch_hour, due_hour)?
+            .commit())
+    }
+
+    /// Validate the debit without changing the book. The returned guard's
+    /// exclusive borrow prevents interleaving any mutation or committing the
+    /// plan to a different/stale book. Dropping the guard does nothing.
+    pub(crate) fn prepare_stock_escrow(
+        &mut self,
+        source: &ProductionKey,
+        destination: &ProductionKey,
+        quantity: u64,
+        dispatch_hour: u64,
+        due_hour: u64,
+    ) -> Result<PreparedStockEscrow<'_>, StockTransferError> {
         use StockTransferError::*;
         for key in [source, destination] {
             if !key.valid() {
@@ -3009,13 +3026,12 @@ impl ProductionBook {
             data: data.clone(),
             witness: witness.clone(),
         };
-        // All validations have completed. IDs only increase and are never
-        // reused on settlement, so adding this record cannot replace one.
-        *self.stock.get_mut(source).expect("validated source stock") = source_after;
-        self.pending_stock_escrows
-            .insert(id, PendingStockEscrow { data, witness });
-        self.next_stock_escrow_id = next_id;
-        Ok(ticket)
+        Ok(PreparedStockEscrow {
+            book: self,
+            ticket,
+            pending: PendingStockEscrow { data, witness },
+            next_id,
+        })
     }
 
     /// Check only pending identity and exact immutable metadata, permitting
@@ -3042,10 +3058,21 @@ impl ProductionBook {
     /// hour; no late credit/backdate is inferred. A capacity or stock
     /// overflow leaves the escrow pending, permitting same-hour retry.
     /// A successful import removes the pending ticket permanently.
+    #[cfg(test)]
     pub(crate) fn settle_stock_escrow(
         &mut self,
         ticket: &StockEscrowTicket,
     ) -> Result<StockImportReceipt, StockTransferError> {
+        Ok(self.prepare_stock_import(ticket)?.commit())
+    }
+
+    /// Prepare an exact terminal import on the originating book. This guard
+    /// holds its exclusive borrow until commit or drop, so the validated
+    /// receiver count, hour and pending escrow cannot change in between.
+    pub(crate) fn prepare_stock_import(
+        &mut self,
+        ticket: &StockEscrowTicket,
+    ) -> Result<PreparedStockImport<'_>, StockTransferError> {
         use StockTransferError::*;
         self.validate_pending_stock_escrow(ticket)?;
         if self.hour != ticket.due_hour() {
@@ -3075,11 +3102,148 @@ impl ProductionBook {
             destination_before,
             destination_after,
         };
-        *self
+        Ok(PreparedStockImport {
+            book: self,
+            receipt,
+        })
+    }
+}
+
+#[cfg(test)]
+mod prepared_stock_guard_tests {
+    use super::*;
+
+    #[test]
+    fn prepared_stock_guards_drop_without_mutation_and_commit_once() {
+        let mut book = ProductionBook::new(0);
+        let source = ProductionKey {
+            country: "AAA".into(),
+            equipment: "item".into(),
+        };
+        let destination = ProductionKey {
+            country: "BBB".into(),
+            equipment: "item".into(),
+        };
+        book.observe_initial_stock(source.clone(), 5).unwrap();
+        book.observe_initial_stock(destination.clone(), 0).unwrap();
+        let before = book.clone();
+        let draft = book
+            .prepare_stock_escrow(&source, &destination, 3, 0, 1)
+            .unwrap();
+        assert_eq!(draft.ticket().id(), 1);
+        assert_eq!(draft.ticket().source_after(), 2);
+        drop(draft);
+        assert_eq!(book, before);
+        let ticket = book
+            .prepare_stock_escrow(&source, &destination, 3, 0, 1)
+            .unwrap()
+            .commit();
+        assert_eq!(ticket.id(), 1);
+        assert_eq!(book.stock_count(&source), Some(2));
+        assert_eq!(book.stock_count(&destination), Some(0));
+        assert_eq!(book.pending_stock_escrow_count(), 1);
+        book.apply_slice(1, &[]).unwrap();
+        let before = book.clone();
+        let draft = book.prepare_stock_import(&ticket).unwrap();
+        drop(draft);
+        assert_eq!(book, before);
+        let receipt = book.prepare_stock_import(&ticket).unwrap().commit();
+        assert_eq!(receipt.destination_after, 3);
+        assert_eq!(book.pending_stock_escrow_count(), 0);
+        assert!(matches!(
+            book.prepare_stock_import(&ticket),
+            Err(StockTransferError::MissingOrSettledEscrow { id: 1 })
+        ));
+    }
+}
+
+/// An already validated export debit, tied to a single book by its exclusive
+/// borrow. Its fields cannot be constructed by the transport caller.
+pub(crate) struct PreparedStockEscrow<'a> {
+    book: &'a mut ProductionBook,
+    ticket: StockEscrowTicket,
+    pending: PendingStockEscrow,
+    next_id: u64,
+}
+impl PreparedStockEscrow<'_> {
+    pub(crate) fn ticket(&self) -> &StockEscrowTicket {
+        &self.ticket
+    }
+
+    /// Infallible accounting commit. No validated inputs can have changed.
+    pub(crate) fn commit(self) -> StockEscrowTicket {
+        let Self {
+            book,
+            ticket,
+            pending,
+            next_id,
+        } = self;
+        *book
             .stock
-            .get_mut(destination)
-            .expect("validated destination stock") = destination_after;
-        self.pending_stock_escrows.remove(&receipt.id);
-        Ok(receipt)
+            .get_mut(ticket.source())
+            .expect("validated source stock") = ticket.source_after();
+        book.pending_stock_escrows.insert(ticket.id(), pending);
+        book.next_stock_escrow_id = next_id;
+        ticket
+    }
+}
+
+/// An already validated import credit on the same exclusive book borrow.
+pub(crate) struct PreparedStockImport<'a> {
+    book: &'a mut ProductionBook,
+    receipt: StockImportReceipt,
+}
+impl PreparedStockImport<'_> {
+    pub(crate) fn commit(self) -> StockImportReceipt {
+        let Self { book, receipt } = self;
+        *book
+            .stock
+            .get_mut(&receipt.destination)
+            .expect("validated destination stock") = receipt.destination_after;
+        book.pending_stock_escrows.remove(&receipt.id);
+        receipt
+    }
+}
+
+impl ObservedEconomyBook {
+    /// Dispatch an exact explicit rail cargo reservation at this synchronized
+    /// economy hour. The existing transport projection verifies the rail
+    /// route, observed capacity and supplied endpoint owner facts. It cannot
+    /// advance either economy clock or alter the other ledgers.
+    pub fn dispatch_rail_equipment_transfer(
+        &mut self,
+        capacity: &mut crate::logistics::SupplyCapacityLedger<'_>,
+        world: &crate::runtime::RuntimeWorld,
+        source: &ProductionKey,
+        destination: &ProductionKey,
+        quantity: u64,
+        route: &[u32],
+        travel_hours: &[u64],
+    ) -> Result<crate::logistics::StockRailShipment, crate::logistics::StockRailError> {
+        let dispatch_hour = self.last_hour();
+        capacity.dispatch_equipment_transfer(
+            world,
+            &mut self.production,
+            source,
+            destination,
+            quantity,
+            route,
+            travel_hours,
+            dispatch_hour,
+        )
+    }
+
+    /// Advance the separately clocked explicit route projection. Intermediate
+    /// receipts never credit counts. A terminal import requires the caller
+    /// to have explicitly advanced this synchronized book to the exact due
+    /// hour; this method does not silently advance economy or construction.
+    pub fn advance_rail_shipment(
+        &mut self,
+        shipment: &mut crate::logistics::StockRailShipment,
+        world: &crate::runtime::RuntimeWorld,
+        horizon: u64,
+        max_arrivals: usize,
+    ) -> Result<crate::logistics::StockRailBatch, crate::logistics::StockRailError> {
+        shipment.advance_budgeted(world, &mut self.production, horizon, max_arrivals)
     }
 }

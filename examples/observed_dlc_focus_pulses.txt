@@ -1,0 +1,7 @@
+# Deliberately synthetic caller observations; not installed DLC entitlement or historical completion.
+dlc "No Step Back" no
+dlc "Gotterdammerung" no
+country_completed_focus AFG AFG_electrification no
+19 USA 0 0 0
+41 AUS 0 0 0
+42 AFG 0 0 0

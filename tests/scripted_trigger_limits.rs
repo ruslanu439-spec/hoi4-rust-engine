@@ -460,3 +460,87 @@ fn wrapper_names_cannot_be_shadowed_or_bypass_expansion_limits() {
         })
     ));
 }
+
+#[test]
+fn negative_limit_keeps_combined_effect_trigger_budget_and_origin() {
+    let mut effects = ScriptedEffectCatalog::default();
+    effects
+        .add_text(
+            Path::new(EFFECT),
+            "outer={if={limit={eligible=no} set_variable={x=1}}}",
+        )
+        .unwrap();
+    let mut triggers = ScriptedTriggerCatalog::default();
+    triggers
+        .add_text(
+            Path::new(TRIGGER),
+            "eligible={has_country_flag=approved always=yes}",
+        )
+        .unwrap();
+    let input = script::parse("outer=yes").unwrap();
+    let selected_effect = bindings("outer", EFFECT);
+    let selected_trigger = bindings("eligible", TRIGGER);
+    let limits = ExpansionLimits::default();
+    let make = |budget| {
+        triggers.expand_effect_limits(
+            effects.expand(&input, &selected_effect, limits).unwrap(),
+            &selected_trigger,
+            budget,
+        )
+    };
+    let prepared = make(limits).unwrap();
+    let expected = script::parse(
+        "if={limit={NOT={AND={has_country_flag=approved always=yes}}} set_variable={x=1}}",
+    )
+    .unwrap();
+    assert_eq!(prepared.expanded.entries, expected);
+    assert_eq!(prepared.predicates.len(), 1);
+    assert!(prepared.predicates[0].invocations[0].negated);
+    let (_, origin) = prepared.trigger_origin_at(&[0, 0, 0, 0, 0]).unwrap();
+    assert_eq!(origin.tree, OriginTree::Invocation(0));
+    assert_eq!(origin.path, vec![0]);
+    let usage = prepared.usage;
+    assert_eq!(usage.calls, 2);
+    assert_eq!(usage.max_call_depth, 2);
+    assert_eq!(usage.max_ast_depth, 5);
+    let exact = ExpansionLimits {
+        max_calls: usage.calls,
+        max_entries: usage.entries,
+        max_text_bytes: usage.text_bytes,
+        max_call_depth: usage.max_call_depth,
+        max_ast_depth: usage.max_ast_depth,
+    };
+    assert_eq!(make(exact).unwrap().usage, usage);
+    for short in [
+        ExpansionLimits {
+            max_entries: usage.entries - 1,
+            ..exact
+        },
+        ExpansionLimits {
+            max_text_bytes: usage.text_bytes - 1,
+            ..exact
+        },
+        ExpansionLimits {
+            max_ast_depth: usage.max_ast_depth - 1,
+            ..exact
+        },
+        ExpansionLimits {
+            max_call_depth: usage.max_call_depth - 1,
+            ..exact
+        },
+    ] {
+        assert!(make(short).is_err());
+    }
+    let mut facts = RuntimeFacts::default();
+    facts.triggers.scope = Scope::Country;
+    let unknown = effects::execute(&prepared.expanded.entries, &mut facts);
+    assert_eq!(unknown.halt.unwrap().reason, HaltReason::UnknownCondition);
+    assert!(facts.variables.is_empty());
+    facts
+        .triggers
+        .country
+        .flags
+        .insert("approved".into(), false);
+    assert!(effects::execute(&prepared.expanded.entries, &mut facts).complete());
+    assert_eq!(facts.variables["x"], 1.0);
+}

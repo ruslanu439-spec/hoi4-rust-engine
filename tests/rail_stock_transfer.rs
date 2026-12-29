@@ -16,13 +16,17 @@ use std::{
 };
 
 fn fixture() -> (LogisticsIndex, RuntimeWorld) {
-    let ids = 1..=4;
+    fixture_with_size(4)
+}
+
+fn fixture_with_size(size: u32) -> (LogisticsIndex, RuntimeWorld) {
+    let ids = 1..=size;
     let topology = Topology {
         physical_borders: BTreeMap::new(),
         special_links: vec![],
         railways: vec![Railway {
             level: 5,
-            provinces: vec![1, 2, 3, 4],
+            provinces: ids.clone().collect(),
         }],
         supply_nodes: vec![],
         warnings: vec![],
@@ -573,4 +577,97 @@ fn original_cross_owner_declared_rail_two_hops_and_synthetic_exact_inventory() {
     assert_eq!(book.stock_count(&dest), Some(7));
     assert_eq!(capacity.residual_capacity(6402, 3380).unwrap(), Some(6));
     assert_eq!(capacity.residual_capacity(3380, 362).unwrap(), Some(6));
+}
+
+#[test]
+fn large_unrelated_observations_survive_atomic_stock_transfer_unchanged() {
+    let (index, mut current) = fixture_with_size(10_003);
+    let budgets: Vec<_> = (1..10_003).map(|id| (id, id + 1, 10)).collect();
+    let mut capacity = index.project_supply_capacity(&budgets).unwrap();
+    let mut book = make_book(20, 5);
+    for id in 0..10_000 {
+        book.observe_initial_stock(key("CCC", &format!("unrelated_{id}")), id)
+            .unwrap();
+    }
+    let before_book = book.clone();
+    let before_capacity = capacity.observed_residuals().clone();
+    for (source, destination, quantity, hours) in [
+        (key("AAA", "v0"), key("BBB", "v0"), 11, [2, 3]),
+        (key("AAA", "missing"), key("BBB", "missing"), 6, [2, 3]),
+        (key("AAA", "v0"), key("BBB", "v0"), 6, [2, u64::MAX]),
+    ] {
+        assert!(
+            capacity
+                .dispatch_equipment_transfer(
+                    &current,
+                    &mut book,
+                    &source,
+                    &destination,
+                    quantity,
+                    &[1, 2, 3],
+                    &hours,
+                    10
+                )
+                .is_err()
+        );
+        assert_eq!(book, before_book);
+        assert_eq!(capacity.observed_residuals(), &before_capacity);
+    }
+    let mut shipment = capacity
+        .dispatch_equipment_transfer(
+            &current,
+            &mut book,
+            &key("AAA", "v0"),
+            &key("BBB", "v0"),
+            6,
+            &[1, 2, 3],
+            &[2, 3],
+            10,
+        )
+        .unwrap();
+    let mut expected_capacity = before_capacity;
+    expected_capacity.insert((1, 2), 4);
+    expected_capacity.insert((2, 3), 4);
+    assert_eq!(capacity.observed_residuals(), &expected_capacity);
+    let pending = book.clone();
+    assert!(
+        shipment
+            .advance_budgeted(&current, &mut book, 15, 2)
+            .is_err()
+    );
+    assert_eq!(shipment.shipment().clock(), 10);
+    assert_eq!(shipment.shipment().last_arrived_province(), Some(1));
+    assert_eq!(book, pending);
+    book.apply_slice(15, &[]).unwrap();
+    let pending = book.clone();
+    current.states.get_mut(&30).unwrap().triggers.state.owner = Some("CCC".into());
+    assert!(
+        shipment
+            .advance_budgeted(&current, &mut book, 15, 2)
+            .is_err()
+    );
+    assert_eq!(shipment.shipment().clock(), 10);
+    assert_eq!(book, pending);
+    current.states.get_mut(&30).unwrap().triggers.state.owner = Some("BBB".into());
+    let done = shipment
+        .advance_budgeted(&current, &mut book, 15, 2)
+        .unwrap();
+    assert_eq!(done.timed.receipts.len(), 2);
+    assert_eq!(done.import.unwrap().destination_after, 11);
+    assert_eq!(book.stock_count(&key("AAA", "v0")), Some(14));
+    for id in 0..10_000 {
+        assert_eq!(
+            book.stock_count(&key("CCC", &format!("unrelated_{id}"))),
+            Some(id)
+        );
+    }
+    assert_eq!(capacity.observed_residuals(), &expected_capacity);
+    assert_eq!(book.pending_stock_escrow_count(), 0);
+    assert!(
+        shipment
+            .advance_budgeted(&current, &mut book, 16, 2)
+            .unwrap()
+            .import
+            .is_none()
+    );
 }

@@ -2,7 +2,10 @@
 //! scope are explicit caller observations, not reconstructed engine behavior.
 use crate::{
     effects::{self, HaltReason, RuntimeFacts},
-    event_runtime::{self, EventProjectionError, EventProjectionReceipt, ExplicitEventOccurrence},
+    event_runtime::{
+        self, EventProjectionError, EventProjectionReceipt, EventRuntime, ExplicitEventOccurrence,
+        Issue as EventIssue,
+    },
     events::Catalog as EventCatalog,
     focus_rules::FocusProgress,
     runtime::{RuntimeAction, RuntimeBatchError, RuntimeWorld},
@@ -13,7 +16,7 @@ use crate::{
         ExpansionUsage, Invocation as ScriptedInvocation, OriginTree, ScriptedEffectCatalog,
     },
     scripted_triggers::{PredicatePrepareError, PreparedLimit, ScriptedTriggerCatalog},
-    triggers::Scope,
+    triggers::{Scope, Truth},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -1088,23 +1091,34 @@ impl<'a> PulseRunner<'a> {
         request: ExplicitEventOccurrence,
         progress: &FocusProgress,
     ) -> Result<EventProjectionReceipt, EventProjectionError> {
+        self.project_explicit_event_at(catalog, self.now, request, progress)
+    }
+
+    fn project_explicit_event_at(
+        &mut self,
+        catalog: &EventCatalog,
+        at: GameHour,
+        request: ExplicitEventOccurrence,
+        progress: &FocusProgress,
+    ) -> Result<EventProjectionReceipt, EventProjectionError> {
         if self.failure.is_some() {
             return Err(EventProjectionError::PulseHalted);
         }
         let date = self
             .calendar
             .as_ref()
-            .map(|calendar| ClockLabel::from_hour(self.now, calendar).map(|clock| clock.date))
+            .map(|calendar| ClockLabel::from_hour(at, calendar).map(|clock| clock.date))
             .transpose()
             .map_err(EventProjectionError::Calendar)?;
         let receipt = event_runtime::project_explicit_occurrence(
             catalog,
             &mut self.world,
-            self.now,
+            at,
             date,
             request,
             progress,
         )?;
+        self.now = at;
         self.started = true;
         Ok(receipt)
     }
@@ -1253,6 +1267,322 @@ impl<'a> PulseRunner<'a> {
         Ok(PulseAdvance {
             receipts,
             reached_end,
+        })
+    }
+}
+
+/// Maximum number of finite, explicitly caller-selected scenario rows.
+pub const MAX_SCENARIO_STEPS: usize = 4096;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScenarioStep {
+    Pulse {
+        at: GameHour,
+        declaration: usize,
+        scope: PulseScope,
+    },
+    Event {
+        at: GameHour,
+        request: ExplicitEventOccurrence,
+        progress: FocusProgress,
+    },
+}
+impl ScenarioStep {
+    pub fn at(&self) -> GameHour {
+        match self {
+            Self::Pulse { at, .. } | Self::Event { at, .. } => *at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScenarioBuildError {
+    TooManySteps,
+    Backwards {
+        index: usize,
+        prior: GameHour,
+        at: GameHour,
+    },
+    Pulse {
+        index: usize,
+        issue: PlanError,
+    },
+    Event {
+        index: usize,
+        issue: EventIssue,
+    },
+    WrongDue {
+        index: usize,
+        expected: GameHour,
+        actual: GameHour,
+    },
+    Plan(PlanError),
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScenarioReceipt {
+    Pulse {
+        index: usize,
+        receipt: PulseReceipt,
+    },
+    Event {
+        index: usize,
+        receipt: EventProjectionReceipt,
+    },
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScenarioIssue {
+    Pulse(PulseFailure),
+    Event(EventProjectionError),
+    /// Internal pulse plan does not match the next explicitly ordered row.
+    UnexpectedPulsePlan,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScenarioFailure {
+    pub index: usize,
+    pub at: GameHour,
+    pub issue: ScenarioIssue,
+}
+#[derive(Debug, PartialEq, Eq)]
+pub struct ScenarioAdvance {
+    pub receipts: Vec<ScenarioReceipt>,
+    pub complete: bool,
+}
+#[derive(Debug, PartialEq, Eq)]
+pub enum ScenarioRunError {
+    ZeroBudget,
+    Halted {
+        failure: ScenarioFailure,
+        receipts: Vec<ScenarioReceipt>,
+    },
+}
+
+/// A finite list of exactly caller-selected event and one-shot pulse
+/// occurrences. No automatic dispatch or recurrence; equal-hour ordering is
+/// the row order, including event-before-pulse. Earlier successful rows are
+/// committed; the failed row rolls back and the scenario stops stickily.
+#[derive(Debug)]
+pub struct ScenarioRunner<'p, 'e> {
+    runner: PulseRunner<'p>,
+    events: &'e EventCatalog,
+    steps: Vec<ScenarioStep>,
+    cursor: usize,
+    pulse_cursor: usize,
+    failure: Option<ScenarioFailure>,
+}
+impl<'p, 'e> ScenarioRunner<'p, 'e> {
+    pub fn new(
+        world: RuntimeWorld,
+        pulses: &'p PulseCatalog,
+        events: &'e EventCatalog,
+        steps: Vec<ScenarioStep>,
+        calendar: Option<CivilCalendar>,
+    ) -> Result<Self, ScenarioBuildError> {
+        if steps.len() > MAX_SCENARIO_STEPS {
+            return Err(ScenarioBuildError::TooManySteps);
+        }
+        let mut selections = Vec::new();
+        let mut prior = GameHour(0);
+        let event_runtime = EventRuntime::new(events);
+        for (index, step) in steps.iter().enumerate() {
+            let at = step.at();
+            if at < prior {
+                return Err(ScenarioBuildError::Backwards { index, prior, at });
+            }
+            prior = at;
+            match step {
+                ScenarioStep::Pulse {
+                    declaration, scope, ..
+                } => {
+                    pulses
+                        .checked_declaration(*declaration, scope)
+                        .map_err(|issue| ScenarioBuildError::Pulse { index, issue })?;
+                    selections.push(Selection {
+                        declaration: *declaration,
+                        scope: scope.clone(),
+                        schedule: Schedule::Once(at),
+                    });
+                }
+                ScenarioStep::Event { request, .. } => {
+                    let error = |issue| ScenarioBuildError::Event { index, issue };
+                    if request.caller_reached != Truth::True {
+                        return Err(error(EventIssue::CallerNotVerified(request.caller_reached)));
+                    }
+                    let info = match request.draws {
+                        Some(draws) => event_runtime.inspect_call_with_draws(
+                            request.call_index,
+                            &request.scope,
+                            draws,
+                        ),
+                        None => event_runtime.inspect_call(request.call_index, &request.scope),
+                    }
+                    .map_err(error)?;
+                    if !match request.option {
+                        Some(option) => option < info.option_count,
+                        None => info.option_count == 0,
+                    } {
+                        return Err(error(EventIssue::InvalidOption));
+                    }
+                    let actual = request
+                        .scheduled_at
+                        .checked_add(info.delay_hours)
+                        .map_err(|e| error(EventIssue::Timing(e)))?;
+                    if actual != at {
+                        return Err(ScenarioBuildError::WrongDue {
+                            index,
+                            expected: at,
+                            actual,
+                        });
+                    }
+                }
+            }
+        }
+        let runner = match calendar {
+            Some(calendar) => PulseRunner::new_with_calendar(world, pulses, selections, calendar),
+            None => PulseRunner::new(world, pulses, selections),
+        }
+        .map_err(ScenarioBuildError::Plan)?;
+        Ok(Self {
+            runner,
+            events,
+            steps,
+            cursor: 0,
+            pulse_cursor: 0,
+            failure: None,
+        })
+    }
+    pub fn with_literal_scope_blocks(mut self) -> Self {
+        self.runner = self.runner.with_literal_scope_blocks();
+        self
+    }
+    pub fn prepare_scripted_effects(
+        &mut self,
+        scripted: &ScriptedEffectCatalog,
+        mapping: &BTreeMap<String, PathBuf>,
+        limits: ExpansionLimits,
+    ) -> Result<(), ScriptedPulsePrepareError> {
+        self.runner
+            .prepare_scripted_effects(scripted, mapping, limits)
+    }
+    pub fn prepare_scripted_effects_and_triggers(
+        &mut self,
+        scripted: &ScriptedEffectCatalog,
+        mapping: &BTreeMap<String, PathBuf>,
+        triggers: &ScriptedTriggerCatalog,
+        trigger_mapping: &BTreeMap<String, PathBuf>,
+        limits: ExpansionLimits,
+    ) -> Result<(), ScriptedPulsePrepareError> {
+        self.runner.prepare_scripted_effects_and_triggers(
+            scripted,
+            mapping,
+            triggers,
+            trigger_mapping,
+            limits,
+        )
+    }
+    pub fn world(&self) -> &RuntimeWorld {
+        self.runner.world()
+    }
+    pub fn into_world(self) -> RuntimeWorld {
+        self.runner.into_world()
+    }
+    /// Pulse failure stops at its attempted hour, matching PulseRunner;
+    /// an atomic rejected event leaves the clock at the prior committed hour.
+    pub fn now(&self) -> GameHour {
+        self.runner.now()
+    }
+    pub fn failure(&self) -> Option<&ScenarioFailure> {
+        self.failure.as_ref()
+    }
+    pub fn next_step(&self) -> Option<&ScenarioStep> {
+        self.steps.get(self.cursor)
+    }
+    pub fn completed_steps(&self) -> usize {
+        self.cursor
+    }
+    pub fn advance_budgeted(
+        &mut self,
+        max_steps: usize,
+    ) -> Result<ScenarioAdvance, ScenarioRunError> {
+        if let Some(failure) = &self.failure {
+            return Err(ScenarioRunError::Halted {
+                failure: failure.clone(),
+                receipts: Vec::new(),
+            });
+        }
+        if max_steps == 0 {
+            return Err(ScenarioRunError::ZeroBudget);
+        }
+        let mut receipts = Vec::new();
+        while receipts.len() < max_steps {
+            let Some(step) = self.steps.get(self.cursor) else {
+                break;
+            };
+            let index = self.cursor;
+            let at = step.at();
+            let result = match step {
+                ScenarioStep::Pulse {
+                    declaration, scope, ..
+                } => {
+                    // Check the exact pulse head before advancing, so no
+                    // different declaration or earlier occurrence can run.
+                    let matches = self.runner.plan.pending.first_key_value().is_some_and(
+                        |(&(due, selection), p)| {
+                            due == at
+                                && selection == self.pulse_cursor
+                                && p.declaration == *declaration
+                                && p.scope == *scope
+                        },
+                    );
+                    if !matches {
+                        Err(ScenarioIssue::UnexpectedPulsePlan)
+                    } else {
+                        match self.runner.advance_budgeted(at, 1) {
+                            Ok(mut batch) if batch.receipts.len() == 1 => {
+                                self.pulse_cursor += 1;
+                                Ok(ScenarioReceipt::Pulse {
+                                    index,
+                                    receipt: batch.receipts.pop().unwrap(),
+                                })
+                            }
+                            Err(PulseRunError::Halted { failure, .. }) => {
+                                Err(ScenarioIssue::Pulse(failure))
+                            }
+                            _ => Err(ScenarioIssue::UnexpectedPulsePlan),
+                        }
+                    }
+                }
+                ScenarioStep::Event {
+                    request, progress, ..
+                } => {
+                    // Same-hour event first is deliberate. Never skip a
+                    // pulse queued at an earlier hour, or run any implicitly.
+                    if at < self.runner.now()
+                        || self.runner.next_due_at().is_some_and(|due| due < at)
+                    {
+                        Err(ScenarioIssue::UnexpectedPulsePlan)
+                    } else {
+                        self.runner
+                            .project_explicit_event_at(self.events, at, request.clone(), progress)
+                            .map(|receipt| ScenarioReceipt::Event { index, receipt })
+                            .map_err(ScenarioIssue::Event)
+                    }
+                }
+            };
+            match result {
+                Ok(receipt) => {
+                    receipts.push(receipt);
+                    self.cursor += 1;
+                }
+                Err(issue) => {
+                    let failure = ScenarioFailure { index, at, issue };
+                    self.failure = Some(failure.clone());
+                    return Err(ScenarioRunError::Halted { failure, receipts });
+                }
+            }
+        }
+        Ok(ScenarioAdvance {
+            receipts,
+            complete: self.cursor == self.steps.len(),
         })
     }
 }

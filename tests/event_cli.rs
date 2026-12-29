@@ -600,3 +600,41 @@ fn event_observations_accept_ideas_and_points_and_restrict_country() {
         );
     }
 }
+
+#[test]
+fn event_explicit_dlc_and_focus_gate_and_selected_tag() {
+    let f = Fixture::new();
+    f.write("events/fixture.txt","add_namespace=cli country_event={id=cli.1 is_triggered_only=yes option={country_event={id=cli.2}}} country_event={id=cli.2 is_triggered_only=yes trigger={has_dlc=\"Test Pack\" has_completed_focus=chosen} option={set_country_flag=chosen}}");
+    let path = f.0.join("obs.txt");
+    let run = |obs: &str| {
+        f.write("obs.txt", obs);
+        f.run(&[
+            "--event-run",
+            "0",
+            "AAA",
+            "1936.2.28",
+            "0",
+            "0",
+            "confirmed",
+            "0",
+            "--observations",
+            path.to_str().unwrap(),
+        ])
+    };
+    let ok = run("dlc \"Test Pack\" yes\ncountry_completed_focus AAA chosen yes\n");
+    assert!(
+        ok.status.success(),
+        "stdout={} stderr={}",
+        out(&ok),
+        err(&ok)
+    );
+    assert!(out(&ok).contains(
+        "Caller observation country_completed_focus AAA chosen: supplied=true; resulting=Some(true)"
+    ));
+    assert!(out(&ok).contains("Caller observation dlc \"Test Pack\": supplied=true"));
+    let bad = run("country_completed_focus BBB chosen yes\n");
+    assert!(!bad.status.success());
+    assert!(err(&bad).contains("country observation must target selected country AAA"));
+    let unknown = run("dlc \"Test Pack\" yes\n");
+    assert!(!unknown.status.success());
+}
