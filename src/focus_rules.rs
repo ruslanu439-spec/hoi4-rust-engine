@@ -2,8 +2,10 @@
 //! Absence of a supplied fact is not evidence that the game fact is false.
 
 use crate::{
-    effects::{HaltReason, RuntimeFacts, execute},
+    effects::{HaltReason, RuntimeFacts, execute, execute_with_global_flag_draft},
     events::{Catalog, EventKind, FocusKind, SourceRef},
+    runtime::RuntimeWorld,
+    scheduler::DateLabel,
     script::{Entry, Value},
     triggers::{Scope, TriggerFacts, Truth, evaluate_entry},
 };
@@ -135,6 +137,9 @@ pub enum FocusCompletionError {
     Query(QueryError),
     CallerUnconfirmed(Truth),
     WrongScope,
+    MissingCountry,
+    CountryIdentityMismatch,
+    ConflictingDateObservation,
     UnsupportedFocusKind,
     CompletionNotKnownIncomplete(Truth),
     Gate(FocusChecks),
@@ -167,11 +172,95 @@ pub fn project_confirmed_focus_completion(
     caller_confirmed: Truth,
     runtime: &mut RuntimeFacts,
 ) -> Result<FocusCompletionReceipt, FocusCompletionError> {
+    let (draft, _, receipt) =
+        focus_completion_draft(catalog, id, caller_confirmed, runtime, None, None)?;
+    *runtime = draft;
+    Ok(receipt)
+}
+
+/// Project a caller-confirmed normal focus completion in one exact world
+/// country. In addition to local facts, world-global flag guards and literal
+/// set/clear effects may use this world's observations and staged writes.
+/// No other-country/state routing, automatic events, focus timing, or other
+/// game behavior is inferred; the local-only API remains unchanged.
+/// A halt rolls back the completion mark, all local effects and global writes.
+pub fn project_confirmed_world_focus_completion(
+    catalog: &Catalog,
+    tag: &str,
+    id: &str,
+    caller_confirmed: Truth,
+    world: &mut RuntimeWorld,
+) -> Result<FocusCompletionReceipt, FocusCompletionError> {
+    project_confirmed_world_focus_completion_at_date(
+        catalog,
+        tag,
+        id,
+        caller_confirmed,
+        world,
+        None,
+    )
+}
+
+/// Calendar callers may supply the explicitly selected occurrence date.
+/// Install only on the staged country, reject an existing date observation,
+/// and remove the transient observation before committing the reward.
+pub(crate) fn project_confirmed_world_focus_completion_at_date(
+    catalog: &Catalog,
+    tag: &str,
+    id: &str,
+    caller_confirmed: Truth,
+    world: &mut RuntimeWorld,
+    occurrence_date: Option<DateLabel>,
+) -> Result<FocusCompletionReceipt, FocusCompletionError> {
+    if caller_confirmed != Truth::True {
+        return Err(FocusCompletionError::CallerUnconfirmed(caller_confirmed));
+    }
+    if tag.len() != 3
+        || !tag
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        || !tag.bytes().any(|b| b.is_ascii_uppercase())
+    {
+        return Err(FocusCompletionError::CountryIdentityMismatch);
+    }
+    let runtime = world
+        .countries
+        .get(tag)
+        .ok_or(FocusCompletionError::MissingCountry)?;
+    if runtime.triggers.scope != Scope::Country
+        || runtime.triggers.country.tag.as_deref() != Some(tag)
+    {
+        return Err(FocusCompletionError::CountryIdentityMismatch);
+    }
+    let (draft, staged_globals, receipt) = focus_completion_draft(
+        catalog,
+        id,
+        caller_confirmed,
+        runtime,
+        Some(&world.global_flags),
+        occurrence_date,
+    )?;
+    world.countries.insert(tag.to_owned(), draft);
+    world.global_flags.extend(staged_globals);
+    Ok(receipt)
+}
+
+fn focus_completion_draft(
+    catalog: &Catalog,
+    id: &str,
+    caller_confirmed: Truth,
+    runtime: &RuntimeFacts,
+    globals: Option<&BTreeMap<String, bool>>,
+    occurrence_date: Option<DateLabel>,
+) -> Result<(RuntimeFacts, BTreeMap<String, bool>, FocusCompletionReceipt), FocusCompletionError> {
     if caller_confirmed != Truth::True {
         return Err(FocusCompletionError::CallerUnconfirmed(caller_confirmed));
     }
     if runtime.triggers.scope != Scope::Country {
         return Err(FocusCompletionError::WrongScope);
+    }
+    if occurrence_date.is_some() && runtime.triggers.observed_date.is_some() {
+        return Err(FocusCompletionError::ConflictingDateObservation);
     }
     let focus = unique(catalog.focuses.get(id)).map_err(FocusCompletionError::Query)?;
     if focus.kind != FocusKind::Regular {
@@ -190,6 +279,10 @@ pub fn project_confirmed_focus_completion(
             completion,
         ));
     }
+    let mut draft = runtime.clone();
+    if let Some(date) = occurrence_date {
+        draft.triggers.observed_date = Some(date);
+    }
     let checks = FocusChecks {
         prerequisites: keyed(body, "prerequisite")
             .map(|entry| focus_alternatives(entry, &progress))
@@ -197,7 +290,10 @@ pub fn project_confirmed_focus_completion(
         exclusive_clear: keyed(body, "mutually_exclusive")
             .map(|entry| focus_alternatives(entry, &progress).negate())
             .fold(Truth::True, Truth::and),
-        available: single_block(body, "available", |entries| runtime.evaluate(entries)),
+        available: single_block(body, "available", |entries| match globals {
+            Some(flags) => draft.evaluate_with_global_flags(entries, flags),
+            None => draft.evaluate(entries),
+        }),
     };
     if checks.scripted_gate() != Truth::True {
         return Err(FocusCompletionError::Gate(checks));
@@ -211,8 +307,13 @@ pub fn project_confirmed_focus_completion(
     if reads_own_completion(reward, id) {
         return Err(FocusCompletionError::SelfCompletionRewardDependency);
     }
-    let mut draft = runtime.clone();
-    let report = execute(reward, &mut draft);
+    let mut staged_globals = BTreeMap::new();
+    let report = match globals {
+        Some(flags) => {
+            execute_with_global_flag_draft(reward, &mut draft, flags, &mut staged_globals)
+        }
+        None => execute(reward, &mut draft),
+    };
     if let Some(halt) = report.halt {
         return Err(FocusCompletionError::RewardHalt {
             reason: halt.reason,
@@ -225,14 +326,20 @@ pub fn project_confirmed_focus_completion(
         .country
         .completed_focuses
         .insert(id.to_owned(), true);
-    *runtime = draft;
-    Ok(FocusCompletionReceipt {
-        id: id.to_owned(),
-        source: focus.source.clone(),
-        checks,
-        applied: report.applied,
-        selected_branches: report.selected_branches,
-    })
+    if occurrence_date.is_some() {
+        draft.triggers.observed_date = None;
+    }
+    Ok((
+        draft,
+        staged_globals,
+        FocusCompletionReceipt {
+            id: id.to_owned(),
+            source: focus.source.clone(),
+            checks,
+            applied: report.applied,
+            selected_branches: report.selected_branches,
+        },
+    ))
 }
 
 fn reads_own_completion(entries: &[Entry], id: &str) -> bool {
@@ -411,4 +518,86 @@ fn condition(entry: &Entry, facts: &TriggerFacts, progress: &FocusProgress, dept
     // Existing facts also leave unknown scripted triggers and scoped blocks
     // unresolved; in particular NOR is the Norway scope, not an operator.
     evaluate_entry(entry, facts)
+}
+
+#[cfg(test)]
+mod completion_calendar_tests {
+    use super::*;
+    use crate::events::FileKind;
+
+    #[test]
+    fn explicit_due_date_is_transient_and_conflicting_observation_is_not_overwritten() {
+        let mut c = Catalog::default();
+        assert!(c.add_text("focus.txt".into(), FileKind::Focus,
+            "focus_tree={id=fixture focus={id=dated available={date>1936.1.1} completion_reward={if={limit={date>1936.1.1} set_global_flag=dated_flag}}}}"));
+        c.finish();
+        let mut w = RuntimeWorld::default();
+        let mut f = RuntimeFacts::default();
+        f.triggers.scope = Scope::Country;
+        f.triggers.country.tag = Some("AAA".into());
+        f.triggers
+            .country
+            .completed_focuses
+            .insert("dated".into(), false);
+        w.countries.insert("AAA".into(), f);
+        let rejected = project_confirmed_world_focus_completion_at_date(
+            &c,
+            "AAA",
+            "dated",
+            Truth::True,
+            &mut w,
+            Some(DateLabel::new(1936, 1, 1)),
+        );
+        assert!(
+            matches!(rejected, Err(FocusCompletionError::Gate(g)) if g.available == Truth::False)
+        );
+        assert_eq!(w.countries["AAA"].triggers.observed_date, None);
+        assert!(!w.global_flags.contains_key("dated_flag"));
+        let observed = DateLabel::new(1936, 1, 2);
+        w.countries.get_mut("AAA").unwrap().triggers.observed_date = Some(observed);
+        assert_eq!(
+            project_confirmed_world_focus_completion_at_date(
+                &c,
+                "AAA",
+                "dated",
+                Truth::True,
+                &mut w,
+                Some(observed)
+            ),
+            Err(FocusCompletionError::ConflictingDateObservation)
+        );
+        assert_eq!(w.countries["AAA"].triggers.observed_date, Some(observed));
+        assert_eq!(
+            w.countries["AAA"].triggers.country.completed_focuses["dated"],
+            false
+        );
+        // Explicit non-calendar observations remain useful and preserved.
+        project_confirmed_world_focus_completion(&c, "AAA", "dated", Truth::True, &mut w).unwrap();
+        assert_eq!(w.countries["AAA"].triggers.observed_date, Some(observed));
+        assert_eq!(w.global_flags.get("dated_flag"), Some(&true));
+        let mut f = RuntimeFacts::default();
+        f.triggers.scope = Scope::Country;
+        f.triggers.country.tag = Some("BBB".into());
+        f.triggers
+            .country
+            .completed_focuses
+            .insert("dated".into(), false);
+        w.countries.insert("BBB".into(), f);
+        w.global_flags.remove("dated_flag");
+        project_confirmed_world_focus_completion_at_date(
+            &c,
+            "BBB",
+            "dated",
+            Truth::True,
+            &mut w,
+            Some(observed),
+        )
+        .unwrap();
+        assert_eq!(w.countries["BBB"].triggers.observed_date, None);
+        assert_eq!(
+            w.countries["BBB"].triggers.country.completed_focuses["dated"],
+            true
+        );
+        assert_eq!(w.global_flags.get("dated_flag"), Some(&true));
+    }
 }

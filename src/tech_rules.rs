@@ -647,3 +647,262 @@ impl TechnologyCatalog {
         Ok(receipt)
     }
 }
+
+/// A direct equipment token can remain a literal technology declaration even
+/// when its separate equipment source is absent or ambiguous. Exact
+/// resolution says only that a unique raw definition is indexed, not that the
+/// item can be produced or has become available.
+#[derive(Debug, Clone, Copy)]
+pub enum DirectEquipmentResolution<'a> {
+    MissingDefinition,
+    AmbiguousDefinition {
+        count: usize,
+    },
+    InvalidSource,
+    Exact {
+        definition: &'a crate::production::Definition,
+        source_path: &'a str,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct DirectEquipmentDeclaration<'a> {
+    pub token: &'a str,
+    /// Technology file AST: outer technology container, technology entry,
+    /// direct enable_equipments field, and bare item inside its block.
+    pub raw_path: [usize; 4],
+    pub equipment: DirectEquipmentResolution<'a>,
+}
+
+/// A read-only direct declaration observation for one explicitly researched
+/// technology. None means no direct enable_equipments field was observed;
+/// Some(empty) means an explicit empty literal block. Neither implies the
+/// absence of equipment availability from other, conditional or inherited
+/// sources. No game unlock or stock change is performed.
+#[derive(Debug)]
+pub struct ObservedResearchEquipmentDeclarations<'a> {
+    pub country: String,
+    pub technology: &'a crate::production::Definition,
+    pub technology_source: &'a str,
+    pub direct_items: Option<Vec<DirectEquipmentDeclaration<'a>>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResearchEquipmentProjectionError {
+    InvalidCountry {
+        country: String,
+    },
+    CountryScopeMismatch {
+        requested: String,
+        observed: Option<String>,
+        scope: Scope,
+    },
+    IncompleteCatalog {
+        errors: usize,
+    },
+    UnknownTechnology {
+        id: String,
+    },
+    AmbiguousTechnology {
+        id: String,
+        count: usize,
+    },
+    InvalidTechnologySource,
+    NotResearched,
+    ResearchStatusUnknown,
+    AmbiguousDirectField {
+        count: usize,
+    },
+    MalformedDirectField {
+        field_index: usize,
+    },
+    NonLiteralItem {
+        item_index: usize,
+    },
+    InvalidItemToken {
+        item_index: usize,
+        token: String,
+    },
+    DuplicateItem {
+        token: String,
+        first_index: usize,
+        repeated_index: usize,
+    },
+}
+
+impl std::fmt::Display for ResearchEquipmentProjectionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+impl std::error::Error for ResearchEquipmentProjectionError {}
+
+fn direct_equipment_field(entry: &Entry) -> bool {
+    match entry {
+        Entry::Assign { key, .. } => key == "enable_equipments",
+        Entry::Bare(Value::Atom(key) | Value::Tagged(key, _)) => key == "enable_equipments",
+        _ => false,
+    }
+}
+
+fn literal_equipment_token(token: &str) -> bool {
+    token
+        .as_bytes()
+        .first()
+        .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+fn observe_exact_equipment<'a>(catalog: &'a Catalog, id: &str) -> DirectEquipmentResolution<'a> {
+    let candidates = catalog.find(Kind::Equipment, id);
+    match candidates.as_slice() {
+        [] => DirectEquipmentResolution::MissingDefinition,
+        [definition] => {
+            if catalog.raw_definition(definition).is_none() {
+                return DirectEquipmentResolution::InvalidSource;
+            }
+            let Some(source) = catalog.files.get(definition.file) else {
+                return DirectEquipmentResolution::InvalidSource;
+            };
+            DirectEquipmentResolution::Exact {
+                definition,
+                source_path: &source.path,
+            }
+        }
+        _ => DirectEquipmentResolution::AmbiguousDefinition {
+            count: candidates.len(),
+        },
+    }
+}
+
+/// Project only the exact literal direct enable_equipments block in one raw
+/// technology source. A clean caller-selected Catalog and a unique exact
+/// technology ID are required, as is a canonical known-true research
+/// observation for the exact selected country scope. False and missing
+/// research membership are distinct rejections.
+///
+/// Repeated direct fields, dynamic/malformed items or duplicate tokens are
+/// rejected, not merged. Nested/conditional declarations are never evaluated.
+/// The separate equipment lookup retains missing/ambiguous definitions without
+/// substituting variants or resolving inheritance. This is an observation of
+/// direct declarations, not buildability, a full unlock set or game effects.
+pub fn project_researched_equipment_declarations<'a>(
+    catalog: &'a Catalog,
+    country: &str,
+    technology: &str,
+    facts: &TriggerFacts,
+) -> Result<ObservedResearchEquipmentDeclarations<'a>, ResearchEquipmentProjectionError> {
+    use ResearchEquipmentProjectionError::*;
+    if country.len() != 3
+        || !country
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+    {
+        return Err(InvalidCountry {
+            country: country.to_owned(),
+        });
+    }
+    if facts.scope != Scope::Country || facts.country.tag.as_deref() != Some(country) {
+        return Err(CountryScopeMismatch {
+            requested: country.to_owned(),
+            observed: facts.country.tag.clone(),
+            scope: facts.scope,
+        });
+    }
+    if !catalog.errors.is_empty() {
+        return Err(IncompleteCatalog {
+            errors: catalog.errors.len(),
+        });
+    }
+    let candidates = catalog.find(Kind::Technology, technology);
+    let definition = match candidates.as_slice() {
+        [] => {
+            return Err(UnknownTechnology {
+                id: technology.to_owned(),
+            });
+        }
+        [definition] => *definition,
+        _ => {
+            return Err(AmbiguousTechnology {
+                id: technology.to_owned(),
+                count: candidates.len(),
+            });
+        }
+    };
+    let entries = catalog
+        .raw_definition(definition)
+        .ok_or(InvalidTechnologySource)?;
+    let source = catalog
+        .files
+        .get(definition.file)
+        .ok_or(InvalidTechnologySource)?;
+    match facts.country.technologies.get(technology) {
+        None => return Err(ResearchStatusUnknown),
+        Some(false) => return Err(NotResearched),
+        Some(true) => {}
+    }
+    let fields: Vec<_> = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| direct_equipment_field(entry))
+        .collect();
+    let direct_items = match fields.as_slice() {
+        [] => None,
+        [(field_index, field)] => {
+            let Entry::Assign {
+                op,
+                value: Value::Block(items),
+                ..
+            } = field
+            else {
+                return Err(MalformedDirectField {
+                    field_index: *field_index,
+                });
+            };
+            if op != "=" {
+                return Err(MalformedDirectField {
+                    field_index: *field_index,
+                });
+            }
+            let mut projected = Vec::with_capacity(items.len());
+            let mut already_seen = BTreeMap::new();
+            for (item_index, item) in items.iter().enumerate() {
+                let Entry::Bare(Value::Atom(token)) = item else {
+                    return Err(NonLiteralItem { item_index });
+                };
+                if !literal_equipment_token(token) {
+                    return Err(InvalidItemToken {
+                        item_index,
+                        token: token.clone(),
+                    });
+                }
+                if let Some(first_index) = already_seen.insert(token.as_str(), item_index) {
+                    return Err(DuplicateItem {
+                        token: token.clone(),
+                        first_index,
+                        repeated_index: item_index,
+                    });
+                }
+                projected.push(DirectEquipmentDeclaration {
+                    token,
+                    raw_path: [definition.outer, definition.inner, *field_index, item_index],
+                    equipment: observe_exact_equipment(catalog, token),
+                });
+            }
+            Some(projected)
+        }
+        _ => {
+            return Err(AmbiguousDirectField {
+                count: fields.len(),
+            });
+        }
+    };
+    Ok(ObservedResearchEquipmentDeclarations {
+        country: country.to_owned(),
+        technology: definition,
+        technology_source: &source.path,
+        direct_items,
+    })
+}

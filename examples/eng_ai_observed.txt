@@ -1,0 +1,2 @@
+# Deliberately synthetic caller observation; no original tag or game setting inferred.
+country_original_tag ENG ENG

@@ -402,7 +402,321 @@ fn literal_weight_factor<'a>(
     })
 }
 
+/// A missing or unsupported declaration has unknown semantics. These errors
+/// carry source-body paths; they never stand for a zero preference.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AiPreferenceError {
+    NotPlan,
+    LossySource,
+    MissingStrategy,
+    MissingFocusFactor,
+    InvalidFocusId,
+    TooManyRows,
+    UnsupportedShape {
+        path: Vec<usize>,
+    },
+    UnsupportedStrategyType {
+        path: Vec<usize>,
+    },
+    InvalidStrategyTarget {
+        path: Vec<usize>,
+    },
+    InvalidLiteral {
+        path: Vec<usize>,
+    },
+    AmbiguousFocusSection {
+        first: usize,
+        duplicate: usize,
+    },
+    AmbiguousFocusFactor {
+        first: Vec<usize>,
+        duplicate: Vec<usize>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AiLiteralStrategy<'a> {
+    pub strategy_type: &'a str,
+    pub target_id: &'a str,
+    /// Exact parsed atom; f64 value below is only numeric projection.
+    pub value_literal: &'a str,
+    pub value: f64,
+    pub type_path: Vec<usize>,
+    pub id_path: Vec<usize>,
+    pub value_path: Vec<usize>,
+}
+
+#[derive(Debug)]
+pub struct AiStrategyDeclaration<'a> {
+    pub member_index: usize,
+    pub raw: &'a Entry,
+    /// Strict row only. Unsupported rows stay present with diagnostic.
+    pub literal: Result<AiLiteralStrategy<'a>, AiPreferenceError>,
+    /// First earlier literal row with this exact type and target, if any.
+    /// Repeated rows remain separate; they are never resolved or combined.
+    pub duplicate_of: Option<usize>,
+}
+
+#[derive(Debug)]
+pub struct AiStrategyDeclarations<'a> {
+    pub source: &'a Path,
+    pub id: &'a str,
+    pub root_index: usize,
+    pub rows: Vec<AiStrategyDeclaration<'a>>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AiLiteralFocusFactor<'a> {
+    pub source: &'a Path,
+    pub id: &'a str,
+    pub root_index: usize,
+    pub focus_id: &'a str,
+    /// Path relative to selected definition body, not a scheduling priority.
+    pub path: Vec<usize>,
+    pub literal: &'a str,
+    pub value: f64,
+}
+
+const MAX_LITERAL_PREFERENCE_ROWS: usize = 1024;
+
+fn preference_id(id: &str) -> bool {
+    id.len() <= 128
+        && id
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && plain_id(id)
+        && !matches!(
+            id,
+            "ROOT" | "FROM" | "PREV" | "THIS" | "OWNER" | "CONTROLLER"
+        )
+}
+
+fn preference_decimal(literal: &str, signed: bool) -> Option<f64> {
+    let digits = if signed {
+        literal.strip_prefix('-').unwrap_or(literal)
+    } else {
+        literal
+    };
+    if literal.len() > 64
+        || !digits.bytes().any(|c| c.is_ascii_digit())
+        || digits.bytes().filter(|&c| c == b'.').count() > 1
+        || !digits.bytes().all(|c| c.is_ascii_digit() || c == b'.')
+    {
+        return None;
+    }
+    let value = finite_number(literal)?;
+    if value == 0.0 && digits.bytes().any(|c| matches!(c, b'1'..=b'9')) {
+        return None;
+    }
+    Some(value)
+}
+
+fn named_preference(entry: &Entry, name: &str) -> bool {
+    matches!(assignment(entry), Some((key, ..)) if key == name)
+        || matches!(entry, Entry::Bare(Value::Atom(key) | Value::Tagged(key, _)) if key == name)
+}
+
+fn strict_strategy_row(
+    entry: &Entry,
+    index: usize,
+) -> Result<AiLiteralStrategy<'_>, AiPreferenceError> {
+    let shape = || AiPreferenceError::UnsupportedShape { path: vec![index] };
+    let Some(("ai_strategy", "=", Value::Block(body))) = assignment(entry) else {
+        return Err(shape());
+    };
+    if body.len() != 3 {
+        return Err(shape());
+    }
+    let (mut ty, mut id, mut value) = (None, None, None);
+    for (i, entry) in body.iter().enumerate() {
+        let Some((key, "=", Value::Atom(atom))) = assignment(entry) else {
+            return Err(AiPreferenceError::UnsupportedShape {
+                path: vec![index, i],
+            });
+        };
+        let slot = match key {
+            "type" => &mut ty,
+            "id" => &mut id,
+            "value" => &mut value,
+            _ => {
+                return Err(AiPreferenceError::UnsupportedShape {
+                    path: vec![index, i],
+                });
+            }
+        };
+        if slot.replace((i, atom.as_str())).is_some() {
+            return Err(AiPreferenceError::UnsupportedShape {
+                path: vec![index, i],
+            });
+        }
+    }
+    let (type_index, strategy_type) = ty.ok_or_else(shape)?;
+    let (id_index, target_id) = id.ok_or_else(shape)?;
+    let (value_index, value_literal) = value.ok_or_else(shape)?;
+    // Installed common/ai_strategy/_documentation.md token list; restrict to
+    // the nine ID-bearing strategy types actually found in stock plans.
+    // These literal fields are observations only, not effects or unit rules.
+    let country_target = match strategy_type {
+        "alliance" | "antagonize" | "befriend" | "conquer" | "support" => true,
+        "equipment_production_factor"
+        | "equipment_production_min_factories"
+        | "role_ratio"
+        | "template_prio" => false,
+        _ => {
+            return Err(AiPreferenceError::UnsupportedStrategyType {
+                path: vec![index, type_index],
+            });
+        }
+    };
+    if !(if country_target {
+        valid_tag(target_id)
+    } else {
+        preference_id(target_id)
+    }) {
+        return Err(AiPreferenceError::InvalidStrategyTarget {
+            path: vec![index, id_index],
+        });
+    }
+    let value = preference_decimal(value_literal, true).ok_or_else(|| {
+        AiPreferenceError::InvalidLiteral {
+            path: vec![index, value_index],
+        }
+    })?;
+    Ok(AiLiteralStrategy {
+        strategy_type,
+        target_id,
+        value_literal,
+        value,
+        type_path: vec![index, type_index],
+        id_path: vec![index, id_index],
+        value_path: vec![index, value_index],
+    })
+}
+
 impl AiDefinition {
+    fn require_literal_plan(&self) -> Result<(), AiPreferenceError> {
+        if self.kind != AiKind::Plan {
+            return Err(AiPreferenceError::NotPlan);
+        }
+        if !self.source_exact_utf8 {
+            return Err(AiPreferenceError::LossySource);
+        }
+        Ok(())
+    }
+
+    /// Exact source-order documented declaration rows in a caller-selected
+    /// plan. No activation, strategy application, merging or AI selection.
+    pub fn literal_strategy_rows(&self) -> Result<AiStrategyDeclarations<'_>, AiPreferenceError> {
+        self.require_literal_plan()?;
+        let mut rows = Vec::new();
+        let mut seen = BTreeMap::new();
+        for (member_index, raw) in self
+            .raw
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| named_preference(entry, "ai_strategy"))
+        {
+            if rows.len() >= MAX_LITERAL_PREFERENCE_ROWS {
+                return Err(AiPreferenceError::TooManyRows);
+            }
+            let literal = strict_strategy_row(raw, member_index);
+            let duplicate_of = literal.as_ref().ok().and_then(|row| {
+                let key = (row.strategy_type, row.target_id);
+                let earlier = seen.get(&key).copied();
+                seen.entry(key).or_insert(member_index);
+                earlier
+            });
+            rows.push(AiStrategyDeclaration {
+                member_index,
+                raw,
+                literal,
+                duplicate_of,
+            });
+        }
+        if rows.is_empty() {
+            return Err(AiPreferenceError::MissingStrategy);
+        }
+        Ok(AiStrategyDeclarations {
+            source: &self.source,
+            id: &self.id,
+            root_index: self.root_index,
+            rows,
+        })
+    }
+
+    /// Query one explicitly named focus-factor row. All duplicate sections
+    /// and duplicate selected IDs are ambiguous, even for equal numbers.
+    /// The returned literal is not multiplied by weight or other plans.
+    pub fn literal_focus_factor(
+        &self,
+        requested: &str,
+    ) -> Result<AiLiteralFocusFactor<'_>, AiPreferenceError> {
+        self.require_literal_plan()?;
+        if !preference_id(requested) {
+            return Err(AiPreferenceError::InvalidFocusId);
+        }
+        let mut sections = self
+            .raw
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| named_preference(entry, "focus_factors"));
+        let (section, raw) = sections
+            .next()
+            .ok_or(AiPreferenceError::MissingFocusFactor)?;
+        if let Some((duplicate, _)) = sections.next() {
+            return Err(AiPreferenceError::AmbiguousFocusSection {
+                first: section,
+                duplicate,
+            });
+        }
+        let Some(("focus_factors", "=", Value::Block(body))) = assignment(raw) else {
+            return Err(AiPreferenceError::UnsupportedShape {
+                path: vec![section],
+            });
+        };
+        if body.len() > MAX_LITERAL_PREFERENCE_ROWS {
+            return Err(AiPreferenceError::TooManyRows);
+        }
+        // Find all exact occurrences first; never let an earlier malformed
+        // value hide an additional declaration of the same focus.
+        let mut found = body
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| named_preference(entry, requested));
+        let (item, row) = found.next().ok_or(AiPreferenceError::MissingFocusFactor)?;
+        if let Some((duplicate, _)) = found.next() {
+            return Err(AiPreferenceError::AmbiguousFocusFactor {
+                first: vec![section, item],
+                duplicate: vec![section, duplicate],
+            });
+        }
+        // Dynamic names or malformed rows in the section can obscure lookup.
+        // Nonselected literal keys with dynamic values are never evaluated.
+        for (i, entry) in body.iter().enumerate() {
+            if !matches!(assignment(entry),Some((key,_,_)) if preference_id(key)) {
+                return Err(AiPreferenceError::UnsupportedShape {
+                    path: vec![section, i],
+                });
+            }
+        }
+        let path = vec![section, item];
+        let Some((focus_id, "=", Value::Atom(literal))) = assignment(row) else {
+            return Err(AiPreferenceError::UnsupportedShape { path });
+        };
+        let value = preference_decimal(literal, false)
+            .ok_or_else(|| AiPreferenceError::InvalidLiteral { path: path.clone() })?;
+        Ok(AiLiteralFocusFactor {
+            source: &self.source,
+            id: &self.id,
+            root_index: self.root_index,
+            focus_id,
+            path,
+            literal,
+            value,
+        })
+    }
+
     /// Extract one exact Plan weight={factor=... modifier={factor=...} ...}.
     /// Conditional modifiers, base alias, other operations and malformed
     /// declarations remain unknown, including when a condition appears false

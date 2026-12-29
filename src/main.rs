@@ -1,8 +1,9 @@
 use hoi4_data_engine::{WorldMap, script::audit_original_scripts, topology::Topology};
 use std::{path::PathBuf, process::ExitCode, time::Instant};
-const PULSE_PLAN_USAGE: &str = "Usage: hoi4-data-engine <installation> --pulse-plan-calendar <plan.txt> <epoch YYYY.M.D> <gregorian|noleap>\nPlan lines: <declaration_index> <TAG> <first_hour> <interval_hours> <last_hour>. Optional first directive: routing literal (explicit literal country/state wrappers in root and selected branch bodies; default local-only; directly nested/dynamic scopes unsupported). Optional explicit scripted_effect NAME FILENAME and scripted_trigger NAME FILENAME mappings before observations/selections (exact direct .txt basename in common/scripted_effects or common/scripted_triggers; quote a basename containing spaces, no implicit name resolution). Optional caller observations BEFORE selections: global_flag NAME yes|no; country_flag TAG NAME yes|no; country_surrender TAG DECIMAL (0..1); country_variable TAG NAME DECIMAL (signed, abs<=999999.999); country_idea TAG NAME yes|no (observation only); country_political_power TAG DECIMAL (-500..2000); country_completed_focus TAG NAME yes|no; dlc \"NAME\" yes|no (uniform caller observation, not installed entitlement; max 64). Decimal values use an integer part and at most 3 fractional digits; do not infer missing observations or override known history. Zero interval requires equal first/last (one shot); blank and # comment lines allowed. Explicit caller order for ties; no original dispatch inferred. Limits: 1 MiB plan, 1024 combined scripted-effect/trigger mappings, 4096 observations, 4096 selections, 1000000 occurrences; receipt batches <= 4096.";
-const EVENT_CLI_USAGE: &str = "Usage: hoi4-data-engine <installation> --event-list <offset> <limit 1..256> | --event-inspect <call-index> <TAG> <history-epoch YYYY.M.D> | --event-run <call-index> <TAG> <history-epoch YYYY.M.D> <start-hour> <through-hour> confirmed [option-ordinal] [--observations FILE]\nOptional observations-only file: global_flag NAME yes|no, country_flag TAG NAME yes|no, country_surrender TAG DECIMAL, country_variable TAG NAME DECIMAL, country_idea TAG NAME yes|no, country_political_power TAG DECIMAL, country_completed_focus TAG NAME yes|no, dlc \"NAME\" yes|no (uniform caller observation, max 64); country facts must target TAG; max 1 MiB/4096 observations.\nThe literal confirmed token declares that the caller reached the exact indexed invocation in this country scope. Explicit hours only, no random draws, automatic dispatch, or automatic option choice. Epoch loads history; no runtime calendar or date observation inferred. Options are zero-based and require an observed true gate.";
+const PULSE_PLAN_USAGE: &str = "Usage: hoi4-data-engine <installation> --pulse-plan-calendar <plan.txt> <epoch YYYY.M.D> <gregorian|noleap>\nPlan lines: <declaration_index> <TAG> <first_hour> <interval_hours> <last_hour>. Optional first directive: routing literal (explicit literal country/state wrappers in root and selected branch bodies; default local-only; directly nested/dynamic scopes unsupported). Optional explicit scripted_effect NAME FILENAME and scripted_trigger NAME FILENAME mappings before observations/selections (exact direct .txt basename in common/scripted_effects or common/scripted_triggers; quote a basename containing spaces, no implicit name resolution). Optional caller observations BEFORE selections: global_flag NAME yes|no; country_flag TAG NAME yes|no; country_surrender TAG DECIMAL (0..1); country_variable TAG NAME DECIMAL (signed, abs<=999999.999); country_idea TAG NAME yes|no (observation only); country_political_power TAG DECIMAL (-500..2000); country_completed_focus TAG NAME yes|no; country_original_tag TAG ORIGINAL_TAG; dlc \"NAME\" yes|no (uniform caller observation, not installed entitlement; max 64). Decimal values use an integer part and at most 3 fractional digits; do not infer missing observations or override known history. Zero interval requires equal first/last (one shot); blank and # comment lines allowed. Explicit caller order for ties; no original dispatch inferred. Limits: 1 MiB plan, 1024 combined scripted-effect/trigger mappings, 4096 observations, 4096 selections, 1000000 occurrences; receipt batches <= 4096.";
+const EVENT_CLI_USAGE: &str = "Usage: hoi4-data-engine <installation> --event-list <offset> <limit 1..256> | --event-inspect <call-index> <TAG> <history-epoch YYYY.M.D> | --event-run <call-index> <TAG> <history-epoch YYYY.M.D> <start-hour> <through-hour> confirmed [option-ordinal] [--observations FILE]\nOptional observations-only file: global_flag NAME yes|no, country_flag TAG NAME yes|no, country_surrender TAG DECIMAL, country_variable TAG NAME DECIMAL, country_idea TAG NAME yes|no, country_political_power TAG DECIMAL, country_completed_focus TAG NAME yes|no, country_original_tag TAG ORIGINAL_TAG, dlc \"NAME\" yes|no (uniform caller observation, max 64); country facts must target TAG; max 1 MiB/4096 observations.\nThe literal confirmed token declares that the caller reached the exact indexed invocation in this country scope. Explicit hours only, no random draws, automatic dispatch, or automatic option choice. Epoch loads history; no runtime calendar or date observation inferred. Options are zero-based and require an observed true gate.";
 const SCENARIO_CLI_USAGE: &str = "Usage: hoi4-data-engine <installation> --scenario-calendar <plan.txt> <epoch YYYY.M.D> <gregorian|noleap>\nFinite ordered rows: pulse DECLARATION TAG HOUR; event CALL TAG SCHEDULED_HOUR DUE_HOUR confirmed OPTION. OPTION is explicit zero-based ordinal or none for no-option event. Due hours nondecreasing, equal-hour file order. Same observation and optional routing/scripted-binding headers as pulse plans (bindings/routing affect pulses only). Limits: 1 MiB, 4096 rows, 4096 observations including <=64 DLC, 1024 combined bindings. No random draws, inferred dispatch, or auto choices. Failed row rolls back; prior successful rows retained in memory.";
+const AI_OBSERVE_USAGE: &str = "Usage: hoi4-data-engine <installation> --ai-observe <plan|strategy|focus> <exact filename.txt> <id> <TAG> <history epoch YYYY.M.D> [--observations FILE]\nObservations file: common event-observation directives for selected TAG, plus country_original_tag TAG ORIGINAL_TAG, historical_focus yes|no and game_rule RULE OPTION. Explicit caller facts only; no settings or original identity inferred. Exact UTF-8 source <=16 MiB; max 1 MiB observation file/4096 directives/128 rules/64 DLC, up to 64 ordered focus rows shown with omitted count. Read-only; no assignment, ranking or selection.";
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
     let Some(arg) = args.next() else {
@@ -12,9 +13,25 @@ fn main() -> ExitCode {
         eprintln!("{PULSE_PLAN_USAGE}");
         eprintln!("{EVENT_CLI_USAGE}");
         eprintln!("{SCENARIO_CLI_USAGE}");
+        eprintln!("{AI_OBSERVE_USAGE}");
         return ExitCode::from(2);
     };
     let flags: Vec<_> = args.collect();
+    if flags.iter().any(|a| a == "--ai-observe") {
+        if flags.first().is_none_or(|a| a != "--ai-observe")
+            || !(flags.len() == 6 || (flags.len() == 8 && flags[6] == "--observations"))
+        {
+            eprintln!("{AI_OBSERVE_USAGE}");
+            return ExitCode::from(2);
+        }
+        match run_ai_observe_cli(std::path::Path::new(&arg), &flags) {
+            Ok(()) => return ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("AI observer failed: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     if flags
         .iter()
         .any(|a| a == "--event-list" || a == "--event-inspect" || a == "--event-run")
@@ -1121,6 +1138,10 @@ enum PulseObservation {
         name: String,
         value: bool,
     },
+    CountryOriginalTag {
+        tag: String,
+        original_tag: String,
+    },
 }
 impl PulseObservation {
     fn key(&self) -> (u8, String, String) {
@@ -1133,6 +1154,7 @@ impl PulseObservation {
             Self::CountryPoliticalPower { tag, .. } => (5, tag.clone(), String::new()),
             Self::CountryCompletedFocus { tag, name, .. } => (6, tag.clone(), name.clone()),
             Self::Dlc { name, .. } => (7, String::new(), name.clone()),
+            Self::CountryOriginalTag { tag, .. } => (8, tag.clone(), String::new()),
         }
     }
 }
@@ -1291,6 +1313,7 @@ fn parse_pulse_observation(
             | "country_idea"
             | "country_political_power"
             | "country_completed_focus"
+            | "country_original_tag"
             | "dlc"
     ) {
         return None;
@@ -1356,6 +1379,12 @@ fn parse_pulse_observation(
                 name: symbol(name)?,
                 value: yes_no(value)?,
             }),
+            ("country_original_tag", [_, country, original]) => {
+                Ok(PulseObservation::CountryOriginalTag {
+                    tag: tag(country)?,
+                    original_tag: tag(original)?,
+                })
+            }
             ("country_completed_focus", [_, country, name, value]) => {
                 Ok(PulseObservation::CountryCompletedFocus {
                     tag: tag(country)?,
@@ -1771,6 +1800,21 @@ fn apply_pulse_observations(
                     name.clone(),
                     *value,
                 ),
+                PulseObservation::CountryOriginalTag { tag, original_tag } => {
+                    let slot = &mut country(world, tag)?.triggers.country.original_tag;
+                    match slot {
+                        Some(old) if old == original_tag => {
+                            Err("duplicate known observation from initialized history/world".into())
+                        }
+                        Some(_) => Err(
+                            "conflicting known observation from initialized history/world".into(),
+                        ),
+                        None => {
+                            *slot = Some(original_tag.clone());
+                            Ok(())
+                        }
+                    }
+                }
                 PulseObservation::Dlc { name, value } => {
                     // Validate every already loaded canonical scope before touching any map.
                     let mut known = false;
@@ -2278,6 +2322,154 @@ fn run_scenario_cli(root: &std::path::Path, flags: &[std::ffi::OsString]) -> Res
         }
     }
 }
+fn run_ai_observe_cli(root: &std::path::Path, flags: &[std::ffi::OsString]) -> Result<(), String> {
+    use hoi4_data_engine::{
+        ai_index::{AiGateFacts, AiIndex, AiKind},
+        ai_runtime::{AiCallerSettings, query_selected_ai},
+        events::Catalog,
+        runtime::RuntimeWorld,
+    };
+    use std::io::Read;
+    let (kind, directory) = match flags[1].to_str() {
+        Some("plan") => (AiKind::Plan, "common/ai_strategy_plans"),
+        Some("strategy") => (AiKind::Strategy, "common/ai_strategy"),
+        Some("focus") => (AiKind::Focus, "common/ai_focuses"),
+        _ => return Err("expected AI kind plan, strategy or focus".into()),
+    };
+    let filename = flags[2].to_str().ok_or("invalid AI source filename")?;
+    let path = std::path::Path::new(filename);
+    if filename.is_empty()
+        || filename.len() > 255
+        || filename.trim() != filename
+        || filename.contains("..")
+        || !filename
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b' '))
+        || path.components().count() != 1
+        || !path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("txt"))
+        || path.file_stem().is_none_or(|s| s.is_empty())
+    {
+        return Err("expected an exact .txt basename in the selected AI directory".into());
+    }
+    let id = flags[3].to_str().ok_or("invalid AI definition ID")?;
+    if id.len() > 128 || !pulse_observation_symbol(id) {
+        return Err("invalid literal AI definition ID".into());
+    }
+    let tag = flags[4].to_str().ok_or("invalid country tag")?;
+    if !pulse_plan_tag(tag) {
+        return Err("expected a three-character uppercase country tag".into());
+    }
+    let epoch = event_epoch(&flags[5])?;
+    let (observations, settings) = if flags.len() == 8 {
+        read_country_observations(std::path::Path::new(&flags[7]), tag, true)?
+    } else {
+        (Vec::new(), AiCallerSettings::default())
+    };
+    let source = PathBuf::from(directory).join(filename);
+    // Match exactly the requested basename (including case on Windows),
+    // without recursive traversal or consulting alternative files.
+    let dir = root.join(directory);
+    let mut exact = None;
+    for entry in std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        if entry.file_name() == std::ffi::OsStr::new(filename)
+            && entry.file_type().map_err(|e| e.to_string())?.is_file()
+        {
+            exact = Some(entry.path());
+            break;
+        }
+    }
+    let exact = exact.ok_or_else(|| format!("missing exact AI source {}", source.display()))?;
+    let mut bytes = Vec::new();
+    const MAX: u64 = 16 * 1024 * 1024;
+    std::fs::File::open(&exact)
+        .map_err(|e| e.to_string())?
+        .take(MAX + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MAX {
+        return Err("AI source exceeds 16 MiB limit".into());
+    }
+    let text =
+        std::str::from_utf8(&bytes).map_err(|e| format!("AI source is not exact UTF-8: {e}"))?;
+    let mut index = AiIndex::default();
+    index
+        .add_text(kind, &source, text)
+        .map_err(|e| format!("AI source index failed: {e}"))?;
+    let mut world = RuntimeWorld::load(root, epoch)?;
+    apply_pulse_observations(&mut world, &observations, "observation")?;
+    let facts = AiGateFacts::from_world_country(&world, tag, &settings)
+        .map_err(|e| format!("AI fact query failed: {e:?}"))?;
+    let initial = query_selected_ai(&index, kind, id, &source, &facts, None)
+        .map_err(|e| format!("AI declaration query failed: {e:?}"))?;
+    // No focus catalog read when the selected definition has no literal focus rows.
+    let focus_catalog = if initial.focuses.iter().any(|row| row.id.is_some()) {
+        Some(Catalog::load(root)?)
+    } else {
+        None
+    };
+    let report = if let Some(catalog) = &focus_catalog {
+        query_selected_ai(&index, kind, id, &source, &facts, Some(catalog))
+            .map_err(|e| format!("AI declaration query failed: {e:?}"))?
+    } else {
+        initial
+    };
+    println!(
+        "Selected AI {:?} {} in {} [root {}]; country {tag}; history epoch {}.{}.{}.",
+        kind,
+        id,
+        report.definition.source.display(),
+        report.definition.root_index,
+        epoch.0,
+        epoch.1,
+        epoch.2
+    );
+    println!(
+        "Explicit caller observations: {}; historical_focus={:?}; game_rule count={}; original_tag={:?}. No launcher settings or original identity inferred.",
+        observations.len(),
+        settings.historical_focus,
+        settings.game_rules.len(),
+        facts.original_tag
+    );
+    println!(
+        "Declared gates: allowed={:?}; enable={:?}; abort={:?}; enable_reverse={:?}; candidate={:?}",
+        report.gates.allowed,
+        report.gates.enable,
+        report.gates.abort,
+        report.gates.enable_reverse,
+        report.candidate
+    );
+    const FOCUS_LIMIT: usize = 64;
+    println!(
+        "Written focus list: {:?}; rows: {}; shown: {}; omitted: {}",
+        report.focus_list,
+        report.focuses.len(),
+        report.focuses.len().min(FOCUS_LIMIT),
+        report.focuses.len().saturating_sub(FOCUS_LIMIT)
+    );
+    for row in report.focuses.iter().take(FOCUS_LIMIT) {
+        let label = row
+            .id
+            .map(|id| {
+                if id.len() > 128 {
+                    format!("{}... ({} bytes)", &id[..128], id.len())
+                } else {
+                    id.to_owned()
+                }
+            })
+            .unwrap_or_else(|| "<opaque>".into());
+        println!(
+            "Written member {} item {:?}: focus {label} completion={:?}; checks={:?}",
+            row.member_index, row.item_index, row.completion, row.checks
+        );
+    }
+    println!(
+        "Read-only represented written checks. No AI activation, selection, ranking, completion or dispatch; runtime variables/global observations not evaluated by this AI query."
+    );
+    Ok(())
+}
 fn event_number<T: std::str::FromStr>(arg: &std::ffi::OsStr, label: &str) -> Result<T, String> {
     let value = arg.to_str().ok_or_else(|| format!("invalid {label}"))?;
     if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
@@ -2602,6 +2794,19 @@ fn read_event_observations(
     path: &std::path::Path,
     selected_tag: &str,
 ) -> Result<Vec<PulseObservationRow>, String> {
+    read_country_observations(path, selected_tag, false).map(|(rows, _)| rows)
+}
+fn read_country_observations(
+    path: &std::path::Path,
+    selected_tag: &str,
+    ai: bool,
+) -> Result<
+    (
+        Vec<PulseObservationRow>,
+        hoi4_data_engine::ai_runtime::AiCallerSettings,
+    ),
+    String,
+> {
     use std::io::Read;
     let mut bytes = Vec::new();
     std::fs::File::open(path)
@@ -2610,13 +2815,20 @@ fn read_event_observations(
         .read_to_end(&mut bytes)
         .map_err(|e| format!("{}: {e}", path.display()))?;
     if bytes.len() as u64 > PULSE_PLAN_MAX_BYTES {
-        return Err("event observations exceed 1 MiB byte limit".into());
+        return Err(if ai {
+            "AI observations exceed 1 MiB byte limit"
+        } else {
+            "event observations exceed 1 MiB byte limit"
+        }
+        .into());
     }
     let source =
         std::str::from_utf8(&bytes).map_err(|e| format!("invalid UTF-8 observations: {e}"))?;
     let mut observations = Vec::<PulseObservationRow>::new();
     let mut seen = std::collections::BTreeMap::<(u8, String, String), usize>::new();
     let mut dlc_count = 0usize;
+    let mut directive_count = 0usize;
+    let mut settings = hoi4_data_engine::ai_runtime::AiCallerSettings::default();
     for (index, raw) in source.trim_start_matches('\u{feff}').lines().enumerate() {
         let line_number = index + 1;
         let line = raw.trim();
@@ -2624,11 +2836,61 @@ fn read_event_observations(
             continue;
         }
         let fail = |message: &str| format!("observation line {line_number}: {message}");
-        if observations.len() >= PULSE_PLAN_MAX_OBSERVATIONS {
+        if directive_count >= PULSE_PLAN_MAX_OBSERVATIONS {
             return Err(fail("observation count exceeds 4096"));
         }
+        directive_count += 1;
         let fields: Vec<_> = line.split_whitespace().collect();
-        let value=parse_pulse_observation(line, &fields).ok_or_else(||fail("only global_flag, country_flag, country_surrender, country_variable, country_idea, country_political_power, country_completed_focus or dlc directives are allowed"))?.map_err(|e|fail(&e))?;
+        if ai {
+            match fields.first().copied() {
+                Some("historical_focus") => {
+                    let value = match fields.as_slice() {
+                        ["historical_focus", "yes"] => true,
+                        ["historical_focus", "no"] => false,
+                        _ => return Err(fail("expected historical_focus yes or no")),
+                    };
+                    if let Some(old) = settings.historical_focus {
+                        return Err(fail(if old == value {
+                            "duplicate historical_focus"
+                        } else {
+                            "conflicting historical_focus"
+                        }));
+                    }
+                    settings.historical_focus = Some(value);
+                    continue;
+                }
+                Some("game_rule") => {
+                    let ["game_rule", name, option] = fields.as_slice() else {
+                        return Err(fail("expected game_rule RULE OPTION"));
+                    };
+                    let valid = |s: &str| {
+                        !s.is_empty()
+                            && s.len() <= 128
+                            && s.bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                    };
+                    if !valid(name) || !valid(option) {
+                        return Err(fail("expected literal game-rule name and option"));
+                    }
+                    if let Some(old) = settings.game_rules.get(*name) {
+                        return Err(fail(if old.as_str() == *option {
+                            "duplicate game_rule"
+                        } else {
+                            "conflicting game_rule"
+                        }));
+                    }
+                    if settings.game_rules.len() >= 128 {
+                        return Err(fail("game_rule observation count exceeds 128"));
+                    }
+                    settings
+                        .game_rules
+                        .insert((*name).to_owned(), (*option).to_owned());
+                    continue;
+                }
+                _ => (),
+            }
+        }
+        let value=parse_pulse_observation(line, &fields).ok_or_else(||fail("only global_flag, country_flag, country_surrender, country_variable, country_idea, country_political_power, country_completed_focus, country_original_tag or dlc directives are allowed"))?.map_err(|e|fail(&e))?;
         match &value {
             PulseObservation::CountryFlag { tag, .. }
             | PulseObservation::CountryVariable { tag, .. }
@@ -2636,6 +2898,7 @@ fn read_event_observations(
             | PulseObservation::CountryIdea { tag, .. }
             | PulseObservation::CountryPoliticalPower { tag, .. }
             | PulseObservation::CountryCompletedFocus { tag, .. }
+            | PulseObservation::CountryOriginalTag { tag, .. }
                 if tag != selected_tag =>
             {
                 return Err(fail(&format!(
@@ -2669,10 +2932,15 @@ fn read_event_observations(
             value,
         });
     }
-    if observations.is_empty() {
-        return Err("event observations file contains no observations".into());
+    if directive_count == 0 {
+        return Err(if ai {
+            "AI observations file contains no observations"
+        } else {
+            "event observations file contains no observations"
+        }
+        .into());
     }
-    Ok(observations)
+    Ok((observations, settings))
 }
 fn print_event_observation_outcomes(
     world: &hoi4_data_engine::runtime::RuntimeWorld,
@@ -2707,6 +2975,13 @@ fn print_event_observation_outcomes(
                     .country
                     .completed_focuses
                     .get(name))
+            ),
+            PulseObservation::CountryOriginalTag { tag, original_tag } => println!(
+                "Caller observation country_original_tag {tag}: supplied={original_tag}; resulting={:?}",
+                world
+                    .countries
+                    .get(tag)
+                    .and_then(|f| f.triggers.country.original_tag.as_deref())
             ),
             PulseObservation::Dlc { name, value } => {
                 let mut count = 0usize;

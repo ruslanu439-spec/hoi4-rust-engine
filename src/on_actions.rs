@@ -7,7 +7,7 @@ use crate::{
         Issue as EventIssue,
     },
     events::Catalog as EventCatalog,
-    focus_rules::FocusProgress,
+    focus_rules::{self, FocusCompletionError, FocusCompletionReceipt, FocusProgress},
     runtime::{RuntimeAction, RuntimeBatchError, RuntimeWorld},
     scheduler::{CivilCalendar, ClockLabel, DateLabel, GameHour, TimingError},
     script::{self, Entry, Value},
@@ -16,6 +16,10 @@ use crate::{
         ExpansionUsage, Invocation as ScriptedInvocation, OriginTree, ScriptedEffectCatalog,
     },
     scripted_triggers::{PredicatePrepareError, PreparedLimit, ScriptedTriggerCatalog},
+    tech_rules::{
+        ResearchCompletionConfirmation, ResearchCompletionError, ResearchCompletionReceipt,
+        TechnologyCatalog,
+    },
     triggers::{Scope, Truth},
 };
 use std::{
@@ -1581,6 +1585,386 @@ impl<'p, 'e> ScenarioRunner<'p, 'e> {
             }
         }
         Ok(ScenarioAdvance {
+            receipts,
+            complete: self.cursor == self.steps.len(),
+        })
+    }
+}
+
+/// Additive governance rows; the original pulse/event scenario API is unchanged.
+/// Dates/times are caller observations, not calculated completion schedules.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GovernanceStep {
+    Scenario(ScenarioStep),
+    Focus {
+        at: GameHour,
+        country: String,
+        id: String,
+        caller_confirmed: Truth,
+    },
+    Research {
+        at: GameHour,
+        country: String,
+        id: String,
+        confirmation: ResearchCompletionConfirmation,
+    },
+}
+impl GovernanceStep {
+    pub fn at(&self) -> GameHour {
+        match self {
+            Self::Scenario(step) => step.at(),
+            Self::Focus { at, .. } | Self::Research { at, .. } => *at,
+        }
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GovernanceBuildError {
+    TooManySteps,
+    Backwards {
+        index: usize,
+        prior: GameHour,
+        at: GameHour,
+    },
+    FocusUnconfirmed {
+        index: usize,
+        caller_confirmed: Truth,
+    },
+    ResearchUnconfirmed {
+        index: usize,
+        confirmation: ResearchCompletionConfirmation,
+    },
+    /// Original ScenarioRunner error; index, when available, is remapped to
+    /// the outer governance row rather than the filtered pulse/event list.
+    Scenario {
+        index: Option<usize>,
+        error: ScenarioBuildError,
+    },
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GovernanceReceipt {
+    Pulse {
+        index: usize,
+        receipt: PulseReceipt,
+    },
+    Event {
+        index: usize,
+        receipt: EventProjectionReceipt,
+    },
+    Focus {
+        index: usize,
+        receipt: FocusCompletionReceipt,
+    },
+    Research {
+        index: usize,
+        receipt: ResearchCompletionReceipt,
+    },
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GovernanceIssue {
+    Scenario(ScenarioIssue),
+    Focus(FocusCompletionError),
+    Research(ResearchCompletionError),
+    MissingCountry { country: String },
+    Calendar(TimingError),
+    ConflictingDateObservation,
+    UnexpectedScenarioPlan,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GovernanceFailure {
+    pub index: usize,
+    pub at: GameHour,
+    pub issue: GovernanceIssue,
+}
+#[derive(Debug, PartialEq, Eq)]
+pub struct GovernanceAdvance {
+    pub receipts: Vec<GovernanceReceipt>,
+    pub complete: bool,
+}
+#[derive(Debug, PartialEq, Eq)]
+pub enum GovernanceRunError {
+    ZeroBudget,
+    Halted {
+        failure: GovernanceFailure,
+        receipts: Vec<GovernanceReceipt>,
+    },
+}
+/// Finite caller-confirmed governance sequence layered over the existing
+/// exact pulse/event scenario. No research/focus simulation, automatic
+/// dispatch or inferred diplomacy. Failed rows never commit a prefix; earlier
+/// successful rows remain, and the first failure permanently stops this run.
+#[derive(Debug)]
+pub struct GovernanceScenarioRunner<'p, 'e, 't> {
+    inner: ScenarioRunner<'p, 'e>,
+    technology: &'t TechnologyCatalog,
+    steps: Vec<GovernanceStep>,
+    cursor: usize,
+    failure: Option<GovernanceFailure>,
+}
+impl<'p, 'e, 't> GovernanceScenarioRunner<'p, 'e, 't> {
+    pub fn new(
+        world: RuntimeWorld,
+        pulses: &'p PulseCatalog,
+        events: &'e EventCatalog,
+        technology: &'t TechnologyCatalog,
+        steps: Vec<GovernanceStep>,
+        calendar: Option<CivilCalendar>,
+    ) -> Result<Self, GovernanceBuildError> {
+        if steps.len() > MAX_SCENARIO_STEPS {
+            return Err(GovernanceBuildError::TooManySteps);
+        }
+        let mut prior = GameHour(0);
+        let mut scenario = Vec::new();
+        let mut row_indices = Vec::new();
+        for (index, step) in steps.iter().enumerate() {
+            let at = step.at();
+            if at < prior {
+                return Err(GovernanceBuildError::Backwards { index, prior, at });
+            }
+            prior = at;
+            match step {
+                GovernanceStep::Scenario(step) => {
+                    scenario.push(step.clone());
+                    row_indices.push(index);
+                }
+                GovernanceStep::Focus {
+                    caller_confirmed, ..
+                } if *caller_confirmed != Truth::True => {
+                    return Err(GovernanceBuildError::FocusUnconfirmed {
+                        index,
+                        caller_confirmed: *caller_confirmed,
+                    });
+                }
+                GovernanceStep::Research { confirmation, .. }
+                    if !confirmation.time_completed
+                        || !confirmation.slot_confirmed
+                        || !confirmation.tree_selection_confirmed =>
+                {
+                    return Err(GovernanceBuildError::ResearchUnconfirmed {
+                        index,
+                        confirmation: *confirmation,
+                    });
+                }
+                _ => {}
+            }
+        }
+        let inner =
+            ScenarioRunner::new(world, pulses, events, scenario, calendar).map_err(|error| {
+                let index = match &error {
+                    ScenarioBuildError::Backwards { index, .. }
+                    | ScenarioBuildError::Pulse { index, .. }
+                    | ScenarioBuildError::Event { index, .. }
+                    | ScenarioBuildError::WrongDue { index, .. } => {
+                        row_indices.get(*index).copied()
+                    }
+                    _ => None,
+                };
+                GovernanceBuildError::Scenario { index, error }
+            })?;
+        Ok(Self {
+            inner,
+            technology,
+            steps,
+            cursor: 0,
+            failure: None,
+        })
+    }
+    pub fn with_literal_scope_blocks(mut self) -> Self {
+        self.inner = self.inner.with_literal_scope_blocks();
+        self
+    }
+    pub fn prepare_scripted_effects(
+        &mut self,
+        scripted: &ScriptedEffectCatalog,
+        mapping: &BTreeMap<String, PathBuf>,
+        limits: ExpansionLimits,
+    ) -> Result<(), ScriptedPulsePrepareError> {
+        self.inner
+            .prepare_scripted_effects(scripted, mapping, limits)
+    }
+    pub fn prepare_scripted_effects_and_triggers(
+        &mut self,
+        scripted: &ScriptedEffectCatalog,
+        mapping: &BTreeMap<String, PathBuf>,
+        triggers: &ScriptedTriggerCatalog,
+        trigger_mapping: &BTreeMap<String, PathBuf>,
+        limits: ExpansionLimits,
+    ) -> Result<(), ScriptedPulsePrepareError> {
+        self.inner.prepare_scripted_effects_and_triggers(
+            scripted,
+            mapping,
+            triggers,
+            trigger_mapping,
+            limits,
+        )
+    }
+    pub fn world(&self) -> &RuntimeWorld {
+        self.inner.world()
+    }
+    pub fn into_world(self) -> RuntimeWorld {
+        self.inner.into_world()
+    }
+    pub fn now(&self) -> GameHour {
+        self.inner.now()
+    }
+    pub fn completed_steps(&self) -> usize {
+        self.cursor
+    }
+    pub fn next_step(&self) -> Option<&GovernanceStep> {
+        self.steps.get(self.cursor)
+    }
+    pub fn failure(&self) -> Option<&GovernanceFailure> {
+        self.failure.as_ref()
+    }
+
+    fn row_date(
+        runner: &PulseRunner<'_>,
+        at: GameHour,
+    ) -> Result<Option<DateLabel>, GovernanceIssue> {
+        if at < runner.now() || runner.next_due_at().is_some_and(|due| due < at) {
+            return Err(GovernanceIssue::UnexpectedScenarioPlan);
+        }
+        runner
+            .calendar
+            .as_ref()
+            .map(|calendar| ClockLabel::from_hour(at, calendar).map(|clock| clock.date))
+            .transpose()
+            .map_err(GovernanceIssue::Calendar)
+    }
+    fn focus_row(
+        inner: &mut ScenarioRunner<'p, 'e>,
+        index: usize,
+        at: GameHour,
+        country: &str,
+        id: &str,
+        caller_confirmed: Truth,
+    ) -> Result<GovernanceReceipt, GovernanceIssue> {
+        let date = Self::row_date(&inner.runner, at)?;
+        let receipt = focus_rules::project_confirmed_world_focus_completion_at_date(
+            inner.events,
+            country,
+            id,
+            caller_confirmed,
+            &mut inner.runner.world,
+            date,
+        )
+        .map_err(GovernanceIssue::Focus)?;
+        inner.runner.now = at;
+        inner.runner.started = true;
+        Ok(GovernanceReceipt::Focus { index, receipt })
+    }
+    fn research_row(
+        inner: &mut ScenarioRunner<'p, 'e>,
+        technology: &TechnologyCatalog,
+        index: usize,
+        at: GameHour,
+        country: &str,
+        id: &str,
+        confirmation: ResearchCompletionConfirmation,
+    ) -> Result<GovernanceReceipt, GovernanceIssue> {
+        let date = Self::row_date(&inner.runner, at)?;
+        let runtime = inner
+            .runner
+            .world
+            .countries
+            .get_mut(country)
+            .ok_or_else(|| GovernanceIssue::MissingCountry {
+                country: country.into(),
+            })?;
+        let mut draft = runtime.triggers.clone();
+        if let Some(date) = date {
+            if draft.observed_date.is_some() {
+                return Err(GovernanceIssue::ConflictingDateObservation);
+            }
+            draft.observed_date = Some(date);
+        }
+        let receipt = technology
+            .complete_observed_research(country, id, &mut draft, confirmation)
+            .map_err(GovernanceIssue::Research)?;
+        if date.is_some() {
+            draft.observed_date = None;
+        }
+        runtime.triggers = draft;
+        inner.runner.now = at;
+        inner.runner.started = true;
+        Ok(GovernanceReceipt::Research { index, receipt })
+    }
+    pub fn advance_budgeted(
+        &mut self,
+        max_steps: usize,
+    ) -> Result<GovernanceAdvance, GovernanceRunError> {
+        if let Some(failure) = &self.failure {
+            return Err(GovernanceRunError::Halted {
+                failure: failure.clone(),
+                receipts: Vec::new(),
+            });
+        }
+        if max_steps == 0 {
+            return Err(GovernanceRunError::ZeroBudget);
+        }
+        let mut receipts = Vec::new();
+        while receipts.len() < max_steps {
+            let Some(step) = self.steps.get(self.cursor) else {
+                break;
+            };
+            let index = self.cursor;
+            let at = step.at();
+            let outcome = match step {
+                GovernanceStep::Scenario(step) => {
+                    if self.inner.next_step() != Some(step) {
+                        Err(GovernanceIssue::UnexpectedScenarioPlan)
+                    } else {
+                        match self.inner.advance_budgeted(1) {
+                            Ok(mut batch) if batch.receipts.len() == 1 => {
+                                match batch.receipts.pop().unwrap() {
+                                    ScenarioReceipt::Pulse { receipt, .. } => {
+                                        Ok(GovernanceReceipt::Pulse { index, receipt })
+                                    }
+                                    ScenarioReceipt::Event { receipt, .. } => {
+                                        Ok(GovernanceReceipt::Event { index, receipt })
+                                    }
+                                }
+                            }
+                            Err(ScenarioRunError::Halted { failure, .. }) => {
+                                Err(GovernanceIssue::Scenario(failure.issue))
+                            }
+                            _ => Err(GovernanceIssue::UnexpectedScenarioPlan),
+                        }
+                    }
+                }
+                GovernanceStep::Focus {
+                    country,
+                    id,
+                    caller_confirmed,
+                    ..
+                } => Self::focus_row(&mut self.inner, index, at, country, id, *caller_confirmed),
+                GovernanceStep::Research {
+                    country,
+                    id,
+                    confirmation,
+                    ..
+                } => Self::research_row(
+                    &mut self.inner,
+                    self.technology,
+                    index,
+                    at,
+                    country,
+                    id,
+                    *confirmation,
+                ),
+            };
+            match outcome {
+                Ok(receipt) => {
+                    receipts.push(receipt);
+                    self.cursor += 1;
+                }
+                Err(issue) => {
+                    let failure = GovernanceFailure { index, at, issue };
+                    self.failure = Some(failure.clone());
+                    return Err(GovernanceRunError::Halted { failure, receipts });
+                }
+            }
+        }
+        Ok(GovernanceAdvance {
             receipts,
             complete: self.cursor == self.steps.len(),
         })

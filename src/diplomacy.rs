@@ -681,68 +681,120 @@ impl ObservedRelationKind {
     }
 }
 
-fn literal_relation(d: &Declaration) -> Option<(ObservedRelationKind, &str, &str, bool)> {
-    use ObservedRelationKind::*;
-    if d.resolution != Resolution::Explicit || d.operator != "=" {
-        return None;
-    }
-    let actor = d.origin.actor.as_deref()?;
-    let target = d.target.as_deref()?;
-    if !literal_tag_format(actor) || !literal_tag_format(target) {
-        return None;
-    }
-    let (kind, active) = match d.command.as_str() {
-        "give_guarantee" | "give_military_access" => {
-            if atom(&d.raw) != Some(target) || d.parameter.is_some() || d.active.is_some() {
-                return None;
-            }
-            (
-                if d.command == "give_guarantee" {
-                    Guarantee
-                } else {
-                    MilitaryAccessTo
-                },
-                true,
-            )
+/// Exact direct relation syntax shared by the sealed history declaration
+/// checker and explicitly caller-selected isolated runtime transitions.
+struct DecodedRelation<'a> {
+    kind: ObservedRelationKind,
+    target: &'a str,
+    parameter: Option<&'a str>,
+    explicit_active: Option<bool>,
+    active: bool,
+}
+
+impl<'a> DecodedRelation<'a> {
+    fn canonical(&self, actor: &'a str) -> (&'a str, &'a str) {
+        // A grant gives access TO the target; the recipient's canonical
+        // trigger map answers whether it has access to the grantor.
+        if self.kind == ObservedRelationKind::MilitaryAccessTo {
+            (self.target, actor)
+        } else {
+            (actor, self.target)
         }
+    }
+}
+
+fn decode_relation<'a>(
+    command: &str,
+    operator: &str,
+    raw: &'a Value,
+) -> Option<DecodedRelation<'a>> {
+    use ObservedRelationKind::*;
+    if operator != "=" {
+        return None;
+    }
+    let decoded = match command {
+        "give_guarantee" | "give_military_access" => DecodedRelation {
+            kind: if command == "give_guarantee" {
+                Guarantee
+            } else {
+                MilitaryAccessTo
+            },
+            target: atom(raw)?,
+            parameter: None,
+            explicit_active: None,
+            active: true,
+        },
         "diplomatic_relation" => {
-            let b = fields(&d.raw, &["country", "relation", "active"])?;
-            if atom(b.get("country")?) != Some(target) {
-                return None;
-            }
+            let b = fields(raw, &["country", "relation", "active"])?;
+            let target = atom(b.get("country")?)?;
             let relation = atom(b.get("relation")?)?;
-            if d.parameter.as_deref() != Some(relation) {
-                return None;
-            }
             let active = match atom(b.get("active")?)? {
                 "yes" => true,
                 "no" => false,
                 _ => return None,
             };
-            if d.active != Some(active) {
-                return None;
-            }
-            (
-                match relation {
+            DecodedRelation {
+                kind: match relation {
                     "guarantee" => Guarantee,
                     "military_access" => MilitaryAccessTo,
                     "non_aggression_pact" => NonAggressionPact,
                     _ => return None,
                 },
+                target,
+                parameter: Some(relation),
+                explicit_active: Some(active),
                 active,
-            )
+            }
         }
         _ => return None,
     };
-    // give_military_access grants TO the target; has_military_access_to
-    // queries the recipient's access to the grantor. Original script uses
-    // the same tooltip grant and diplomatic_relation military_access form.
-    let (country, other) = if kind == MilitaryAccessTo {
-        (target, actor)
-    } else {
-        (actor, target)
-    };
-    Some((kind, country, other, active))
+    literal_tag_format(decoded.target).then_some(decoded)
+}
+
+fn literal_relation(d: &Declaration) -> Option<(ObservedRelationKind, &str, &str, bool)> {
+    if d.resolution != Resolution::Explicit {
+        return None;
+    }
+    let actor = d.origin.actor.as_deref()?;
+    if !literal_tag_format(actor) {
+        return None;
+    }
+    let decoded = decode_relation(&d.command, &d.operator, &d.raw)?;
+    if d.target.as_deref() != Some(decoded.target)
+        || d.parameter.as_deref() != decoded.parameter
+        || d.active != decoded.explicit_active
+    {
+        return None;
+    }
+    let (country, other) = decoded.canonical(actor);
+    Some((decoded.kind, country, other, decoded.active))
+}
+
+type RelationKey = (String, ObservedRelationKind, String);
+fn known_country(world: &crate::runtime::RuntimeWorld, tag: &str) -> bool {
+    literal_tag_format(tag)
+        && world.countries.get(tag).is_some_and(|f| {
+            f.triggers.scope == crate::triggers::Scope::Country
+                && f.triggers.country.tag.as_deref() == Some(tag)
+        })
+}
+fn commit_relation_writes(
+    world: &mut crate::runtime::RuntimeWorld,
+    writes: BTreeMap<RelationKey, bool>,
+) {
+    // All identities and values were validated while the exclusive world
+    // reference was held; only the selected canonical map entries change.
+    for ((country, kind, other), active) in writes {
+        kind.map_mut(
+            &mut world
+                .countries
+                .get_mut(&country)
+                .expect("validated country")
+                .triggers
+                .country,
+        )
+        .insert(other, active);
+    }
 }
 
 impl DiplomacyDataset {
@@ -757,9 +809,8 @@ impl DiplomacyDataset {
         selected: &[Source],
     ) -> Result<Vec<SelectedRelationReceipt>, SelectedRelationError> {
         use SelectedRelationError::*;
-        type Key = (String, ObservedRelationKind, String);
         let mut seen = BTreeSet::new();
-        let mut writes = BTreeMap::<Key, bool>::new();
+        let mut writes = BTreeMap::<RelationKey, bool>::new();
         let mut receipts = Vec::with_capacity(selected.len());
         for origin in selected {
             let identity = (&origin.path, &origin.entry_path);
@@ -803,10 +854,7 @@ impl DiplomacyDataset {
                 });
             }
             for tag in [country, other] {
-                if !world.countries.get(tag).is_some_and(|f| {
-                    f.triggers.scope == crate::triggers::Scope::Country
-                        && f.triggers.country.tag.as_deref() == Some(tag)
-                }) {
+                if !known_country(world, tag) {
                     return Err(MissingOrInvalidCountry {
                         country: tag.into(),
                     });
@@ -850,17 +898,7 @@ impl DiplomacyDataset {
         }
         // Only touched canonical map entries, after validating the entire
         // selection. There is no fallible logical work after this point.
-        for ((country, kind, other), active) in writes {
-            kind.map_mut(
-                &mut world
-                    .countries
-                    .get_mut(&country)
-                    .expect("validated country")
-                    .triggers
-                    .country,
-            )
-            .insert(other, active);
-        }
+        commit_relation_writes(world, writes);
         Ok(receipts)
     }
 }
@@ -896,5 +934,133 @@ fn copy_declaration(d: &Declaration) -> Declaration {
         parameter: d.parameter.clone(),
         active: d.active,
         raw: copy_value(&d.raw),
+    }
+}
+
+/// An isolated, explicitly selected relation transition. Unlike a source
+/// observation, this can change a previous explicit fact. No action is
+/// executed on a game instance and no other game side effect is modeled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiteralDiplomaticReceipt {
+    pub action_index: usize,
+    pub entry_index: usize,
+    pub kind: ObservedRelationKind,
+    pub country: String,
+    pub other: String,
+    pub previous: Option<bool>,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiteralDiplomaticError {
+    pub action_index: usize,
+    /// None denotes invalid caller-supplied action scope.
+    pub entry_index: Option<usize>,
+    pub reason: LiteralDiplomaticErrorReason,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LiteralDiplomaticErrorReason {
+    MissingOrInvalidScope,
+    InvalidOrUnsupportedAssignment,
+    MissingOrInvalidTarget { tag: String },
+    SelfRelation,
+    ContradictorySelection { prior: bool, selected: bool },
+    MissingReciprocalPact,
+}
+
+impl crate::runtime::RuntimeWorld {
+    /// Project only already-eligible direct country-scoped literal relation
+    /// actions. The caller, not this API, selects the source block and scope.
+    /// Supported grant and cancel shapes are documented in the installed
+    /// game effect docs. No conditions, dynamic/nested scopes, war, factions,
+    /// or access geography are inferred. NAP requires matching reciprocal
+    /// explicit actions in this batch; even a known existing counterpart
+    /// does not imply a new reciprocal transition. Contradictory operations
+    /// within a batch are rejected rather than assuming game order semantics.
+    pub fn project_literal_diplomatic_relations(
+        &mut self,
+        actions: &[crate::runtime::RuntimeAction<'_>],
+    ) -> Result<Vec<LiteralDiplomaticReceipt>, LiteralDiplomaticError> {
+        use crate::runtime::RuntimeAction;
+        use LiteralDiplomaticErrorReason::*;
+        let mut writes = BTreeMap::<RelationKey, bool>::new();
+        let mut receipts = Vec::new();
+        for (action_index, action) in actions.iter().enumerate() {
+            let RuntimeAction::Country(actor, body) = *action else {
+                return Err(LiteralDiplomaticError {
+                    action_index,
+                    entry_index: None,
+                    reason: MissingOrInvalidScope,
+                });
+            };
+            if !known_country(self, actor) {
+                return Err(LiteralDiplomaticError {
+                    action_index,
+                    entry_index: None,
+                    reason: MissingOrInvalidScope,
+                });
+            }
+            for (entry_index, entry) in body.iter().enumerate() {
+                let error = |reason| LiteralDiplomaticError {
+                    action_index,
+                    entry_index: Some(entry_index),
+                    reason,
+                };
+                let Entry::Assign { key, op, value } = entry else {
+                    return Err(error(InvalidOrUnsupportedAssignment));
+                };
+                let decoded = decode_relation(key, op, value)
+                    .ok_or_else(|| error(InvalidOrUnsupportedAssignment))?;
+                if !known_country(self, decoded.target) {
+                    return Err(error(MissingOrInvalidTarget {
+                        tag: decoded.target.into(),
+                    }));
+                }
+                if actor == decoded.target {
+                    return Err(error(SelfRelation));
+                }
+                let (country, other) = decoded.canonical(actor);
+                let kind = decoded.kind;
+                let active = decoded.active;
+                let key = (country.into(), kind, other.into());
+                if let Some(prior) = writes.get(&key).copied() {
+                    if prior != active {
+                        return Err(error(ContradictorySelection {
+                            prior,
+                            selected: active,
+                        }));
+                    }
+                }
+                let previous = kind
+                    .map(&self.countries[country].triggers.country)
+                    .get(other)
+                    .copied();
+                writes.insert(key, active);
+                receipts.push(LiteralDiplomaticReceipt {
+                    action_index,
+                    entry_index,
+                    kind,
+                    country: country.into(),
+                    other: other.into(),
+                    previous,
+                    active,
+                });
+            }
+        }
+        for receipt in &receipts {
+            if receipt.kind == ObservedRelationKind::NonAggressionPact
+                && writes.get(&(receipt.other.clone(), receipt.kind, receipt.country.clone()))
+                    != Some(&receipt.active)
+            {
+                return Err(LiteralDiplomaticError {
+                    action_index: receipt.action_index,
+                    entry_index: Some(receipt.entry_index),
+                    reason: MissingReciprocalPact,
+                });
+            }
+        }
+        commit_relation_writes(self, writes);
+        Ok(receipts)
     }
 }
