@@ -4,7 +4,7 @@
 //! single active order of battle (set_oob/set_air_oob/set_naval_oob select them in game).
 use crate::script::{Entry, Value, parse};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
 };
@@ -687,5 +687,377 @@ impl UnitFile {
             }
         }
         Some(found.unwrap_or(DeclarationAtom::Missing))
+    }
+}
+
+/// Source of a caller-selected placement projection, never evidence of
+/// country ownership or of an actually spawned or controlled game unit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlacementSource<'a> {
+    pub selected_country_tag: &'a str,
+    pub command: OobCommand,
+    pub oob_key: &'a str,
+    pub file_path: &'a Path,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlacementFieldIssue {
+    Missing,
+    Ambiguous,
+    NonLiteral,
+    InvalidLiteral,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlacementIssue {
+    ConditionalDivision,
+    InvalidSourcePath,
+    DuplicateSourcePath,
+    Location(PlacementFieldIssue),
+    UnknownProvince(u32),
+    Template(PlacementFieldIssue),
+    UnknownNamedTemplate(String),
+    AmbiguousNamedTemplate {
+        name: String,
+        candidates: usize,
+    },
+    /// A same-name declaration is conditional, colonial, malformed or not a
+    /// uniquely verified direct root definition in this exact source file.
+    UnverifiedNamedTemplate(String),
+}
+
+/// This source record's literal location and same-file template reference are
+/// resolved. Unmodeled fields (including experience/equipment factors) stay in
+/// the raw AST, not inferred unit strength, ownership, identity or game state.
+#[derive(Debug, Clone, Copy)]
+pub struct DivisionPlacement<'a> {
+    source: PlacementSource<'a>,
+    declaration: &'a Declaration,
+    template: &'a Declaration,
+    province: u32,
+}
+
+impl<'a> DivisionPlacement<'a> {
+    pub fn source(&self) -> PlacementSource<'a> {
+        self.source
+    }
+    pub fn declaration(&self) -> &'a Declaration {
+        self.declaration
+    }
+    pub fn template(&self) -> &'a Declaration {
+        self.template
+    }
+    pub fn province(&self) -> u32 {
+        self.province
+    }
+
+    /// Bind a caller-selected static route to this literal starting province.
+    /// The existing graph validates all edges and explicit durations before
+    /// advancement. This does not change the declared placement or implement
+    /// passability, occupancy, ownership, speed, AI, combat or game movement.
+    pub fn project_movement(
+        &self,
+        graph: &crate::navigation::NavigationGraph,
+        layer: crate::navigation::PathLayer,
+        route: &[u32],
+        travel_hours: &[u64],
+        start_hour: u64,
+    ) -> Result<DivisionPlacementMovement<'a>, PlacementMovementError> {
+        if let Some(&actual) = route.first()
+            && actual != self.province
+        {
+            return Err(PlacementMovementError::WrongStart {
+                expected: self.province,
+                actual,
+            });
+        }
+        let projection = graph
+            .project_movement(layer, route, travel_hours, start_hour)
+            .map_err(PlacementMovementError::Navigation)?;
+        Ok(DivisionPlacementMovement {
+            placement: *self,
+            projection,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlacementMovementError {
+    WrongStart { expected: u32, actual: u32 },
+    Navigation(crate::navigation::MovementError),
+}
+
+/// Binds the original source declaration to an independent caller-planned
+/// static movement projection. It cannot change the original OOB record.
+#[derive(Debug)]
+pub struct DivisionPlacementMovement<'a> {
+    placement: DivisionPlacement<'a>,
+    projection: crate::navigation::MovementProjection,
+}
+impl<'a> DivisionPlacementMovement<'a> {
+    pub fn placement(&self) -> &DivisionPlacement<'a> {
+        &self.placement
+    }
+    pub fn projection(&self) -> &crate::navigation::MovementProjection {
+        &self.projection
+    }
+    pub fn advance_budgeted(
+        &mut self,
+        horizon: u64,
+        max_arrivals: usize,
+    ) -> Result<crate::navigation::MovementBatch, crate::navigation::MovementError> {
+        self.projection.advance_budgeted(horizon, max_arrivals)
+    }
+}
+
+#[derive(Debug)]
+pub struct UnresolvedDivisionPlacement<'a> {
+    pub declaration: &'a Declaration,
+    /// First blocking issue, in deterministic validation order.
+    pub issue: PlacementIssue,
+}
+
+/// Read-only, one-source index. Repeated distinct raw paths are never merged
+/// into a guessed identity; multiple placements can share the same province.
+/// Missing or unresolved records do not imply an empty active OOB.
+#[derive(Debug)]
+pub struct DivisionPlacementIndex<'a> {
+    source: PlacementSource<'a>,
+    placements: Vec<DivisionPlacement<'a>>,
+    unresolved: Vec<UnresolvedDivisionPlacement<'a>>,
+    by_province: BTreeMap<u32, Vec<usize>>,
+}
+impl<'a> DivisionPlacementIndex<'a> {
+    pub fn source(&self) -> PlacementSource<'a> {
+        self.source
+    }
+    pub fn placements(&self) -> &[DivisionPlacement<'a>] {
+        &self.placements
+    }
+    pub fn unresolved(&self) -> &[UnresolvedDivisionPlacement<'a>] {
+        &self.unresolved
+    }
+    pub fn at_province(&self, province: u32) -> impl Iterator<Item = &DivisionPlacement<'a>> {
+        self.by_province
+            .get(&province)
+            .into_iter()
+            .flatten()
+            .map(|&i| &self.placements[i])
+    }
+}
+
+// A strict literal field observer for placements. A bare reference to a field
+// also counts as malformed, so an otherwise valid assignment plus a repeated
+// bare field cannot silently become a verified observation.
+fn placement_atom<'a>(entries: &'a [Entry], field: &str) -> Result<&'a str, PlacementFieldIssue> {
+    let mut seen = None;
+    for entry in entries {
+        let value = match entry {
+            Entry::Assign { key, op, value } if key == field => match value {
+                Value::Atom(atom) if op == "=" => Ok(atom.as_str()),
+                _ => Err(PlacementFieldIssue::NonLiteral),
+            },
+            Entry::Bare(Value::Atom(key) | Value::Tagged(key, _)) if key == field => {
+                Err(PlacementFieldIssue::NonLiteral)
+            }
+            _ => continue,
+        };
+        if seen.is_some() {
+            return Err(PlacementFieldIssue::Ambiguous);
+        }
+        seen = Some(value);
+    }
+    seen.unwrap_or(Err(PlacementFieldIssue::Missing))
+}
+
+fn placement_template_name(name: &str) -> bool {
+    !name.trim().is_empty() && !name.chars().any(char::is_control)
+}
+
+fn direct_division_body<'a>(file: &'a UnitFile, d: &Declaration) -> Option<&'a [Entry]> {
+    let [root, member] = d.path.as_slice() else {
+        return None;
+    };
+    let ("units", units) = assignment_block(file.raw.get(*root)?)? else {
+        return None;
+    };
+    let ("division", body) = assignment_block(units.get(*member)?)? else {
+        return None;
+    };
+    // UnitFile's public metadata can be modified by a caller. Re-check the
+    // exact indexed declaration against its original raw source path.
+    let actual = declaration(
+        DeclarationKind::Division,
+        "division",
+        body,
+        &d.path,
+        false,
+        None,
+    );
+    (&actual == d).then_some(body)
+}
+
+impl<'a> OobProjection<'a> {
+    /// Resolve direct, unconditional division placements against caller-supplied
+    /// known province IDs (for installed data, WorldMap::provinces.keys()).
+    /// A template must be a unique literal name in this same OOB file, with a
+    /// verified unconditional direct-root definition; no merging files,
+    /// colonial scope, conditional definitions or game template lookup guessed.
+    /// Conditional divisions and missing/ambiguous fields remain unresolved.
+    pub fn project_division_placements(
+        &self,
+        known_province_ids: impl IntoIterator<Item = u32>,
+    ) -> DivisionPlacementIndex<'a> {
+        let known: BTreeSet<_> = known_province_ids.into_iter().collect();
+        let source = PlacementSource {
+            selected_country_tag: self.country_tag,
+            command: self.command,
+            oob_key: self.key,
+            file_path: &self.file.source,
+        };
+        let mut index = DivisionPlacementIndex {
+            source,
+            placements: Vec::new(),
+            unresolved: Vec::new(),
+            by_province: BTreeMap::new(),
+        };
+
+        // Index all literal candidate names, even in unresolved conditional or
+        // malformed declarations. A same-name candidate blocks unique direct
+        // resolution rather than allowing a possibly shadowed source through.
+        let mut templates = BTreeMap::<&str, Vec<(&Declaration, bool)>>::new();
+        for template in self
+            .explicit_records(DeclarationKind::DivisionTemplate)
+            .iter()
+            .chain(self.conditional_records(DeclarationKind::DivisionTemplate))
+            .copied()
+        {
+            let body = self
+                .file
+                .entry_at(&template.path)
+                .and_then(assignment_block)
+                .filter(|(key, _)| *key == "division_template")
+                .map(|(_, body)| body);
+            let mut names = BTreeSet::new();
+            if let Some(body) = body {
+                for entry in body {
+                    if let Entry::Assign {
+                        key,
+                        value: Value::Atom(name),
+                        ..
+                    } = entry
+                        && key == "name"
+                        && placement_template_name(name)
+                    {
+                        names.insert(name.as_str());
+                    }
+                }
+            } else if let Some(name) = template
+                .name
+                .as_deref()
+                .filter(|name| placement_template_name(name))
+            {
+                names.insert(name);
+            }
+            let verified_name = body.and_then(|body| placement_atom(body, "name").ok());
+            let consistent_source = body.is_some_and(|body| {
+                declaration(
+                    DeclarationKind::DivisionTemplate,
+                    "division_template",
+                    body,
+                    &template.path,
+                    false,
+                    None,
+                ) == *template
+            });
+            for name in names {
+                let verified = !template.conditional
+                    && template.path.len() == 1
+                    && consistent_source
+                    && verified_name == Some(name);
+                templates
+                    .entry(name)
+                    .or_default()
+                    .push((template, verified));
+            }
+        }
+
+        let mut divisions: Vec<_> = self
+            .explicit_records(DeclarationKind::Division)
+            .iter()
+            .chain(self.conditional_records(DeclarationKind::Division))
+            .copied()
+            .collect();
+        divisions.sort_by(|a, b| a.path.cmp(&b.path));
+        let mut path_counts = BTreeMap::<&[usize], usize>::new();
+        for division in &divisions {
+            *path_counts.entry(division.path.as_slice()).or_default() += 1;
+        }
+        for division in divisions {
+            let resolved = (|| {
+                if path_counts[division.path.as_slice()] != 1 {
+                    return Err(PlacementIssue::DuplicateSourcePath);
+                }
+                if division.conditional {
+                    return Err(PlacementIssue::ConditionalDivision);
+                }
+                let body = direct_division_body(self.file, division)
+                    .ok_or(PlacementIssue::InvalidSourcePath)?;
+                let location =
+                    placement_atom(body, "location").map_err(PlacementIssue::Location)?;
+                let province = location
+                    .bytes()
+                    .all(|b| b.is_ascii_digit())
+                    .then(|| location.parse::<u32>().ok())
+                    .flatten()
+                    .filter(|&id| id > 0)
+                    .ok_or(PlacementIssue::Location(
+                        PlacementFieldIssue::InvalidLiteral,
+                    ))?;
+                if !known.contains(&province) {
+                    return Err(PlacementIssue::UnknownProvince(province));
+                }
+                let name =
+                    placement_atom(body, "division_template").map_err(PlacementIssue::Template)?;
+                if !placement_template_name(name) {
+                    return Err(PlacementIssue::Template(
+                        PlacementFieldIssue::InvalidLiteral,
+                    ));
+                }
+                let candidates = templates
+                    .get(name)
+                    .ok_or_else(|| PlacementIssue::UnknownNamedTemplate(name.into()))?;
+                let [(template, verified)] = candidates.as_slice() else {
+                    return Err(PlacementIssue::AmbiguousNamedTemplate {
+                        name: name.into(),
+                        candidates: candidates.len(),
+                    });
+                };
+                if !verified {
+                    return Err(PlacementIssue::UnverifiedNamedTemplate(name.into()));
+                }
+                Ok(DivisionPlacement {
+                    source,
+                    declaration: division,
+                    template,
+                    province,
+                })
+            })();
+            match resolved {
+                Ok(placement) => {
+                    index
+                        .by_province
+                        .entry(placement.province)
+                        .or_default()
+                        .push(index.placements.len());
+                    index.placements.push(placement);
+                }
+                Err(issue) => index.unresolved.push(UnresolvedDivisionPlacement {
+                    declaration: division,
+                    issue,
+                }),
+            }
+        }
+        index
     }
 }

@@ -266,17 +266,28 @@ pub fn read_country_snapshot_with_future_prefix(
     text: &str,
     date: Date,
 ) -> Result<CountrySnapshot, String> {
+    let (tree, diagnostic) = parse_country_history_with_future_prefix(text, date)?;
+    let mut snapshot = snapshot_from_tree(&tree, date);
+    if let Some(diagnostic) = diagnostic {
+        defer(&mut snapshot, INCOMPLETE_FUTURE_SUFFIX);
+        snapshot.deferred_future_suffix = Some(diagnostic);
+    }
+    Ok(snapshot)
+}
+
+/// Shared strict country-history tree loader. Consumers receive only the
+/// complete original tree or a proven untouched prefix plus the explicit
+/// omission diagnostic. Non-history scripts must not use this policy.
+pub(crate) fn parse_country_history_with_future_prefix(
+    text: &str,
+    date: Date,
+) -> Result<(Vec<Entry>, Option<DeferredFutureSuffix>), String> {
     match parse(text) {
-        Ok(tree) => Ok(snapshot_from_tree(&tree, date)),
-        Err(error) => {
-            let Some((prefix, diagnostic)) = prove_future_suffix(text, date, &error) else {
-                return Err(error);
-            };
-            let mut snapshot = snapshot_from_tree(&prefix, date);
-            defer(&mut snapshot, INCOMPLETE_FUTURE_SUFFIX);
-            snapshot.deferred_future_suffix = Some(diagnostic);
-            Ok(snapshot)
-        }
+        Ok(tree) => Ok((tree, None)),
+        Err(error) => match prove_future_suffix(text, date, &error) {
+            Some((prefix, diagnostic)) => Ok((prefix, Some(diagnostic))),
+            None => Err(error),
+        },
     }
 }
 

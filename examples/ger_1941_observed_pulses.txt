@@ -1,0 +1,8 @@
+# Deliberately synthetic caller observations for one exact installed stock rule.
+# Not a loaded 1941 campaign, actual surrender progress, or original calendar proof.
+country_surrender GER 0.31
+country_flag GER achievement_steiner_reached_surrender no
+# Each explicit one-shot gives a separate receipt: zero, one, zero effects.
+3 GER 0 0 0
+3 GER 24 0 24
+3 GER 48 0 48

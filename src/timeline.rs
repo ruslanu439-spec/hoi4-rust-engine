@@ -1,6 +1,6 @@
 //! Deterministic, in-memory scenario runner. Each explicitly scheduled action commits atomically.
 use crate::{
-    effects::{RuntimeFacts, execute_with_global_flags},
+    effects::{RuntimeFacts, execute_with_global_flag_draft},
     runtime::{RuntimeAction, RuntimeWorld},
     scheduler::{EventQueue, GameHour},
     script::{Entry, parse},
@@ -262,7 +262,13 @@ impl Timeline {
             }
             .expect("validated, immutable roster");
             let mut draft = facts.clone();
-            let report = execute_with_global_flags(body, &mut draft, &self.world.global_flags);
+            let mut staged_globals = std::collections::BTreeMap::new();
+            let report = execute_with_global_flag_draft(
+                body,
+                &mut draft,
+                &self.world.global_flags,
+                &mut staged_globals,
+            );
             if let Some(halt) = report.halt {
                 let error = format!(
                     "hour {}, line {line}, {target:?}: {:?} at {:?}; action rolled back",
@@ -291,6 +297,7 @@ impl Timeline {
                 return Err(error);
             }
             *facts = draft;
+            self.world.global_flags.extend(staged_globals);
             log.push(receipt);
         }
         let reached_end = self.queue.next_due_at().is_none_or(|due| due > end);

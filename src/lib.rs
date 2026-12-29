@@ -761,3 +761,5 @@ pub mod timeline;
 pub mod mod_overlay;
 
 pub mod on_actions;
+
+pub mod scripted_effects;

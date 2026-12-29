@@ -244,7 +244,7 @@ impl PulseCatalog {
         scope: &PulseScope,
         facts: &RuntimeFacts,
     ) -> Result<Preview, PreviewError> {
-        self.preview_with_observations(declaration, scope, facts, None, None)
+        self.preview_with_observations(declaration, scope, facts, None, None, None)
     }
 
     /// Preview with explicit immutable world-global observations; the returned
@@ -256,7 +256,7 @@ impl PulseCatalog {
         facts: &RuntimeFacts,
         global_flags: &BTreeMap<String, bool>,
     ) -> Result<Preview, PreviewError> {
-        self.preview_with_observations(declaration, scope, facts, None, Some(global_flags))
+        self.preview_with_observations(declaration, scope, facts, None, Some(global_flags), None)
     }
 
     /// A caller-selected calendar supplies a date only within this cloned
@@ -268,6 +268,7 @@ impl PulseCatalog {
         facts: &RuntimeFacts,
         occurrence_date: Option<DateLabel>,
         global_flags: Option<&BTreeMap<String, bool>>,
+        mut staged_globals: Option<&mut BTreeMap<String, bool>>,
     ) -> Result<Preview, PreviewError> {
         let d = self
             .checked_declaration(declaration, scope)
@@ -285,9 +286,14 @@ impl PulseCatalog {
             let body = self
                 .effect_entries(declaration, effect)
                 .ok_or(PreviewError::Plan(PlanError::UnverifiedShape))?;
-            let report = match global_flags {
-                Some(flags) => effects::execute_with_global_flags(body, &mut projected, flags),
-                None => effects::execute(body, &mut projected),
+            let report = match (global_flags, staged_globals.as_deref_mut()) {
+                (Some(flags), Some(staged)) => {
+                    effects::execute_with_global_flag_draft(body, &mut projected, flags, staged)
+                }
+                (Some(flags), None) => {
+                    effects::execute_with_global_flags(body, &mut projected, flags)
+                }
+                (None, _) => effects::execute(body, &mut projected),
             };
             if let Some(halt) = report.halt {
                 return Err(PreviewError::Halt {
@@ -616,6 +622,7 @@ impl<'a> PulseRunner<'a> {
             };
             self.now = occurrence.due;
             let global_flags = &self.world.global_flags;
+            let mut staged_globals = BTreeMap::new();
             let facts = match &occurrence.scope {
                 PulseScope::Country(tag) => self.world.countries.get_mut(tag),
                 PulseScope::State(id) => self.world.states.get_mut(id),
@@ -638,6 +645,7 @@ impl<'a> PulseRunner<'a> {
                                 facts,
                                 date,
                                 Some(global_flags),
+                                Some(&mut staged_globals),
                             )
                             .map(|mut preview| {
                                 // A calendar date is ephemeral for this occurrence.
@@ -654,11 +662,14 @@ impl<'a> PulseRunner<'a> {
                 None => Err(PulseRunIssue::MissingScope),
             };
             match result {
-                Ok((applied, selected_branches)) => receipts.push(PulseReceipt {
-                    occurrence,
-                    applied,
-                    selected_branches,
-                }),
+                Ok((applied, selected_branches)) => {
+                    self.world.global_flags.extend(staged_globals);
+                    receipts.push(PulseReceipt {
+                        occurrence,
+                        applied,
+                        selected_branches,
+                    });
+                }
                 Err(issue) => {
                     let failure = PulseFailure { occurrence, issue };
                     self.failure = Some(failure.clone());

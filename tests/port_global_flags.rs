@@ -115,7 +115,7 @@ fn nested_effects_borrow_observations_and_world_batch_does_not_mutate_globals() 
     );
 
     let set = test("if={limit={has_global_flag=shared} set_state_flag=would_commit}");
-    let unsupported = test("set_global_flag=forbidden");
+    let unsupported = test("set_global_flag=forbidden unsupported_fixture=yes");
     let failure = w.execute_batch(&[
         RuntimeAction::State(7, &set),
         RuntimeAction::Country("FRA", &unsupported),
@@ -133,8 +133,7 @@ fn nested_effects_borrow_observations_and_world_batch_does_not_mutate_globals() 
     );
     let clear = test("clr_global_flag=shared");
     assert_eq!(
-        w.execute_country("GER", &clear)
-            .unwrap()
+        execute_with_global_flags(&clear, &mut standalone, &w.global_flags)
             .halt
             .unwrap()
             .reason,
@@ -156,7 +155,7 @@ fn pulse_preview_and_calendar_commits_read_shared_flags_without_leaking_context(
     catalog.add_text("fixture.txt","on_actions={
         on_daily_GER={effect={if={limit={has_global_flag=enabled date>1936.1.1} set_country_flag=selected}}}
         on_daily={effect={if={limit={has_global_flag=enabled date>1936.1.1} set_state_flag=selected}}}
-        on_daily_GER={effect={set_country_flag=would_commit set_global_flag=forbidden}}
+        on_daily_GER={effect={set_country_flag=would_commit set_global_flag=forbidden unsupported_fixture=yes}}
     }").unwrap();
     let direct = test("has_global_flag=enabled");
     let mut standalone = w.countries["GER"].clone();
@@ -290,5 +289,5 @@ fn original_english_monthly_pulse_flag_atoms_use_shared_explicit_observations() 
         .insert("jan_zumbach_fled_to_britain".into(), false);
     assert_eq!(w.eval_country("FRA", pred), Truth::False);
     // No claim that the original event fired or its unsupported sibling guard
-    // and set_global_flag side effect have been simulated.
+    // and surrounding set_global_flag side effect have been executed.
 }

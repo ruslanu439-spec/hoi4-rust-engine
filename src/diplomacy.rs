@@ -1,5 +1,6 @@
 //! Index start-date diplomatic declarations, not simulated diplomatic state.
 use crate::{
+    country::{DeferredFutureSuffix, parse_country_history_with_future_prefix},
     history::Date,
     script::{Entry, Value, parse},
 };
@@ -56,16 +57,29 @@ pub struct ReadError {
     pub error: String,
 }
 
+/// A country-history file indexed only through a proven strict prefix.
+/// This is not an unreadable-file failure and its omitted commands were
+/// never indexed, even as unresolved diplomatic declarations.
+#[derive(Debug, PartialEq, Eq)]
+pub struct DeferredCountrySuffix {
+    pub path: PathBuf,
+    pub history_country: String,
+    pub suffix: DeferredFutureSuffix,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct DiplomacyDataset {
     pub as_of: Date,
+    /// Indexed country histories, including any proven prefixes listed separately.
     pub country_files_parsed: usize,
     /// Explicit syntax only, never a claim of active in-game relations.
     pub declarations: Vec<Declaration>,
     pub unresolved: Vec<Declaration>,
     pub faction_templates: Vec<Definition>,
     pub opinion_modifiers: Vec<Definition>,
+    /// Fatal read/parse failures only; proven omissions are recorded separately.
     pub unreadable_files: Vec<ReadError>,
+    pub deferred_country_suffixes: Vec<DeferredCountrySuffix>,
 }
 
 struct Known {
@@ -89,6 +103,7 @@ impl DiplomacyDataset {
             faction_templates: Vec::new(),
             opinion_modifiers: Vec::new(),
             unreadable_files: Vec::new(),
+            deferred_country_suffixes: Vec::new(),
         };
         if root.join("common/country_tags").is_dir() {
             for path in files(root, "common/country_tags")? {
@@ -149,7 +164,7 @@ impl DiplomacyDataset {
                 });
                 continue;
             };
-            let Some(tree) = result.read(root, &path) else {
+            let Some(tree) = result.read_history(root, &path, &country) else {
                 continue;
             };
             result.country_files_parsed += 1;
@@ -164,6 +179,34 @@ impl DiplomacyDataset {
             result.scan(&known, &source, tree, false);
         }
         Ok(result)
+    }
+
+    fn read_history(&mut self, root: &Path, path: &Path, country: &str) -> Option<Vec<Entry>> {
+        // The history-only proof requires exact UTF-8 and the same strict
+        // parser as the ordinary catalog reader. It never uses Jomini or
+        // parses an incomplete future suffix into diplomatic observations.
+        match fs::read_to_string(root.join(path))
+            .map_err(|e| e.to_string())
+            .and_then(|text| parse_country_history_with_future_prefix(&text, self.as_of))
+        {
+            Ok((tree, diagnostic)) => {
+                if let Some(suffix) = diagnostic {
+                    self.deferred_country_suffixes.push(DeferredCountrySuffix {
+                        path: path.into(),
+                        history_country: country.into(),
+                        suffix,
+                    });
+                }
+                Some(tree)
+            }
+            Err(error) => {
+                self.unreadable_files.push(ReadError {
+                    path: path.into(),
+                    error,
+                });
+                None
+            }
+        }
     }
 
     fn read(&mut self, root: &Path, path: &Path) -> Option<Vec<Entry>> {

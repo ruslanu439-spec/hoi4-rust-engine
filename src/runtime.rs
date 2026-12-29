@@ -1,7 +1,7 @@
 //! In-memory initial-state runtime for the supported explicit facts. No game saves/executable are modified.
 use crate::{
     country::{CountryDataset, CountrySnapshot},
-    effects::{ExecutionReport, RuntimeFacts, execute_with_global_flags},
+    effects::{ExecutionReport, RuntimeFacts, execute_with_global_flag_draft},
     facts::{country_facts, state_facts},
     history::{Date, Snapshot, StateSnapshot},
     script::Entry,
@@ -170,6 +170,7 @@ impl RuntimeWorld {
         let mut countries = BTreeMap::new();
         let mut states = BTreeMap::new();
         let mut reports = Vec::with_capacity(actions.len());
+        let mut staged_globals = BTreeMap::new();
 
         for (action_index, action) in actions.iter().enumerate() {
             let (facts, entries) = match *action {
@@ -200,7 +201,12 @@ impl RuntimeWorld {
                     (draft, entries)
                 }
             };
-            let report = execute_with_global_flags(entries, facts, &self.global_flags);
+            let report = execute_with_global_flag_draft(
+                entries,
+                facts,
+                &self.global_flags,
+                &mut staged_globals,
+            );
             if !report.complete() {
                 return Err(RuntimeBatchError::Halted {
                     action_index,
@@ -218,6 +224,7 @@ impl RuntimeWorld {
         for (id, draft) in states {
             *self.states.get_mut(&id).expect("validated state") = draft;
         }
+        self.global_flags.extend(staged_globals);
         Ok(reports)
     }
     /// Project ONLY explicitly selected state owner/controller relationships
@@ -389,11 +396,12 @@ impl RuntimeWorld {
             .countries
             .get_mut(tag)
             .ok_or_else(|| format!("country {tag} has no loaded explicit state"))?;
-        Ok(execute_with_global_flags(
-            entries,
-            facts,
-            &self.global_flags,
-        ))
+        let mut staged_globals = BTreeMap::new();
+        let report =
+            execute_with_global_flag_draft(entries, facts, &self.global_flags, &mut staged_globals);
+        // Like the local executor, retain the already-applied prefix on Halt.
+        self.global_flags.extend(staged_globals);
+        Ok(report)
     }
     pub fn execute_state<'a>(
         &mut self,
@@ -404,11 +412,12 @@ impl RuntimeWorld {
             .states
             .get_mut(&id)
             .ok_or_else(|| format!("state {id} has no loaded explicit state"))?;
-        Ok(execute_with_global_flags(
-            entries,
-            facts,
-            &self.global_flags,
-        ))
+        let mut staged_globals = BTreeMap::new();
+        let report =
+            execute_with_global_flag_draft(entries, facts, &self.global_flags, &mut staged_globals);
+        // Like the local executor, retain the already-applied prefix on Halt.
+        self.global_flags.extend(staged_globals);
+        Ok(report)
     }
 }
 #[cfg(test)]

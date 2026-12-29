@@ -502,8 +502,15 @@ impl<'a> EventRuntime<'a> {
 
         let (facts, global_flags) = runtime_facts_mut(world, &invocation.scope)?;
         let mut active = self.active.take().expect("active event");
-        let immediate =
-            effects::execute_with_global_flags(active.plan.immediate, facts, global_flags);
+        let mut staged_globals = BTreeMap::new();
+        let immediate = effects::execute_with_global_flag_draft(
+            active.plan.immediate,
+            facts,
+            global_flags,
+            &mut staged_globals,
+        );
+        // Event execution retains the already-applied prefix, even on Halt.
+        global_flags.extend(staged_globals);
         if let Some(halt) = saved_halt(Phase::Immediate, &immediate) {
             active.stage = Stage::Halt(halt);
             self.active = Some(active);
@@ -588,11 +595,14 @@ impl<'a> EventRuntime<'a> {
         let invocation = active.invocation.clone();
         let phase = Phase::Option(ordinal);
         let (facts, global_flags) = runtime_facts_mut(world, &invocation.scope)?;
-        let report = effects::execute_with_global_flags(
+        let mut staged_globals = BTreeMap::new();
+        let report = effects::execute_with_global_flag_draft(
             active.plan.options[ordinal].effects,
             facts,
             global_flags,
+            &mut staged_globals,
         );
+        global_flags.extend(staged_globals);
         if let Some(halt) = saved_halt(phase, &report) {
             active.stage = Stage::Halt(halt);
             self.active = Some(active);
@@ -799,11 +809,11 @@ fn runtime_facts<'w>(
 fn runtime_facts_mut<'w>(
     world: &'w mut RuntimeWorld,
     scope: &EventScope,
-) -> Result<(&'w mut RuntimeFacts, &'w BTreeMap<String, bool>), Issue> {
+) -> Result<(&'w mut RuntimeFacts, &'w mut BTreeMap<String, bool>), Issue> {
     // Verify routing and identity before taking disjoint borrows. The shared
-    // observation map stays immutable and is never copied to local facts.
+    // observation map is never copied to local facts; execution stages writes.
     runtime_facts(world, scope)?;
-    let global_flags = &world.global_flags;
+    let global_flags = &mut world.global_flags;
     let facts = match scope {
         EventScope::Country(tag) => world.countries.get_mut(tag),
         EventScope::State { id, .. } => world.states.get_mut(id),

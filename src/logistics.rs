@@ -1,11 +1,12 @@
 //! Indexed static queries over original railroad, supply-node, and state-history
-//! declarations. These are not runtime pathfinding, flow, or supply forecasts.
+//! declarations and a caller-supplied capacity ledger. These are not runtime
+//! pathfinding, inferred game flow, or supply forecasts.
 use crate::{
     WorldMap,
     history::Snapshot,
     navigation::{NavigationGraph, RailSegment},
 };
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuntimeRailStatus {
@@ -52,6 +53,127 @@ impl std::fmt::Display for UnknownProvince {
     }
 }
 impl std::error::Error for UnknownProvince {}
+
+/// Errors while validating observed capacity or caller-selected rail routes.
+/// Capacity inputs are nonnegative integer units (u64), not rail levels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SupplyError {
+    RouteTooShort,
+    UnknownProvince(u32),
+    SelfEdge { province: u32 },
+    NonRailEdge { from: u32, to: u32 },
+    DuplicateBudget { from: u32, to: u32 },
+    RepeatedProvince(u32),
+    MissingBudget { from: u32, to: u32 },
+}
+
+/// One allocation across an existing declared rail step. Declared rail level
+/// is provenance only; it never defines or adjusts the observed budget.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SupplyStepAllocation {
+    pub from: u32,
+    pub to: u32,
+    pub max_declared_level: u32,
+    pub capacity_before: u64,
+    pub capacity_after: u64,
+}
+
+/// Result of reserving explicit capacity in caller submission order.
+/// "Delivered" is the allocated flow quantity, not an actual timed delivery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShipmentAllocation {
+    pub route: Vec<u32>,
+    pub requested: u64,
+    pub delivered: u64,
+    pub shortfall: u64,
+    /// The minimum observed *remaining* capacity before this reservation.
+    pub bottleneck_observed_capacity: u64,
+    pub steps: Vec<SupplyStepAllocation>,
+}
+
+/// An explicit, undirected shared-budget ledger borrowed from one static
+/// LogisticsIndex. Missing budgets are unknown; no defaults, replenishment,
+/// throughput/timing, dynamic rail status, trains, modifiers or in-game
+/// delivery is inferred. Reverse traversal shares the same supplied budget.
+#[derive(Debug)]
+pub struct SupplyCapacityLedger<'a> {
+    index: &'a LogisticsIndex,
+    residual: BTreeMap<(u32, u32), u64>,
+}
+
+fn undirected_pair(from: u32, to: u32) -> (u32, u32) {
+    (from.min(to), from.max(to))
+}
+
+impl SupplyCapacityLedger<'_> {
+    /// Canonical ascending-ID pair keys for all explicitly observed budgets.
+    pub fn observed_residuals(&self) -> &BTreeMap<(u32, u32), u64> {
+        &self.residual
+    }
+
+    /// A declared rail edge without supplied capacity returns None, not zero.
+    pub fn residual_capacity(&self, from: u32, to: u32) -> Result<Option<u64>, SupplyError> {
+        self.index.validate_supply_edge(from, to)?;
+        Ok(self.residual.get(&undirected_pair(from, to)).copied())
+    }
+
+    /// Validate the entire route and all budgets before debiting any edge.
+    /// A simple route avoids ambiguous multiple consumption on the same rail;
+    /// no zero-edge shipment can infer local supply. The allocated quantity
+    /// is min(requested, bottleneck residual) and is deducted identically
+    /// from each edge. All arithmetic is bounded subtraction, even at
+    /// u64::MAX. An invalid request leaves every observation unchanged.
+    pub fn allocate_shipment(
+        &mut self,
+        route: &[u32],
+        requested: u64,
+    ) -> Result<ShipmentAllocation, SupplyError> {
+        if route.len() < 2 {
+            return Err(SupplyError::RouteTooShort);
+        }
+        let mut visited = BTreeSet::from([route[0]]);
+        let mut steps = Vec::with_capacity(route.len() - 1);
+        let mut bottleneck = u64::MAX;
+        for pair in route.windows(2) {
+            let (from, to) = (pair[0], pair[1]);
+            let edge = self.index.validate_supply_edge(from, to)?;
+            if !visited.insert(to) {
+                return Err(SupplyError::RepeatedProvince(to));
+            }
+            let capacity = self
+                .residual
+                .get(&undirected_pair(from, to))
+                .copied()
+                .ok_or(SupplyError::MissingBudget { from, to })?;
+            bottleneck = bottleneck.min(capacity);
+            steps.push(SupplyStepAllocation {
+                from,
+                to,
+                max_declared_level: edge.max_level,
+                capacity_before: capacity,
+                capacity_after: capacity,
+            });
+        }
+        let delivered = requested.min(bottleneck);
+        // Commit only after completing all fallible route and budget checks.
+        // Every debit is bounded by the already-computed minimum residual.
+        for step in &mut steps {
+            step.capacity_after = step.capacity_before - delivered;
+            *self
+                .residual
+                .get_mut(&undirected_pair(step.from, step.to))
+                .expect("all route budgets were validated") = step.capacity_after;
+        }
+        Ok(ShipmentAllocation {
+            route: route.to_vec(),
+            requested,
+            delivered,
+            shortfall: requested - delivered,
+            bottleneck_observed_capacity: bottleneck,
+            steps,
+        })
+    }
+}
 
 #[derive(Debug)]
 struct Edge {
@@ -335,6 +457,45 @@ impl LogisticsIndex {
     ) -> Result<Option<&[RailSegment]>, UnknownProvince> {
         let (start, end) = (self.index(from)?, self.index(to)?);
         Ok(self.edge(start, end).map(|e| e.declarations.as_slice()))
+    }
+
+    /// Create a caller-observed capacity ledger on explicit declared rail
+    /// pairs. Zero is a valid observed capacity; missing edges retain unknown
+    /// capacity. Duplicate observations, even reverse-direction duplicates,
+    /// are rejected rather than summed or overridden.
+    pub fn project_supply_capacity(
+        &self,
+        budgets: &[(u32, u32, u64)],
+    ) -> Result<SupplyCapacityLedger<'_>, SupplyError> {
+        let mut residual = BTreeMap::new();
+        for &(from, to, capacity) in budgets {
+            self.validate_supply_edge(from, to)?;
+            let pair = undirected_pair(from, to);
+            if residual.insert(pair, capacity).is_some() {
+                return Err(SupplyError::DuplicateBudget {
+                    from: pair.0,
+                    to: pair.1,
+                });
+            }
+        }
+        Ok(SupplyCapacityLedger {
+            index: self,
+            residual,
+        })
+    }
+
+    fn validate_supply_edge(&self, from: u32, to: u32) -> Result<&Edge, SupplyError> {
+        let start = self
+            .index(from)
+            .map_err(|_| SupplyError::UnknownProvince(from))?;
+        let end = self
+            .index(to)
+            .map_err(|_| SupplyError::UnknownProvince(to))?;
+        if start == end {
+            return Err(SupplyError::SelfEdge { province: from });
+        }
+        self.edge(start, end)
+            .ok_or(SupplyError::NonRailEdge { from, to })
     }
 
     /// Widest declared rail route; prefer fewest steps at the winning level,

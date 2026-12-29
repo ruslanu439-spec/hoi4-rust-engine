@@ -1054,3 +1054,234 @@ impl ObservedBudget {
         })
     }
 }
+
+/// Provenance of the unit cost used by the explicit credit arithmetic.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProgressCostBasis {
+    /// Effective cost supplied as an observation by the caller, not calculated.
+    CallerObservedEffective,
+    /// Direct raw equipment definition cost, not an effective game cost.
+    CatalogRawEquipment {
+        id: String,
+        source_path: String,
+        raw_literal: String,
+    },
+}
+
+/// Credit explicitly supplied by the caller for the interval from the previous
+/// accepted end hour to `end_hour`. Duration does not generate automatic credit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CreditSlice {
+    pub end_hour: u64,
+    pub credit_milli: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CreditReceipt {
+    pub start_hour: u64,
+    pub end_hour: u64,
+    pub credit_milli: u64,
+    pub completed_in_slice: u64,
+    pub completed_total: u64,
+    pub residual_milli: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreditProgressError {
+    ZeroCost,
+    UnavailableDeclaredCost,
+    IncompleteCatalog,
+    NonMonotonicHour { previous_hour: u64, end_hour: u64 },
+    CompletedQuantityOverflow,
+}
+
+impl std::fmt::Display for CreditProgressError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ZeroCost => f.write_str("unit cost must be positive"),
+            Self::UnavailableDeclaredCost => {
+                f.write_str("unique direct equipment cost is unavailable")
+            }
+            Self::IncompleteCatalog => f.write_str("catalog has unresolved definition errors"),
+            Self::NonMonotonicHour {
+                previous_hour,
+                end_hour,
+            } => {
+                write!(
+                    f,
+                    "slice end hour {end_hour} must be later than {previous_hour}"
+                )
+            }
+            Self::CompletedQuantityOverflow => f.write_str("completed numeric quantity overflow"),
+        }
+    }
+}
+
+impl std::error::Error for CreditProgressError {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CreditState {
+    last_hour: u64,
+    completed_quantity: u64,
+    residual_milli: u64,
+}
+
+/// Deterministic one-item accounting kernel for *explicitly provided* IC credit.
+/// This does not simulate factory output, efficiency, modifiers, resources,
+/// energy, stockpile creation, switching lines, game rounding or automatic time
+/// ticks. The completed number is an arithmetic quantity at the fixed selected
+/// unit cost. A catalog raw-cost scenario remains labelled raw throughout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreditProgress {
+    basis: ProgressCostBasis,
+    unit_cost_milli: u64,
+    state: CreditState,
+}
+
+impl CreditProgress {
+    fn new(
+        basis: ProgressCostBasis,
+        unit_cost_milli: u64,
+        start_hour: u64,
+    ) -> Result<Self, CreditProgressError> {
+        if unit_cost_milli == 0 {
+            return Err(CreditProgressError::ZeroCost);
+        }
+        Ok(Self {
+            basis,
+            unit_cost_milli,
+            state: CreditState {
+                last_hour: start_hour,
+                completed_quantity: 0,
+                residual_milli: 0,
+            },
+        })
+    }
+
+    /// Start with a caller-observed positive effective unit cost, in thousandths
+    /// of the same IC units as every later caller-supplied credit.
+    pub fn from_observed_effective_cost(
+        unit_cost_milli: u64,
+        start_hour: u64,
+    ) -> Result<Self, CreditProgressError> {
+        Self::new(
+            ProgressCostBasis::CallerObservedEffective,
+            unit_cost_milli,
+            start_hour,
+        )
+    }
+
+    /// Start a nominal raw-cost scenario from a unique, positive, directly
+    /// observed equipment IC cost in a clean parsed catalog. No archetype
+    /// inheritance, module upgrades or buildability is inferred. This path
+    /// deliberately does not accept construction base costs.
+    pub fn from_catalog_equipment_cost(
+        catalog: &Catalog,
+        id: &str,
+        start_hour: u64,
+    ) -> Result<Self, CreditProgressError> {
+        if !catalog.errors.is_empty() {
+            return Err(CreditProgressError::IncompleteCatalog);
+        }
+        let CostLookup::Literal(cost) = catalog.declared_cost(CostField::EquipmentIc, id) else {
+            return Err(CreditProgressError::UnavailableDeclaredCost);
+        };
+        Self::new(
+            ProgressCostBasis::CatalogRawEquipment {
+                id: cost.definition.id.clone(),
+                source_path: cost.source_path.to_owned(),
+                raw_literal: cost.raw.to_owned(),
+            },
+            cost.milli_units,
+            start_hour,
+        )
+    }
+
+    pub fn cost_basis(&self) -> &ProgressCostBasis {
+        &self.basis
+    }
+
+    pub fn unit_cost_milli(&self) -> u64 {
+        self.unit_cost_milli
+    }
+
+    pub fn last_hour(&self) -> u64 {
+        self.state.last_hour
+    }
+
+    pub fn completed_quantity(&self) -> u64 {
+        self.state.completed_quantity
+    }
+
+    pub fn residual_milli(&self) -> u64 {
+        self.state.residual_milli
+    }
+
+    fn project_slice(
+        unit_cost_milli: u64,
+        state: CreditState,
+        slice: CreditSlice,
+    ) -> Result<(CreditState, CreditReceipt), CreditProgressError> {
+        if slice.end_hour <= state.last_hour {
+            return Err(CreditProgressError::NonMonotonicHour {
+                previous_hour: state.last_hour,
+                end_hour: slice.end_hour,
+            });
+        }
+        // Both summands fit u64, but their sum may not. Use wider exact
+        // intermediate arithmetic and independently check the stored quantity.
+        let total = u128::from(state.residual_milli) + u128::from(slice.credit_milli);
+        let cost = u128::from(unit_cost_milli);
+        let completed_in_slice = u64::try_from(total / cost)
+            .map_err(|_| CreditProgressError::CompletedQuantityOverflow)?;
+        let residual_milli = (total % cost) as u64; // strictly less than positive u64 cost
+        let completed_total = state
+            .completed_quantity
+            .checked_add(completed_in_slice)
+            .ok_or(CreditProgressError::CompletedQuantityOverflow)?;
+        Ok((
+            CreditState {
+                last_hour: slice.end_hour,
+                completed_quantity: completed_total,
+                residual_milli,
+            },
+            CreditReceipt {
+                start_hour: state.last_hour,
+                end_hour: slice.end_hour,
+                credit_milli: slice.credit_milli,
+                completed_in_slice,
+                completed_total,
+                residual_milli,
+            },
+        ))
+    }
+
+    /// Accept a strictly later end hour and nonnegative observed credit.
+    /// Zero credit simply advances the hour. Failure leaves all state untouched.
+    pub fn apply_slice(
+        &mut self,
+        slice: CreditSlice,
+    ) -> Result<CreditReceipt, CreditProgressError> {
+        let (next, receipt) = Self::project_slice(self.unit_cost_milli, self.state, slice)?;
+        self.state = next;
+        Ok(receipt)
+    }
+
+    /// Apply the supplied sequence as one transaction, preserving input order.
+    /// A nonmonotonic hour or overflow anywhere rejects the whole batch and
+    /// leaves the start state unchanged. No implicit ticks fill gaps in hours.
+    pub fn apply_slices(
+        &mut self,
+        slices: &[CreditSlice],
+    ) -> Result<Vec<CreditReceipt>, CreditProgressError> {
+        let mut next = self.state;
+        let mut receipts = Vec::with_capacity(slices.len());
+        for &slice in slices {
+            let (projected, receipt) = Self::project_slice(self.unit_cost_milli, next, slice)?;
+            next = projected;
+            receipts.push(receipt);
+        }
+        self.state = next;
+        Ok(receipts)
+    }
+}

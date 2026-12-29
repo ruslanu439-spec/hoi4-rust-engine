@@ -110,6 +110,76 @@ mod tests {
     }
 
     #[test]
+    fn only_proven_country_prefix_is_indexed_never_future_suffix_or_definitions() {
+        let f = Fixture::new();
+        let history_path = "history/countries/ABC - Initial.txt";
+        let prefix = "give_guarantee=DEF\nif={declare_war_on={target=DEF type=annex_everything}}\n1935.1.1={add_to_faction=DEF}\n";
+        f.write(history_path, prefix);
+        f.write("history/countries/DEF - Defender.txt", "");
+        f.write("history/countries/AAA - Broken.txt", "broken={");
+        // A malformed future-looking block in non-history data is never
+        // eligible for the country history recovery helper.
+        f.write(
+            "common/factions/templates/broken.txt",
+            "template_ok={name=Example}\n1939.1.1={\n\tname=Second",
+        );
+        let date = Date(1936, 1, 1);
+        let baseline = DiplomacyDataset::load(&f.0, date).unwrap();
+        assert_eq!(baseline.country_files_parsed, 2);
+        assert_eq!(baseline.declarations.len(), 2);
+        assert_eq!(baseline.unresolved.len(), 1);
+        assert!(baseline.faction_templates.is_empty());
+        assert_eq!(baseline.unreadable_files.len(), 2);
+        assert!(baseline.deferred_country_suffixes.is_empty());
+
+        let incomplete = format!(
+            "{prefix}1939.1.1 = {{\n\tadd_to_faction=ABC\n\tdeclare_war_on={{target=DEF type=annex_everything}}"
+        );
+        f.write(history_path, &incomplete);
+        let partial = DiplomacyDataset::load(&f.0, date).unwrap();
+        assert_eq!(partial.country_files_parsed, baseline.country_files_parsed);
+        assert_eq!(partial.declarations, baseline.declarations);
+        assert_eq!(partial.unresolved, baseline.unresolved);
+        assert_eq!(partial.faction_templates, baseline.faction_templates);
+        assert_eq!(partial.unreadable_files, baseline.unreadable_files);
+        assert_eq!(partial.deferred_country_suffixes.len(), 1);
+        let warning = &partial.deferred_country_suffixes[0];
+        assert!(warning.path.ends_with("ABC - Initial.txt"));
+        assert_eq!(warning.history_country, "ABC");
+        assert_eq!(warning.suffix.date, Date(1939, 1, 1));
+        assert_eq!(warning.suffix.line, 4);
+        assert_eq!(warning.suffix.byte_offset, prefix.len());
+        assert_eq!(warning.suffix.strict_error, "line 4: unterminated block");
+
+        for target in [Date(1939, 1, 1), Date(1940, 1, 1)] {
+            let later = DiplomacyDataset::load(&f.0, target).unwrap();
+            assert_eq!(later.country_files_parsed, 1);
+            assert!(later.declarations.is_empty());
+            assert!(later.unresolved.is_empty());
+            assert!(later.deferred_country_suffixes.is_empty());
+            assert_eq!(later.unreadable_files.len(), 3);
+            assert!(
+                later
+                    .unreadable_files
+                    .iter()
+                    .any(|e| e.path.ends_with("ABC - Initial.txt")
+                        && e.error == "line 4: unterminated block")
+            );
+        }
+
+        // An apparent later top-level command renders the missing brace
+        // ambiguous and must not be accepted as future-only history.
+        f.write(
+            history_path,
+            &format!("{prefix}1939.1.1 = {{\nadd_to_faction=ABC"),
+        );
+        let ambiguous = DiplomacyDataset::load(&f.0, date).unwrap();
+        assert_eq!(ambiguous.country_files_parsed, 1);
+        assert!(ambiguous.deferred_country_suffixes.is_empty());
+        assert_eq!(ambiguous.unreadable_files.len(), 3);
+    }
+
+    #[test]
     #[ignore = "requires original HOI4 installation; set HOI4_DIR"]
     fn original_regression() {
         let Some(path) = env::var_os("HOI4_DIR") else {
@@ -118,6 +188,29 @@ mod tests {
         let root = Path::new(&path);
         let x = DiplomacyDataset::load(root, Date(1936, 1, 1)).unwrap();
         let y = DiplomacyDataset::load(root, Date(1939, 9, 1)).unwrap();
+        assert_eq!(x.country_files_parsed, 364);
+        assert_eq!((x.declarations.len(), x.unresolved.len()), (32, 109));
+        assert!(x.unreadable_files.is_empty());
+        assert_eq!(x.deferred_country_suffixes.len(), 1);
+        let warning = &x.deferred_country_suffixes[0];
+        assert!(warning.path.ends_with("NOR - Norway.txt"));
+        assert_eq!(warning.history_country, "NOR");
+        assert_eq!(warning.suffix.date, Date(1939, 1, 1));
+        assert_eq!(warning.suffix.line, 422);
+        assert_eq!(warning.suffix.byte_offset, 11872);
+        assert_eq!(warning.suffix.strict_error, "line 422: unterminated block");
+        assert!(
+            !x.declarations
+                .iter()
+                .chain(&x.unresolved)
+                .any(|d| d.origin.history_country == "NOR")
+        );
+        assert_eq!(y.country_files_parsed, 363);
+        assert_eq!((y.declarations.len(), y.unresolved.len()), (56, 161));
+        assert!(y.deferred_country_suffixes.is_empty());
+        assert_eq!(y.unreadable_files.len(), 1);
+        assert!(y.unreadable_files[0].path.ends_with("NOR - Norway.txt"));
+        assert_eq!(y.unreadable_files[0].error, "line 422: unterminated block");
         assert!(
             x.faction_templates
                 .iter()
@@ -147,14 +240,18 @@ mod tests {
             && d.resolution == Resolution::ConditionalOrUnknownScope));
         for (date, ds) in [("1936-01-01", &x), ("1939-09-01", &y)] {
             eprintln!(
-                "{date}: {} histories, {} templates, {} opinion definitions, {} explicit, {} unresolved, {} unreadable",
+                "{date}: {} histories, {} templates, {} opinion definitions, {} explicit, {} unresolved, {} unreadable, {} deferred country suffixes",
                 ds.country_files_parsed,
                 ds.faction_templates.len(),
                 ds.opinion_modifiers.len(),
                 ds.declarations.len(),
                 ds.unresolved.len(),
-                ds.unreadable_files.len()
+                ds.unreadable_files.len(),
+                ds.deferred_country_suffixes.len()
             );
+            for warning in &ds.deferred_country_suffixes {
+                eprintln!("  {warning:?}");
+            }
             for error in &ds.unreadable_files {
                 eprintln!("  {error:?}");
             }

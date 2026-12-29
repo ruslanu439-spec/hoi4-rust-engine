@@ -2,7 +2,7 @@
 
 Independent Rust compatibility research for data files from a locally installed, legitimate Hearts of Iron IV copy. This repository contains original Rust implementation, synthetic fixtures, and tests. It does not distribute original game binaries/assets, saved games, extracted/decompiled code, or local analysis artifacts.
 
-At the verified 2026-12-29 checkpoint: 365 release tests passed, comprising 297 ordinary and 68 optional tests. The optional tests require local original installation files; point `HOI4_DIR`, `HOI4_INSTALL`, and `HOI4_ROOT` at your own installation.
+At the verified 2026-12-29 checkpoint: 393 release tests passed, comprising 319 ordinary and 74 optional tests. The optional tests require local original installation files; point `HOI4_DIR`, `HOI4_INSTALL`, and `HOI4_ROOT` at your own installation.
 
 Implemented bounded capabilities:
 - State/map extraction, explicit history and country facts, strict diagnostic for the incomplete future-dated NOR block (safe 1936 prefix only).
@@ -19,3 +19,5 @@ cargo run --release --locked --offline -- 'C:\Program Files (x86)\Steam\steamapp
 The plan selects eight explicitly scheduled pulse occurrences. Known guards yielded no effect on the initial facts. A separate test demonstrates a stock GER rule changing explicitly supplied synthetic observations. These are bounded projections, not original-engine parity or a full playable simulation. Actual production, supply, combat, AI, original hook dispatch and late-game performance remain unresolved.
 
 Jomini 0.39.0 is enabled by default; `--no-default-features` retains the native loader. Jomini state extraction matched all 1,081 installed original state files with guarded fast path/fallback; performance results apply to parsing only, not the full game.
+
+Further bounded kernels now include transactional shared global flag writes, declared OOB division placements linked to caller-directed static movement, exact production credit/remainder calculation, shared explicit rail-capacity allocations, and a strict selected-source scripted-effect catalogue. No game formula, actual unit spawning, dynamic supply, automatic dispatch or complete scripted execution is inferred. The explicit GER observation plan in `examples/ger_1941_observed_pulses.txt` performs one primitive effect across three chosen occurrences; it is a synthetic-input projection of a stock rule, not a historical campaign replay.

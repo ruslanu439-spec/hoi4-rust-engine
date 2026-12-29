@@ -432,11 +432,29 @@ fn check_variable(entries: &[Entry], scope: Scope, observations: RuntimeObservat
     comparison.evaluate(lhs, rhs)
 }
 
+/// Borrow the committed map and a transaction's staged literal writes. The
+/// latter override the former, including explicit false, without cloning either.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct GlobalFlagView<'a> {
+    pub(crate) base: Option<&'a BTreeMap<String, bool>>,
+    pub(crate) staged: Option<&'a BTreeMap<String, bool>>,
+}
+
+impl GlobalFlagView<'_> {
+    fn presence(self, name: &str) -> Truth {
+        self.staged
+            .and_then(|flags| flags.get(name))
+            .or_else(|| self.base.and_then(|flags| flags.get(name)))
+            .copied()
+            .map_or(Truth::Unknown, Truth::from)
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct RuntimeObservations<'a> {
     state_flags: Option<&'a BTreeMap<String, bool>>,
     variables: Option<&'a BTreeMap<String, f64>>,
-    global_flags: Option<&'a BTreeMap<String, bool>>,
+    global_flags: GlobalFlagView<'a>,
 }
 
 /// Evaluate a trigger block, i.e. implicit conjunction of its children.
@@ -451,6 +469,25 @@ pub(crate) fn evaluate_with_runtime_observations(
     state_flags: &BTreeMap<String, bool>,
     variables: &BTreeMap<String, f64>,
     global_flags: Option<&BTreeMap<String, bool>>,
+) -> Truth {
+    evaluate_with_runtime_flag_view(
+        entries,
+        facts,
+        state_flags,
+        variables,
+        GlobalFlagView {
+            base: global_flags,
+            staged: None,
+        },
+    )
+}
+
+pub(crate) fn evaluate_with_runtime_flag_view(
+    entries: &[Entry],
+    facts: &TriggerFacts,
+    state_flags: &BTreeMap<String, bool>,
+    variables: &BTreeMap<String, f64>,
+    global_flags: GlobalFlagView<'_>,
 ) -> Truth {
     evaluate_and(
         entries,
@@ -564,9 +601,7 @@ fn eval_entry(
             _ => Truth::Unknown,
         },
         "has_dlc" => membership(&facts.dlc, arg),
-        "has_global_flag" if literal_symbol(arg) => observations
-            .global_flags
-            .map_or(Truth::Unknown, |flags| membership(flags, arg)),
+        "has_global_flag" if literal_symbol(arg) => observations.global_flags.presence(arg),
         "tag" if facts.scope == Scope::Country && tag_literal(arg) => {
             match_text(&facts.country.tag, arg)
         }

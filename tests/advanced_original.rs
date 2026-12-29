@@ -52,12 +52,14 @@ fn advanced_catalogs_match_original_revision() {
     assert_eq!(c.decision_definitions, 4297);
     assert!(d.diagnostics().is_empty());
     let dip = DiplomacyDataset::load(&root, Date(1936, 1, 1)).unwrap();
-    assert_eq!(dip.country_files_parsed, 363);
+    assert_eq!(dip.country_files_parsed, 364);
     assert_eq!(dip.declarations.len(), 32);
     assert_eq!(dip.unresolved.len(), 109);
     assert_eq!(dip.faction_templates.len(), 69);
     assert_eq!(dip.opinion_modifiers.len(), 815);
-    assert_eq!(dip.unreadable_files.len(), 1);
+    assert!(dip.unreadable_files.is_empty());
+    assert_eq!(dip.deferred_country_suffixes.len(), 1);
+    assert_eq!(dip.deferred_country_suffixes[0].history_country, "NOR");
     let m = ModifierIndex::load_original(&root).unwrap();
     assert_eq!(m.files_parsed, 240);
     assert_eq!(m.metadata.concrete_name_count(), 4528);

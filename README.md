@@ -135,3 +135,12 @@ cargo test --release --locked --offline --test pulse_calendar -- --include-ignor
 The caller chooses `gregorian` or `noleap`; these are explicit civil calendars, not inferred original HOI4 behavior. Observed dates are injected only into a pulse draft and cleared before commit. Actual installed `on_daily_GER` is verified with deliberately supplied synthetic surrender/flag observations: zero/one/zero primitive effects across 0/24/48 hours; this proves limited execution of the actual local rule, not an actual campaign replay.
 
 The read-only Economy::from_runtime bridge totals original declared resources and buildings under explicit current RuntimeWorld state owners, excluding absent/invalid ownership from known country totals with diagnostics. A validated sample GER-to-POL transfer of state 64 was verified against independently recomputed history declarations. It does not infer working factories, production or supply.
+
+Multi-selection plans can include explicit caller observations before the ordered selections:
+
+```powershell
+cargo run --release --locked --offline -- 'C:\Program Files (x86)\Steam\steamapps\common\Hearts of Iron IV' --pulse-plan-calendar examples/original_1936_pulses.txt 1936.1.1 gregorian
+cargo run --release --locked --offline -- 'C:\Program Files (x86)\Steam\steamapps\common\Hearts of Iron IV' --pulse-plan-calendar examples/ger_1941_observed_pulses.txt 1941.6.22 gregorian
+```
+
+Plan rows are `declaration_index TAG first_hour interval_hours last_hour`; zero interval is a one-shot. Optional caller observations before selections are `global_flag NAME yes|no`, `country_flag TAG NAME yes|no`, `country_surrender TAG DECIMAL` and `country_variable TAG NAME DECIMAL`. The latter example deliberately supplies synthetic surrender/flag observations to an actual installed GER rule, not an actual late-game campaign. Duplicate/conflicting observations and invalid fields are rejected. No user save is accessed by these original-history plan modes.

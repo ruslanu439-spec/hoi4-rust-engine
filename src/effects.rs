@@ -9,7 +9,9 @@
 
 use crate::{
     script::{Entry, Value},
-    triggers::{Scope, TriggerFacts, Truth, evaluate_with_runtime_observations, literal_symbol},
+    triggers::{
+        GlobalFlagView, Scope, TriggerFacts, Truth, evaluate_with_runtime_flag_view, literal_symbol,
+    },
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -35,7 +37,7 @@ impl RuntimeFacts {
     /// Evaluate against current scope facts, canonical state flags and local variables.
     /// Without a world observation map, global flags are unknown.
     pub fn evaluate(&self, entries: &[Entry]) -> Truth {
-        self.evaluate_observed(entries, None)
+        self.evaluate_observed(entries, GlobalFlagView::default())
     }
 
     /// Evaluate with a borrowed, explicit world-global flag observation map.
@@ -45,15 +47,17 @@ impl RuntimeFacts {
         entries: &[Entry],
         global_flags: &BTreeMap<String, bool>,
     ) -> Truth {
-        self.evaluate_observed(entries, Some(global_flags))
+        self.evaluate_observed(
+            entries,
+            GlobalFlagView {
+                base: Some(global_flags),
+                staged: None,
+            },
+        )
     }
 
-    fn evaluate_observed(
-        &self,
-        entries: &[Entry],
-        global_flags: Option<&BTreeMap<String, bool>>,
-    ) -> Truth {
-        evaluate_with_runtime_observations(
+    fn evaluate_observed(&self, entries: &[Entry], global_flags: GlobalFlagView<'_>) -> Truth {
+        evaluate_with_runtime_flag_view(
             entries,
             &self.triggers,
             &self.state_flags,
@@ -113,34 +117,82 @@ impl ExecutionReport<'_> {
 /// commands or conditions stop the sequence rather than letting possibly stale
 /// facts select a later effect. Already applied mutations are not rolled back.
 pub fn execute<'a>(entries: &'a [Entry], facts: &mut RuntimeFacts) -> ExecutionReport<'a> {
-    execute_observed(entries, facts, None)
+    execute_observed(
+        entries,
+        facts,
+        GlobalFlagExecution {
+            base: None,
+            staged: None,
+        },
+    )
 }
 
 /// Project the same supported local effects with immutable world-global flag
-/// observations. Global flag mutation is not implemented by this executor.
+/// observations. This read-only legacy API rejects global flag writers.
 pub fn execute_with_global_flags<'a>(
     entries: &'a [Entry],
     facts: &mut RuntimeFacts,
     global_flags: &BTreeMap<String, bool>,
 ) -> ExecutionReport<'a> {
-    execute_observed(entries, facts, Some(global_flags))
+    execute_observed(
+        entries,
+        facts,
+        GlobalFlagExecution {
+            base: Some(global_flags),
+            staged: None,
+        },
+    )
+}
+
+/// Project with caller-owned staged global writes, sharing the overlay across
+/// blocks if needed. On Halt the supported prefix is still in the overlay;
+/// the owning transaction must decide whether to commit or discard it.
+pub(crate) fn execute_with_global_flag_draft<'a>(
+    entries: &'a [Entry],
+    facts: &mut RuntimeFacts,
+    global_flags: &BTreeMap<String, bool>,
+    staged: &mut BTreeMap<String, bool>,
+) -> ExecutionReport<'a> {
+    execute_observed(
+        entries,
+        facts,
+        GlobalFlagExecution {
+            base: Some(global_flags),
+            staged: Some(staged),
+        },
+    )
 }
 
 fn execute_observed<'a>(
     entries: &'a [Entry],
     facts: &mut RuntimeFacts,
-    global_flags: Option<&BTreeMap<String, bool>>,
+    mut global_flags: GlobalFlagExecution<'_, '_>,
 ) -> ExecutionReport<'a> {
     let mut report = ExecutionReport::default();
     report.halt = sequence(
         entries,
         0,
         facts,
-        global_flags,
+        &mut global_flags,
         &mut report,
         &mut Vec::new(),
     );
     report
+}
+
+/// Execution context for global flags. Read-only legacy calls have no staged
+/// map. Mutable world callers supply a tiny overlay and decide when to commit it.
+struct GlobalFlagExecution<'base, 'draft> {
+    base: Option<&'base BTreeMap<String, bool>>,
+    staged: Option<&'draft mut BTreeMap<String, bool>>,
+}
+impl GlobalFlagExecution<'_, '_> {
+    fn view(&self) -> GlobalFlagView<'_> {
+        GlobalFlagView {
+            base: self.base,
+            staged: self.staged.as_deref(),
+        }
+    }
 }
 
 const MAX_BRANCH_DEPTH: usize = 64;
@@ -149,7 +201,7 @@ fn sequence<'a>(
     entries: &'a [Entry],
     offset: usize,
     facts: &mut RuntimeFacts,
-    global_flags: Option<&BTreeMap<String, bool>>,
+    global_flags: &mut GlobalFlagExecution<'_, '_>,
     report: &mut ExecutionReport<'a>,
     parent: &mut Vec<usize>,
 ) -> Option<Halt<'a>> {
@@ -238,7 +290,7 @@ fn sequence<'a>(
             let mut selected = None;
             for (index, body, limit) in branches {
                 match limit.map_or(Truth::True, |(_, entries)| {
-                    facts.evaluate_observed(entries, global_flags)
+                    facts.evaluate_observed(entries, global_flags.view())
                 }) {
                     Truth::True => {
                         selected = Some((index, body, limit.map(|(position, _)| position)));
@@ -285,7 +337,7 @@ fn sequence<'a>(
             }
             i = end;
         } else {
-            if let Err(reason) = primitive(key, value, facts) {
+            if let Err(reason) = primitive(key, value, facts, global_flags.staged.as_deref_mut()) {
                 return pending(reason, i);
             }
             report.applied += 1;
@@ -352,10 +404,25 @@ fn require_scope(actual: Scope, required: Scope) -> Result<(), HaltReason> {
     }
 }
 
-fn primitive(key: &str, value: &Value, facts: &mut RuntimeFacts) -> Result<(), HaltReason> {
+fn primitive(
+    key: &str,
+    value: &Value,
+    facts: &mut RuntimeFacts,
+    global_writes: Option<&mut BTreeMap<String, bool>>,
+) -> Result<(), HaltReason> {
     let scope = facts.triggers.scope;
     match key {
         "else" | "else_if" | "limit" => Err(HaltReason::InvalidShape),
+        "set_global_flag" | "clr_global_flag" => {
+            let writes = global_writes.ok_or(HaltReason::UnsupportedEffect)?;
+            let name = atom(value)?;
+            if !symbol(name) {
+                return Err(HaltReason::InvalidShape);
+            }
+            writes.insert(name.to_owned(), key == "set_global_flag");
+            Ok(())
+        }
+
         "set_country_flag" | "clr_country_flag" | "set_state_flag" | "clr_state_flag" => {
             let flags = if matches!(key, "set_country_flag" | "clr_country_flag") {
                 require_scope(scope, Scope::Country)?;

@@ -1,6 +1,6 @@
 use hoi4_data_engine::{WorldMap, script::audit_original_scripts, topology::Topology};
 use std::{path::PathBuf, process::ExitCode, time::Instant};
-const PULSE_PLAN_USAGE: &str = "Usage: hoi4-data-engine <installation> --pulse-plan-calendar <plan.txt> <epoch YYYY.M.D> <gregorian|noleap>\nPlan lines: <declaration_index> <TAG> <first_hour> <interval_hours> <last_hour>. Zero interval requires equal first/last (one shot); blank and # comment lines allowed. Explicit caller order for ties; no original dispatch inferred. Limits: 1 MiB plan, 4096 selections, 1000000 occurrences; receipt batches <= 4096.";
+const PULSE_PLAN_USAGE: &str = "Usage: hoi4-data-engine <installation> --pulse-plan-calendar <plan.txt> <epoch YYYY.M.D> <gregorian|noleap>\nPlan lines: <declaration_index> <TAG> <first_hour> <interval_hours> <last_hour>. Optional caller observations BEFORE selections: global_flag NAME yes|no; country_flag TAG NAME yes|no; country_surrender TAG DECIMAL (0..1); country_variable TAG NAME DECIMAL (signed, abs<=999999.999). Decimal values use an integer part and at most 3 fractional digits; do not infer missing observations or override known history. Zero interval requires equal first/last (one shot); blank and # comment lines allowed. Explicit caller order for ties; no original dispatch inferred. Limits: 1 MiB plan, 4096 observations, 4096 selections, 1000000 occurrences; receipt batches <= 4096.";
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
     let Some(arg) = args.next() else {
@@ -1034,6 +1034,7 @@ fn parse_pulse_calendar(
 
 const PULSE_PLAN_MAX_BYTES: u64 = 1024 * 1024;
 const PULSE_PLAN_MAX_SELECTIONS: usize = 4096;
+const PULSE_PLAN_MAX_OBSERVATIONS: usize = 4096;
 const PULSE_PLAN_MAX_OCCURRENCES: u64 = 1_000_000;
 const PULSE_PLAN_BATCH_SIZE: usize = 4096;
 
@@ -1043,10 +1044,184 @@ struct PulsePlanRow {
     last: hoi4_data_engine::scheduler::GameHour,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PulseObservation {
+    GlobalFlag {
+        name: String,
+        value: bool,
+    },
+    CountryFlag {
+        tag: String,
+        name: String,
+        value: bool,
+    },
+    CountrySurrender {
+        tag: String,
+        scaled: i64,
+    },
+    CountryVariable {
+        tag: String,
+        name: String,
+        scaled: i64,
+    },
+}
+impl PulseObservation {
+    fn key(&self) -> (u8, String, String) {
+        match self {
+            Self::GlobalFlag { name, .. } => (0, String::new(), name.clone()),
+            Self::CountryFlag { tag, name, .. } => (1, tag.clone(), name.clone()),
+            Self::CountrySurrender { tag, .. } => (2, tag.clone(), String::new()),
+            Self::CountryVariable { tag, name, .. } => (3, tag.clone(), name.clone()),
+        }
+    }
+}
+struct PulseObservationRow {
+    line: usize,
+    value: PulseObservation,
+}
+struct PulsePlanInput {
+    rows: Vec<PulsePlanRow>,
+    observations: Vec<PulseObservationRow>,
+}
+
+fn pulse_plan_tag(tag: &str) -> bool {
+    tag.len() == 3
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+}
+fn pulse_observation_symbol(name: &str) -> bool {
+    name.as_bytes()
+        .first()
+        .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+fn pulse_observation_decimal(value: &str) -> Result<i64, String> {
+    // Same exact thousandths and bounded magnitude as local modeled effects.
+    // Strict CLI numeric grammar requires integer digits, optional sign, and
+    // (if present) one to three decimal digits; no exponent/NaN/rounding.
+    let (sign, digits) = if let Some(body) = value.strip_prefix('-') {
+        (-1_i64, body)
+    } else {
+        (1_i64, value.strip_prefix('+').unwrap_or(value))
+    };
+    let (whole, fraction) = match digits.split_once('.') {
+        Some((whole, fraction)) if !fraction.is_empty() => (whole, fraction),
+        Some(_) => {
+            return Err("invalid decimal observation: expected 1-3 fractional digits".into());
+        }
+        None => (digits, ""),
+    };
+    if whole.is_empty()
+        || whole.len() > 6
+        || fraction.len() > 3
+        || !whole.bytes().all(|b| b.is_ascii_digit())
+        || !fraction.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err("invalid decimal observation: expected bounded literal with at most 3 fractional digits".into());
+    }
+    let integer = whole
+        .parse::<i64>()
+        .map_err(|_| "decimal observation overflow")?;
+    let fraction_scaled = if fraction.is_empty() {
+        0
+    } else {
+        fraction
+            .parse::<i64>()
+            .map_err(|_| "invalid decimal fraction")?
+            * 10_i64.pow(3 - fraction.len() as u32)
+    };
+    let magnitude = integer
+        .checked_mul(1000)
+        .and_then(|n| n.checked_add(fraction_scaled))
+        .filter(|&n| n <= 999_999_999)
+        .ok_or("decimal observation overflow")?;
+    Ok(sign * magnitude)
+}
+fn parse_pulse_observation(fields: &[&str]) -> Option<Result<PulseObservation, String>> {
+    let directive = *fields.first()?;
+    if !matches!(
+        directive,
+        "global_flag" | "country_flag" | "country_surrender" | "country_variable"
+    ) {
+        return None;
+    }
+    let parse = || -> Result<PulseObservation, String> {
+        let yes_no = |value: &str| match value {
+            "yes" => Ok(true),
+            "no" => Ok(false),
+            _ => Err("expected yes or no".to_owned()),
+        };
+        let tag = |value: &str| {
+            if pulse_plan_tag(value) {
+                Ok(value.to_owned())
+            } else {
+                Err("expected a three-character uppercase country tag".to_owned())
+            }
+        };
+        let symbol = |value: &str| {
+            if pulse_observation_symbol(value) {
+                Ok(value.to_owned())
+            } else {
+                Err("invalid observation symbol; expected an unqualified literal name".to_owned())
+            }
+        };
+        match (directive, fields) {
+            ("global_flag", [_, name, value]) => Ok(PulseObservation::GlobalFlag {
+                name: symbol(name)?,
+                value: yes_no(value)?,
+            }),
+            ("country_flag", [_, country, name, value]) => Ok(PulseObservation::CountryFlag {
+                tag: tag(country)?,
+                name: symbol(name)?,
+                value: yes_no(value)?,
+            }),
+            ("country_surrender", [_, country, value]) => {
+                let scaled = pulse_observation_decimal(value)?;
+                if !(0..=1000).contains(&scaled) {
+                    return Err("country_surrender must be in the range 0..1".into());
+                }
+                Ok(PulseObservation::CountrySurrender {
+                    tag: tag(country)?,
+                    scaled,
+                })
+            }
+            ("country_variable", [_, country, name, value]) => {
+                let name = symbol(name)?;
+                if matches!(
+                    name.as_str(),
+                    "random"
+                        | "ROOT"
+                        | "THIS"
+                        | "FROM"
+                        | "PREV"
+                        | "OWNER"
+                        | "CONTROLLER"
+                        | "OCCUPIED"
+                        | "CAPITAL"
+                ) {
+                    return Err("reserved or dynamic variable name".into());
+                }
+                Ok(PulseObservation::CountryVariable {
+                    tag: tag(country)?,
+                    name,
+                    scaled: pulse_observation_decimal(value)?,
+                })
+            }
+            _ => Err(format!(
+                "invalid {directive} directive; see pulse plan usage"
+            )),
+        }
+    };
+    Some(parse())
+}
+
 fn read_pulse_plan(
     path: &std::path::Path,
     calendar: &hoi4_data_engine::scheduler::CivilCalendar,
-) -> Result<Vec<PulsePlanRow>, String> {
+) -> Result<PulsePlanInput, String> {
     use hoi4_data_engine::{
         on_actions::{PulseScope, Schedule, Selection},
         scheduler::{ClockLabel, GameHour},
@@ -1063,6 +1238,8 @@ fn read_pulse_plan(
     }
     let source = std::str::from_utf8(&bytes).map_err(|e| format!("invalid UTF-8 plan: {e}"))?;
     let mut rows = Vec::new();
+    let mut observations: Vec<PulseObservationRow> = Vec::new();
+    let mut seen = std::collections::BTreeMap::<(u8, String, String), usize>::new();
     let mut total = 0u64;
     for (index, raw) in source.trim_start_matches('\u{feff}').lines().enumerate() {
         let line_number = index + 1;
@@ -1071,10 +1248,38 @@ fn read_pulse_plan(
             continue;
         }
         let fail = |message: &str| format!("plan line {line_number}: {message}");
+        let fields: Vec<_> = line.split_whitespace().collect();
+        if let Some(value) = parse_pulse_observation(&fields) {
+            if !rows.is_empty() {
+                return Err(fail("observation directives must precede selections"));
+            }
+            if observations.len() >= PULSE_PLAN_MAX_OBSERVATIONS {
+                return Err(fail("observation count exceeds 4096"));
+            }
+            let value = value.map_err(|e| fail(&e))?;
+            let key = value.key();
+            if let Some(&previous) = seen.get(&key) {
+                let previous = &observations[previous];
+                let kind = if previous.value == value {
+                    "duplicate"
+                } else {
+                    "conflicting"
+                };
+                return Err(fail(&format!(
+                    "{kind} observation (previous plan line {})",
+                    previous.line
+                )));
+            }
+            seen.insert(key, observations.len());
+            observations.push(PulseObservationRow {
+                line: line_number,
+                value,
+            });
+            continue;
+        }
         if rows.len() >= PULSE_PLAN_MAX_SELECTIONS {
             return Err(fail("selection count exceeds 4096"));
         }
-        let fields: Vec<_> = line.split_whitespace().collect();
         if fields.len() != 5 {
             return Err(fail(
                 "expected index TAG first_hour interval_hours last_hour",
@@ -1094,11 +1299,7 @@ fn read_pulse_plan(
             .try_into()
             .map_err(|_| fail("declaration index overflow"))?;
         let tag = fields[1];
-        if tag.len() != 3
-            || !tag
-                .bytes()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-        {
+        if !pulse_plan_tag(tag) {
             return Err(fail("expected a three-character uppercase country tag"));
         }
         let first = GameHour(num(fields[2], "first hour")?);
@@ -1145,7 +1346,82 @@ fn read_pulse_plan(
     if rows.is_empty() {
         return Err("plan contains no selections".into());
     }
-    Ok(rows)
+    Ok(PulsePlanInput { rows, observations })
+}
+
+fn apply_pulse_observations(
+    world: &mut hoi4_data_engine::runtime::RuntimeWorld,
+    observations: &[PulseObservationRow],
+) -> Result<(), String> {
+    use hoi4_data_engine::{effects::RuntimeFacts, runtime::RuntimeWorld, triggers::Scope};
+    use std::collections::btree_map::Entry;
+    fn insert<K: Ord, V: PartialEq>(
+        map: &mut std::collections::BTreeMap<K, V>,
+        key: K,
+        value: V,
+    ) -> Result<(), String> {
+        match map.entry(key) {
+            Entry::Vacant(entry) => {
+                entry.insert(value);
+                Ok(())
+            }
+            Entry::Occupied(entry) if entry.get() == &value => {
+                Err("duplicate known observation from initialized history/world".into())
+            }
+            Entry::Occupied(_) => {
+                Err("conflicting known observation from initialized history/world".into())
+            }
+        }
+    }
+    fn country<'w>(world: &'w mut RuntimeWorld, tag: &str) -> Result<&'w mut RuntimeFacts, String> {
+        let facts = world
+            .countries
+            .get_mut(tag)
+            .ok_or_else(|| format!("unknown country {tag}"))?;
+        if facts.triggers.scope != Scope::Country
+            || facts.triggers.country.tag.as_deref() != Some(tag)
+        {
+            return Err(format!("unverified initialized country scope {tag}"));
+        }
+        Ok(facts)
+    }
+    for row in observations {
+        let mut apply = || -> Result<(), String> {
+            match &row.value {
+                PulseObservation::GlobalFlag { name, value } => {
+                    insert(&mut world.global_flags, name.clone(), *value)
+                }
+                PulseObservation::CountryFlag { tag, name, value } => insert(
+                    &mut country(world, tag)?.triggers.country.flags,
+                    name.clone(),
+                    *value,
+                ),
+                PulseObservation::CountrySurrender { tag, scaled } => {
+                    let slot = &mut country(world, tag)?.triggers.country.surrender_progress;
+                    let value = *scaled as f64 / 1000.0;
+                    match *slot {
+                        Some(old) if old == value => {
+                            Err("duplicate known observation from initialized history/world".into())
+                        }
+                        Some(_) => Err(
+                            "conflicting known observation from initialized history/world".into(),
+                        ),
+                        None => {
+                            *slot = Some(value);
+                            Ok(())
+                        }
+                    }
+                }
+                PulseObservation::CountryVariable { tag, name, scaled } => insert(
+                    &mut country(world, tag)?.variables,
+                    name.clone(),
+                    *scaled as f64 / 1000.0,
+                ),
+            }
+        };
+        apply().map_err(|e| format!("plan line {}: {e}", row.line))?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -1211,14 +1487,22 @@ fn run_pulse_plan_cli(root: &std::path::Path, flags: &[std::ffi::OsString]) -> R
         runtime::RuntimeWorld,
     };
     let (epoch, calendar) = parse_pulse_calendar(&flags[2], &flags[3])?;
-    let rows = read_pulse_plan(std::path::Path::new(&flags[1]), &calendar)?;
+    let PulsePlanInput { rows, observations } =
+        read_pulse_plan(std::path::Path::new(&flags[1]), &calendar)?;
     let catalog = load_pulse_catalog(root)?;
     // Validate each explicit selection before any execution, with line-specific diagnostics.
     for row in &rows {
         PulsePlan::new(&catalog, vec![row.selection.clone()])
             .map_err(|e| format!("plan line {}: invalid selected pulse: {e:?}", row.line))?;
     }
-    let world = RuntimeWorld::load(root, epoch)?;
+    let mut world = RuntimeWorld::load(root, epoch)?;
+    apply_pulse_observations(&mut world, &observations)?;
+    if !observations.is_empty() {
+        println!(
+            "Explicit caller observations: {}; supplied input facts only, missing observations remain unknown. No campaign or historical accuracy inferred.",
+            observations.len()
+        );
+    }
     let end = rows
         .iter()
         .map(|r| r.last)

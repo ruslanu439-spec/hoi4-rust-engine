@@ -37,10 +37,10 @@ fn catalog() -> Catalog {
         }
         country_event={id=global_fixture.4 is_triggered_only=yes hidden=yes
             immediate={if={limit={has_global_flag=open} set_country_flag=before}
-                set_global_flag=forbidden set_country_flag=after}}
+                unsupported_fixture=yes set_global_flag=forbidden set_country_flag=after}}
         country_event={id=global_fixture.5 is_triggered_only=yes
             option={trigger={has_global_flag=open} set_country_flag=before_option
-                clr_global_flag=open set_country_flag=after_option}}
+                unsupported_fixture=yes clr_global_flag=open set_country_flag=after_option}}
     "#));
     c.finish();
     c
@@ -251,7 +251,7 @@ fn state_event_gates_use_canonical_state_observations_and_shared_globals() {
 }
 
 #[test]
-fn global_writes_remain_unsupported_and_event_prefix_halt_is_sticky() {
+fn unreached_global_writes_do_not_mutate_and_event_prefix_halt_is_sticky() {
     let c = catalog();
     let mut r = EventRuntime::new(&c);
     let mut w = world();
