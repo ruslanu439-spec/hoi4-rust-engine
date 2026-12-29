@@ -1401,6 +1401,8 @@ pub struct ProductionBook {
     hour: u64,
     lines: BTreeMap<String, NamedCreditLine>,
     stock: BTreeMap<ProductionKey, u64>,
+    next_stock_escrow_id: u64,
+    pending_stock_escrows: BTreeMap<u64, PendingStockEscrow>,
 }
 
 impl ProductionBook {
@@ -1409,6 +1411,8 @@ impl ProductionBook {
             hour: start_hour,
             lines: BTreeMap::new(),
             stock: BTreeMap::new(),
+            next_stock_escrow_id: 1,
+            pending_stock_escrows: BTreeMap::new(),
         }
     }
 
@@ -2607,5 +2611,475 @@ impl ObservedEconomyBook {
             &mut self.production,
             &mut self.manpower,
         )
+    }
+}
+
+#[cfg(test)]
+mod stock_escrow_tests {
+    use super::*;
+
+    fn stock(country: &str, equipment: &str) -> ProductionKey {
+        ProductionKey {
+            country: country.into(),
+            equipment: equipment.into(),
+        }
+    }
+
+    fn fixture_book(source: u64, destination: u64) -> ProductionBook {
+        let mut book = ProductionBook::new(0);
+        book.observe_initial_stock(stock("AAA", "item"), source)
+            .unwrap();
+        book.observe_initial_stock(stock("BBB", "item"), destination)
+            .unwrap();
+        book
+    }
+
+    #[test]
+    fn stock_escrow_debits_once_and_exact_terminal_clock_imports_once() {
+        let mut book = fixture_book(5, 0);
+        let src = stock("AAA", "item");
+        let dst = stock("BBB", "item");
+        let ticket = book.reserve_stock_escrow(&src, &dst, 3, 0, 2).unwrap();
+        assert_eq!(ticket.id(), 1);
+        assert_eq!(ticket.quantity(), 3);
+        assert_eq!(ticket.source(), &src);
+        assert_eq!(ticket.destination(), &dst);
+        assert_eq!(ticket.dispatch_hour(), 0);
+        assert_eq!(ticket.due_hour(), 2);
+        assert_eq!(ticket.source_before(), 5);
+        assert_eq!(ticket.source_after(), 2);
+        assert_eq!(ticket.destination_at_dispatch(), 0);
+        assert_eq!(book.stock_count(&src), Some(2));
+        assert_eq!(book.stock_count(&dst), Some(0));
+        assert_eq!(book.pending_stock_escrow_count(), 1);
+        let before = book.clone();
+        assert_eq!(
+            book.settle_stock_escrow(&ticket),
+            Err(StockTransferError::SettlementClockMismatch { current: 0, due: 2 })
+        );
+        assert_eq!(book, before);
+        book.apply_slice(1, &[]).unwrap();
+        book.validate_pending_stock_escrow(&ticket).unwrap();
+        assert_eq!(book.stock_count(&dst), Some(0));
+        book.apply_slice(2, &[]).unwrap();
+        let imported = book.settle_stock_escrow(&ticket).unwrap();
+        assert_eq!(imported.quantity, 3);
+        assert_eq!(imported.destination_before, 0);
+        assert_eq!(imported.destination_after, 3);
+        assert_eq!(book.stock_count(&dst), Some(3));
+        assert_eq!(book.pending_stock_escrow_count(), 0);
+        let before = book.clone();
+        assert_eq!(
+            book.settle_stock_escrow(&ticket),
+            Err(StockTransferError::MissingOrSettledEscrow { id: 1 })
+        );
+        assert_eq!(book, before);
+        let second = book.reserve_stock_escrow(&src, &dst, 1, 2, 3).unwrap();
+        assert_eq!(second.id(), 2);
+        drop(second);
+        assert_eq!(book.stock_count(&src), Some(1));
+        assert_eq!(book.stock_count(&dst), Some(3));
+        assert_eq!(book.pending_stock_escrow_count(), 1);
+    }
+
+    #[test]
+    fn stock_escrow_invalid_inputs_and_id_overflow_leave_book_unchanged() {
+        let mut book = fixture_book(5, 0);
+        let a = stock("AAA", "item");
+        let b = stock("BBB", "item");
+        let before = book.clone();
+        for (src, dst, qty, dispatch, due) in [
+            (a.clone(), b.clone(), 0, 0, 1),
+            (a.clone(), b.clone(), 6, 0, 1),
+            (a.clone(), b.clone(), 1, 1, 2),
+            (a.clone(), b.clone(), 1, 0, 0),
+            (a.clone(), stock("CCC", "item"), 1, 0, 1),
+            (stock("CCC", "item"), b.clone(), 1, 0, 1),
+            (a.clone(), a.clone(), 1, 0, 1),
+            (a.clone(), stock("BBB", "other"), 1, 0, 1),
+            (stock("bad", "item"), b.clone(), 1, 0, 1),
+        ] {
+            assert!(
+                book.reserve_stock_escrow(&src, &dst, qty, dispatch, due)
+                    .is_err()
+            );
+            assert_eq!(book, before);
+        }
+        book.next_stock_escrow_id = u64::MAX;
+        let before = book.clone();
+        assert!(matches!(
+            book.reserve_stock_escrow(&a, &b, 1, 0, 1),
+            Err(StockTransferError::EscrowIdOverflow)
+        ));
+        assert_eq!(book, before);
+
+        let mut full = fixture_book(1, u64::MAX);
+        let before = full.clone();
+        assert!(matches!(
+            full.reserve_stock_escrow(&a, &b, 1, 0, 1),
+            Err(StockTransferError::DestinationOverflow { .. })
+        ));
+        assert_eq!(full, before);
+    }
+
+    #[test]
+    fn stock_escrow_foreign_identical_numeric_id_rejected_but_explicit_branch_preserves_witness() {
+        let mut first = fixture_book(5, 0);
+        let mut foreign = fixture_book(5, 0);
+        let src = stock("AAA", "item");
+        let dst = stock("BBB", "item");
+        let ticket = first.reserve_stock_escrow(&src, &dst, 3, 0, 1).unwrap();
+        let foreign_ticket = foreign.reserve_stock_escrow(&src, &dst, 3, 0, 1).unwrap();
+        assert_eq!(ticket.id(), foreign_ticket.id());
+        assert_eq!(
+            foreign.validate_pending_stock_escrow(&ticket),
+            Err(StockTransferError::ForeignTicket { id: 1 })
+        );
+        foreign.apply_slice(1, &[]).unwrap();
+        let before = foreign.clone();
+        assert_eq!(
+            foreign.settle_stock_escrow(&ticket),
+            Err(StockTransferError::ForeignTicket { id: 1 })
+        );
+        assert_eq!(foreign, before);
+        let mut branch = first.clone();
+        first.apply_slice(1, &[]).unwrap();
+        branch.apply_slice(1, &[]).unwrap();
+        first.settle_stock_escrow(&ticket).unwrap();
+        branch.settle_stock_escrow(&ticket).unwrap();
+        assert_eq!(first, branch);
+        assert_eq!(first.stock_count(&dst), Some(3));
+    }
+
+    #[test]
+    fn stock_escrow_destination_overflow_at_import_keeps_pending_for_same_due_hour_retry() {
+        let mut book = fixture_book(1, u64::MAX - 1);
+        let src = stock("AAA", "item");
+        let dst = stock("BBB", "item");
+        let other = stock("CCC", "item");
+        book.observe_initial_stock(other.clone(), 0).unwrap();
+        book.add_line(
+            "dest-credit",
+            dst.clone(),
+            CreditProgress::from_observed_effective_cost(1, 0).unwrap(),
+        )
+        .unwrap();
+        let ticket = book.reserve_stock_escrow(&src, &dst, 1, 0, 1).unwrap();
+        book.apply_slice(
+            1,
+            &[LineCredit {
+                line: "dest-credit",
+                credit_milli: 1,
+            }],
+        )
+        .unwrap();
+        book.validate_pending_stock_escrow(&ticket).unwrap();
+        let before = book.clone();
+        assert!(matches!(
+            book.settle_stock_escrow(&ticket),
+            Err(StockTransferError::DestinationOverflow { .. })
+        ));
+        assert_eq!(book, before);
+        assert_eq!(book.pending_stock_escrow_count(), 1);
+        // Explicitly reserve another distinct export, freeing one count.
+        let second = book.reserve_stock_escrow(&dst, &other, 1, 1, 2).unwrap();
+        assert_eq!(second.id(), 2);
+        book.settle_stock_escrow(&ticket).unwrap();
+        assert_eq!(book.stock_count(&dst), Some(u64::MAX));
+        assert_eq!(book.stock_count(&other), Some(0));
+        assert_eq!(book.pending_stock_escrow_count(), 1);
+    }
+}
+
+/// Errors for the explicit stock escrow arithmetic. Route/capacity/endpoint
+/// checks belong to the separate transport projection; this ledger does not
+/// infer game supply, access, replenishment or province stockpiles.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StockTransferError {
+    InvalidKey {
+        key: ProductionKey,
+    },
+    IncompatibleKeys {
+        source: ProductionKey,
+        destination: ProductionKey,
+    },
+    ZeroQuantity,
+    DispatchClockMismatch {
+        current: u64,
+        requested: u64,
+    },
+    InvalidDueHour {
+        dispatch: u64,
+        due: u64,
+    },
+    MissingStock {
+        key: ProductionKey,
+    },
+    InsufficientSourceStock {
+        key: ProductionKey,
+        available: u64,
+        requested: u64,
+    },
+    DestinationOverflow {
+        key: ProductionKey,
+        available: u64,
+        incoming: u64,
+    },
+    EscrowIdOverflow,
+    MissingOrSettledEscrow {
+        id: u64,
+    },
+    ForeignTicket {
+        id: u64,
+    },
+    SettlementClockMismatch {
+        current: u64,
+        due: u64,
+    },
+}
+
+impl std::fmt::Display for StockTransferError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+impl std::error::Error for StockTransferError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StockEscrowData {
+    id: u64,
+    source: ProductionKey,
+    destination: ProductionKey,
+    quantity: u64,
+    dispatch_hour: u64,
+    due_hour: u64,
+    source_before: u64,
+    source_after: u64,
+    destination_at_dispatch: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingStockEscrow {
+    data: StockEscrowData,
+    // Value equality keeps a scenario's arithmetic state comparable. Actual
+    // ticket authority additionally requires Arc::ptr_eq; unrelated books
+    // cannot reuse an identical numeric id and metadata.
+    witness: std::sync::Arc<()>,
+}
+
+/// Non-cloneable token issued only by a validated escrow debit. Transport owns
+/// it privately; caller-created hop receipts cannot authorize an import.
+/// Clones of an entire explicit book keep its witness for transactional drafts
+/// or separate caller-created branches, never for double credit in one book.
+#[derive(Debug)]
+pub(crate) struct StockEscrowTicket {
+    data: StockEscrowData,
+    witness: std::sync::Arc<()>,
+}
+
+impl StockEscrowTicket {
+    pub(crate) fn id(&self) -> u64 {
+        self.data.id
+    }
+    pub(crate) fn quantity(&self) -> u64 {
+        self.data.quantity
+    }
+    pub(crate) fn source(&self) -> &ProductionKey {
+        &self.data.source
+    }
+    pub(crate) fn destination(&self) -> &ProductionKey {
+        &self.data.destination
+    }
+    pub(crate) fn dispatch_hour(&self) -> u64 {
+        self.data.dispatch_hour
+    }
+    pub(crate) fn due_hour(&self) -> u64 {
+        self.data.due_hour
+    }
+    pub(crate) fn source_before(&self) -> u64 {
+        self.data.source_before
+    }
+    pub(crate) fn source_after(&self) -> u64 {
+        self.data.source_after
+    }
+    pub(crate) fn destination_at_dispatch(&self) -> u64 {
+        self.data.destination_at_dispatch
+    }
+}
+
+/// Settlement of one exact scenario stock transfer, not a game import.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StockImportReceipt {
+    pub id: u64,
+    pub source: ProductionKey,
+    pub destination: ProductionKey,
+    pub quantity: u64,
+    pub dispatch_hour: u64,
+    pub due_hour: u64,
+    pub destination_before: u64,
+    pub destination_after: u64,
+}
+
+impl ProductionBook {
+    /// Number of outbound stock debits awaiting their one terminal settlement.
+    /// Dropping a transport object never refunds or implicitly credits stock.
+    pub fn pending_stock_escrow_count(&self) -> usize {
+        self.pending_stock_escrows.len()
+    }
+
+    /// Exact positive same-item transfer between distinct explicitly known
+    /// country stocks. The source is debited at the current book hour; the
+    /// destination count is unchanged until terminal settlement at due_hour.
+    /// Route validation, full observed capacity, and endpoint identity are
+    /// prerequisites established separately by the transport caller.
+    pub(crate) fn reserve_stock_escrow(
+        &mut self,
+        source: &ProductionKey,
+        destination: &ProductionKey,
+        quantity: u64,
+        dispatch_hour: u64,
+        due_hour: u64,
+    ) -> Result<StockEscrowTicket, StockTransferError> {
+        use StockTransferError::*;
+        for key in [source, destination] {
+            if !key.valid() {
+                return Err(InvalidKey { key: key.clone() });
+            }
+        }
+        if source.country == destination.country || source.equipment != destination.equipment {
+            return Err(IncompatibleKeys {
+                source: source.clone(),
+                destination: destination.clone(),
+            });
+        }
+        if quantity == 0 {
+            return Err(ZeroQuantity);
+        }
+        if dispatch_hour != self.hour {
+            return Err(DispatchClockMismatch {
+                current: self.hour,
+                requested: dispatch_hour,
+            });
+        }
+        if due_hour <= dispatch_hour {
+            return Err(InvalidDueHour {
+                dispatch: dispatch_hour,
+                due: due_hour,
+            });
+        }
+        let source_before = self.stock_count(source).ok_or_else(|| MissingStock {
+            key: source.clone(),
+        })?;
+        let destination_at_dispatch =
+            self.stock_count(destination).ok_or_else(|| MissingStock {
+                key: destination.clone(),
+            })?;
+        let source_after =
+            source_before
+                .checked_sub(quantity)
+                .ok_or_else(|| InsufficientSourceStock {
+                    key: source.clone(),
+                    available: source_before,
+                    requested: quantity,
+                })?;
+        // Validate the observed receiver at dispatch as well as again at
+        // terminal arrival, since later explicit credits can fill its count.
+        destination_at_dispatch
+            .checked_add(quantity)
+            .ok_or_else(|| DestinationOverflow {
+                key: destination.clone(),
+                available: destination_at_dispatch,
+                incoming: quantity,
+            })?;
+        let id = self.next_stock_escrow_id;
+        let next_id = id.checked_add(1).ok_or(EscrowIdOverflow)?;
+        let data = StockEscrowData {
+            id,
+            source: source.clone(),
+            destination: destination.clone(),
+            quantity,
+            dispatch_hour,
+            due_hour,
+            source_before,
+            source_after,
+            destination_at_dispatch,
+        };
+        let witness = std::sync::Arc::new(());
+        let ticket = StockEscrowTicket {
+            data: data.clone(),
+            witness: witness.clone(),
+        };
+        // All validations have completed. IDs only increase and are never
+        // reused on settlement, so adding this record cannot replace one.
+        *self.stock.get_mut(source).expect("validated source stock") = source_after;
+        self.pending_stock_escrows
+            .insert(id, PendingStockEscrow { data, witness });
+        self.next_stock_escrow_id = next_id;
+        Ok(ticket)
+    }
+
+    /// Check only pending identity and exact immutable metadata, permitting
+    /// transport to verify an in-transit ticket without crediting anything or
+    /// requiring that the receiver's final-time state is already available.
+    pub(crate) fn validate_pending_stock_escrow(
+        &self,
+        ticket: &StockEscrowTicket,
+    ) -> Result<(), StockTransferError> {
+        let id = ticket.id();
+        let pending = self
+            .pending_stock_escrows
+            .get(&id)
+            .ok_or(StockTransferError::MissingOrSettledEscrow { id })?;
+        if !std::sync::Arc::ptr_eq(&pending.witness, &ticket.witness) || pending.data != ticket.data
+        {
+            return Err(StockTransferError::ForeignTicket { id });
+        }
+        Ok(())
+    }
+
+    /// Import only on behalf of the transport's validated terminal receipt.
+    /// The caller must explicitly align the book's hour to the exact due
+    /// hour; no late credit/backdate is inferred. A capacity or stock
+    /// overflow leaves the escrow pending, permitting same-hour retry.
+    /// A successful import removes the pending ticket permanently.
+    pub(crate) fn settle_stock_escrow(
+        &mut self,
+        ticket: &StockEscrowTicket,
+    ) -> Result<StockImportReceipt, StockTransferError> {
+        use StockTransferError::*;
+        self.validate_pending_stock_escrow(ticket)?;
+        if self.hour != ticket.due_hour() {
+            return Err(SettlementClockMismatch {
+                current: self.hour,
+                due: ticket.due_hour(),
+            });
+        }
+        let destination = ticket.destination();
+        let destination_before = self.stock_count(destination).ok_or_else(|| MissingStock {
+            key: destination.clone(),
+        })?;
+        let destination_after = destination_before
+            .checked_add(ticket.quantity())
+            .ok_or_else(|| DestinationOverflow {
+                key: destination.clone(),
+                available: destination_before,
+                incoming: ticket.quantity(),
+            })?;
+        let receipt = StockImportReceipt {
+            id: ticket.id(),
+            source: ticket.source().clone(),
+            destination: destination.clone(),
+            quantity: ticket.quantity(),
+            dispatch_hour: ticket.dispatch_hour(),
+            due_hour: ticket.due_hour(),
+            destination_before,
+            destination_after,
+        };
+        *self
+            .stock
+            .get_mut(destination)
+            .expect("validated destination stock") = destination_after;
+        self.pending_stock_escrows.remove(&receipt.id);
+        Ok(receipt)
     }
 }

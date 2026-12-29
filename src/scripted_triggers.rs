@@ -815,6 +815,9 @@ fn validate_effect_ladder(
     };
     let mut i = 0;
     while i < entries.len() {
+        if crate::scripted_effects::wrapper_shape(&entries[i]) == Some(false) {
+            return Err(error(i));
+        }
         match effect_control(&entries[i]) {
             Some("if") => {
                 let mut end = i + 1;
@@ -903,7 +906,8 @@ impl ScriptedTriggerCatalog {
     /// Stage trigger-only expansion inside exact supported IF/ELSE_IF limit
     /// members of a fresh owned scripted-effect expansion. Revalidate the
     /// effect-list control shapes even though normal expansion already does.
-    /// Unknown scope/operand blocks remain untouched. Any failure consumes the
+    /// Exact hidden_effect lists remain same-scope; tooltip and unknown
+    /// scope/operand blocks remain untouched. Any failure consumes the
     /// candidate without returning a partially modified AST.
     pub fn expand_effect_limits(
         &self,
@@ -972,7 +976,7 @@ impl LimitPreparation<'_> {
         for (index, entry) in entries.iter_mut().enumerate() {
             let kind = match effect_control(entry) {
                 Some("if" | "else_if") => 1,
-                Some("else") => 2,
+                Some("else" | "hidden_effect") => 2,
                 _ => continue,
             };
             let path = child(parent, offset + index);

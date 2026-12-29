@@ -41,6 +41,7 @@ pub enum ResolveError {
     MissingSource,
     UnparsedSource,
     InvalidCall,
+    ReservedName,
     MissingDefinition,
     DuplicateDefinition { count: usize },
     InvalidDefinition,
@@ -260,6 +261,9 @@ impl ScriptedEffectCatalog {
     pub fn resolve(&self, source: &Path, call: &Entry) -> Result<ResolvedEffect<'_>, ResolveError> {
         let source = selected_source(source).ok_or(ResolveError::InvalidSource)?;
         let name = literal_call(call).ok_or(ResolveError::InvalidCall)?;
+        if wrapper_name(name) {
+            return Err(ResolveError::ReservedName);
+        }
         let file = self.files.get(&source).ok_or_else(|| {
             if self.attempted.contains(&source) {
                 ResolveError::UnparsedSource
@@ -519,6 +523,28 @@ fn control_entry(entry: &Entry) -> Option<&str> {
     assignment(entry).map(|(key, _, _)| expanded_control(key))
 }
 
+fn wrapper_name(key: &str) -> bool {
+    matches!(
+        key,
+        "hidden_effect" | "effect_tooltip" | "custom_effect_tooltip"
+    )
+}
+
+/// Recognize only exact documented headless wrapper shapes. The bound
+/// localization block/dynamic operand forms are outside this projection.
+pub(crate) fn wrapper_shape(entry: &Entry) -> Option<bool> {
+    let (name, _) = named_entry(entry)?;
+    if !wrapper_name(name) {
+        return None;
+    }
+    Some(match assignment(entry) {
+        Some(("hidden_effect" | "effect_tooltip", "=", Value::Block(_))) => true,
+        Some(("custom_effect_tooltip", "=", Value::Atom(atom))) => {
+            crate::triggers::literal_symbol(atom)
+        }
+        _ => false,
+    })
+}
 fn child_path(path: &[usize], child: usize) -> Vec<usize> {
     let mut next = path.to_vec();
     next.push(child);
@@ -540,8 +566,9 @@ struct Expansion<'a> {
 impl ScriptedEffectCatalog {
     /// Construct an explicit same-scope expansion, not an original-engine
     /// resolver. Only caller-selected names in effect-list positions expand.
-    /// All branches are checked statically (including ones that would be
-    /// skipped by a later preview). Predicates and other block operands,
+    /// All branches (including exact same-scope hidden_effect body lists)
+    /// are checked statically, including later-skipped ones. Tooltip bodies,
+    /// predicates and other block operands,
     /// including unknown scope handlers, remain exact and opaque.
     pub fn expand(
         &self,
@@ -795,6 +822,36 @@ impl Expansion<'_> {
                     op: op.into(),
                     value: Value::Block(next),
                 });
+                continue;
+            }
+            if let Some(valid) = wrapper_shape(entry) {
+                if !valid {
+                    return Err(ExpansionError::MalformedControl { at });
+                }
+                let (key, op, value) = assignment(entry)
+                    .ok_or_else(|| ExpansionError::MalformedControl { at: at.clone() })?;
+                // A catalog declaration of a builtin is ambiguous; explicit
+                // binding is forbidden, so never silently shadow either side.
+                if self.known.contains(key) {
+                    return Err(ExpansionError::UnselectedCall {
+                        name: key.into(),
+                        at,
+                    });
+                }
+                if let ("hidden_effect", Value::Block(body)) = (key, value) {
+                    self.record(&at, &path)?;
+                    self.bytes(key.len() + op.len(), &at)?;
+                    let mut next = Vec::new();
+                    self.list(body, tree, &at.path, 0, &path, &mut next)?;
+                    output.push(Entry::Assign {
+                        key: key.into(),
+                        op: op.into(),
+                        value: Value::Block(next),
+                    });
+                } else {
+                    // Tooltip entries are presentation, not effect lists.
+                    output.push(self.clone_entry(entry, &at, &path)?);
+                }
                 continue;
             }
             if let Some((name, _)) = named_entry(entry) {

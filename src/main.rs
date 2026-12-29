@@ -1,7 +1,7 @@
 use hoi4_data_engine::{WorldMap, script::audit_original_scripts, topology::Topology};
 use std::{path::PathBuf, process::ExitCode, time::Instant};
-const PULSE_PLAN_USAGE: &str = "Usage: hoi4-data-engine <installation> --pulse-plan-calendar <plan.txt> <epoch YYYY.M.D> <gregorian|noleap>\nPlan lines: <declaration_index> <TAG> <first_hour> <interval_hours> <last_hour>. Optional first directive: routing literal (explicit top-level country/state wrappers; default local-only; nested/dynamic scopes unsupported). Optional explicit scripted_effect NAME FILENAME and scripted_trigger NAME FILENAME mappings before observations/selections (exact direct .txt basename in common/scripted_effects or common/scripted_triggers; quote a basename containing spaces, no implicit name resolution). Optional caller observations BEFORE selections: global_flag NAME yes|no; country_flag TAG NAME yes|no; country_surrender TAG DECIMAL (0..1); country_variable TAG NAME DECIMAL (signed, abs<=999999.999). Decimal values use an integer part and at most 3 fractional digits; do not infer missing observations or override known history. Zero interval requires equal first/last (one shot); blank and # comment lines allowed. Explicit caller order for ties; no original dispatch inferred. Limits: 1 MiB plan, 1024 combined scripted-effect/trigger mappings, 4096 observations, 4096 selections, 1000000 occurrences; receipt batches <= 4096.";
-const EVENT_CLI_USAGE: &str = "Usage: hoi4-data-engine <installation> --event-list <offset> <limit 1..256> | --event-inspect <call-index> <TAG> <history-epoch YYYY.M.D> | --event-run <call-index> <TAG> <history-epoch YYYY.M.D> <start-hour> <through-hour> confirmed [option-ordinal] [--observations FILE]\nOptional observations-only file: global_flag NAME yes|no, country_flag TAG NAME yes|no, country_surrender TAG DECIMAL, country_variable TAG NAME DECIMAL; country facts must target TAG; max 1 MiB/4096 observations.\nThe literal confirmed token declares that the caller reached the exact indexed invocation in this country scope. Explicit hours only, no random draws, automatic dispatch, or automatic option choice. Epoch loads history; no runtime calendar or date observation inferred. Options are zero-based and require an observed true gate.";
+const PULSE_PLAN_USAGE: &str = "Usage: hoi4-data-engine <installation> --pulse-plan-calendar <plan.txt> <epoch YYYY.M.D> <gregorian|noleap>\nPlan lines: <declaration_index> <TAG> <first_hour> <interval_hours> <last_hour>. Optional first directive: routing literal (explicit literal country/state wrappers in root and selected branch bodies; default local-only; directly nested/dynamic scopes unsupported). Optional explicit scripted_effect NAME FILENAME and scripted_trigger NAME FILENAME mappings before observations/selections (exact direct .txt basename in common/scripted_effects or common/scripted_triggers; quote a basename containing spaces, no implicit name resolution). Optional caller observations BEFORE selections: global_flag NAME yes|no; country_flag TAG NAME yes|no; country_surrender TAG DECIMAL (0..1); country_variable TAG NAME DECIMAL (signed, abs<=999999.999); country_idea TAG NAME yes|no (observation only); country_political_power TAG DECIMAL (-500..2000). Decimal values use an integer part and at most 3 fractional digits; do not infer missing observations or override known history. Zero interval requires equal first/last (one shot); blank and # comment lines allowed. Explicit caller order for ties; no original dispatch inferred. Limits: 1 MiB plan, 1024 combined scripted-effect/trigger mappings, 4096 observations, 4096 selections, 1000000 occurrences; receipt batches <= 4096.";
+const EVENT_CLI_USAGE: &str = "Usage: hoi4-data-engine <installation> --event-list <offset> <limit 1..256> | --event-inspect <call-index> <TAG> <history-epoch YYYY.M.D> | --event-run <call-index> <TAG> <history-epoch YYYY.M.D> <start-hour> <through-hour> confirmed [option-ordinal] [--observations FILE]\nOptional observations-only file: global_flag NAME yes|no, country_flag TAG NAME yes|no, country_surrender TAG DECIMAL, country_variable TAG NAME DECIMAL, country_idea TAG NAME yes|no, country_political_power TAG DECIMAL; country facts must target TAG; max 1 MiB/4096 observations.\nThe literal confirmed token declares that the caller reached the exact indexed invocation in this country scope. Explicit hours only, no random draws, automatic dispatch, or automatic option choice. Epoch loads history; no runtime calendar or date observation inferred. Options are zero-based and require an observed true gate.";
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
     let Some(arg) = args.next() else {
@@ -1088,6 +1088,15 @@ enum PulseObservation {
         name: String,
         scaled: i64,
     },
+    CountryIdea {
+        tag: String,
+        name: String,
+        value: bool,
+    },
+    CountryPoliticalPower {
+        tag: String,
+        scaled: i64,
+    },
 }
 impl PulseObservation {
     fn key(&self) -> (u8, String, String) {
@@ -1096,6 +1105,8 @@ impl PulseObservation {
             Self::CountryFlag { tag, name, .. } => (1, tag.clone(), name.clone()),
             Self::CountrySurrender { tag, .. } => (2, tag.clone(), String::new()),
             Self::CountryVariable { tag, name, .. } => (3, tag.clone(), name.clone()),
+            Self::CountryIdea { tag, name, .. } => (4, tag.clone(), name.clone()),
+            Self::CountryPoliticalPower { tag, .. } => (5, tag.clone(), String::new()),
         }
     }
 }
@@ -1238,7 +1249,12 @@ fn parse_pulse_observation(fields: &[&str]) -> Option<Result<PulseObservation, S
     let directive = *fields.first()?;
     if !matches!(
         directive,
-        "global_flag" | "country_flag" | "country_surrender" | "country_variable"
+        "global_flag"
+            | "country_flag"
+            | "country_surrender"
+            | "country_variable"
+            | "country_idea"
+            | "country_political_power"
     ) {
         return None;
     }
@@ -1272,6 +1288,21 @@ fn parse_pulse_observation(fields: &[&str]) -> Option<Result<PulseObservation, S
                 name: symbol(name)?,
                 value: yes_no(value)?,
             }),
+            ("country_idea", [_, country, name, value]) => Ok(PulseObservation::CountryIdea {
+                tag: tag(country)?,
+                name: symbol(name)?,
+                value: yes_no(value)?,
+            }),
+            ("country_political_power", [_, country, value]) => {
+                let scaled = pulse_observation_decimal(value)?;
+                if !(-500_000..=2_000_000).contains(&scaled) {
+                    return Err("country_political_power must be in the range -500..2000".into());
+                }
+                Ok(PulseObservation::CountryPoliticalPower {
+                    tag: tag(country)?,
+                    scaled,
+                })
+            }
             ("country_surrender", [_, country, value]) => {
                 let scaled = pulse_observation_decimal(value)?;
                 if !(0..=1000).contains(&scaled) {
@@ -1560,6 +1591,27 @@ fn apply_pulse_observations(
                     name.clone(),
                     *value,
                 ),
+                PulseObservation::CountryIdea { tag, name, value } => insert(
+                    &mut country(world, tag)?.triggers.country.ideas,
+                    name.clone(),
+                    *value,
+                ),
+                PulseObservation::CountryPoliticalPower { tag, scaled } => {
+                    let slot = &mut country(world, tag)?.country_political_power;
+                    let value = *scaled as f64 / 1000.0;
+                    match *slot {
+                        Some(old) if old == value => {
+                            Err("duplicate known observation from initialized history/world".into())
+                        }
+                        Some(_) => Err(
+                            "conflicting known observation from initialized history/world".into(),
+                        ),
+                        None => {
+                            *slot = Some(value);
+                            Ok(())
+                        }
+                    }
+                }
                 PulseObservation::CountrySurrender { tag, scaled } => {
                     let slot = &mut country(world, tag)?.triggers.country.surrender_progress;
                     let value = *scaled as f64 / 1000.0;
@@ -1687,7 +1739,7 @@ fn run_pulse_plan_cli(root: &std::path::Path, flags: &[std::ffi::OsString]) -> R
     if literal_routing {
         runner = runner.with_literal_scope_blocks();
         println!(
-            "Explicit caller routing: literal top-level country/state wrappers; dynamic/nested scopes are unsupported. No automatic game routing inferred."
+            "Explicit caller routing: literal country/state wrappers in root and selected branch bodies; directly nested/dynamic scopes are unsupported. No automatic game routing inferred."
         );
     }
     if !scripted_bindings.is_empty() || !scripted_trigger_bindings.is_empty() {
@@ -2160,11 +2212,13 @@ fn read_event_observations(
             return Err(fail("observation count exceeds 4096"));
         }
         let fields: Vec<_> = line.split_whitespace().collect();
-        let value=parse_pulse_observation(&fields).ok_or_else(||fail("only global_flag, country_flag, country_surrender or country_variable directives are allowed"))?.map_err(|e|fail(&e))?;
+        let value=parse_pulse_observation(&fields).ok_or_else(||fail("only global_flag, country_flag, country_surrender, country_variable, country_idea or country_political_power directives are allowed"))?.map_err(|e|fail(&e))?;
         match &value {
             PulseObservation::CountryFlag { tag, .. }
             | PulseObservation::CountryVariable { tag, .. }
             | PulseObservation::CountrySurrender { tag, .. }
+            | PulseObservation::CountryIdea { tag, .. }
+            | PulseObservation::CountryPoliticalPower { tag, .. }
                 if tag != selected_tag =>
             {
                 return Err(fail(&format!(
@@ -2215,6 +2269,21 @@ fn print_event_observation_outcomes(
                     .countries
                     .get(tag)
                     .and_then(|f| f.triggers.country.flags.get(name))
+            ),
+            PulseObservation::CountryIdea { tag, name, value } => println!(
+                "Caller observation country_idea {tag} {name}: supplied={value}; resulting={:?}",
+                world
+                    .countries
+                    .get(tag)
+                    .and_then(|f| f.triggers.country.ideas.get(name))
+            ),
+            PulseObservation::CountryPoliticalPower { tag, scaled } => println!(
+                "Caller observation country_political_power {tag}: supplied={}; resulting={:?}",
+                *scaled as f64 / 1000.0,
+                world
+                    .countries
+                    .get(tag)
+                    .and_then(|f| f.country_political_power)
             ),
             PulseObservation::CountrySurrender { tag, scaled } => println!(
                 "Caller observation country_surrender {tag}: supplied={}; resulting={:?}",

@@ -9,6 +9,8 @@ use std::{
 pub enum FileKind {
     Events,
     Focus,
+    /// Explicitly supplied on_actions source; never scanned for calls.
+    OnAction,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum EventKind {
@@ -76,6 +78,16 @@ pub struct DelayMetadata {
     pub random_days_hours_exclusive: Option<u64>,
     pub uncertainties: Vec<String>,
 }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExplicitCallError {
+    InvalidPath,
+    InvalidTarget,
+    Parse(String),
+    InvalidShape,
+    UncertainDelay,
+    StaleSource,
+}
+
 #[derive(Debug)]
 pub struct EventCall {
     pub kind: EventKind,
@@ -249,6 +261,7 @@ impl Catalog {
         match kind {
             FileKind::Events => self.attempted_event_files += 1,
             FileKind::Focus => self.attempted_focus_files += 1,
+            FileKind::OnAction => {}
         }
     }
     /// Parse a single file, keep its AST, and index declarations. false means structurally unparseable.
@@ -276,6 +289,7 @@ impl Catalog {
                 self.parsed_focus_files += 1;
                 self.index_focus(file, &entries, &path)
             }
+            FileKind::OnAction => {}
         }
         self.files.push(IndexedFile {
             path,
@@ -283,6 +297,158 @@ impl Catalog {
             entries,
         });
         true
+    }
+    /// Register one caller-selected literal invocation in one supplied direct
+    /// on_actions source. This never walks sibling declarations, evaluates
+    /// guards, infers scope, or automatically schedules events. The caller must
+    /// separately establish that the occurrence was reached and its scope.
+    pub fn select_on_action_call_text(
+        &mut self,
+        path: PathBuf,
+        text: &str,
+        entry_path: &[usize],
+        expected_kind: EventKind,
+        expected_target: &str,
+    ) -> Result<usize, ExplicitCallError> {
+        use std::path::Component;
+        let mut clean = PathBuf::new();
+        for component in path.components() {
+            match component {
+                Component::Normal(name) => clean.push(name),
+                _ => return Err(ExplicitCallError::InvalidPath),
+            }
+        }
+        if clean.parent() != Some(Path::new("common/on_actions"))
+            || !clean
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("txt"))
+        {
+            return Err(ExplicitCallError::InvalidPath);
+        }
+        if expected_target.is_empty()
+            || !expected_target
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+        {
+            return Err(ExplicitCallError::InvalidTarget);
+        }
+        // Direct wrapper, named hook, direct effect body, selected invocation.
+        if !(4..=64).contains(&entry_path.len()) {
+            return Err(ExplicitCallError::InvalidShape);
+        }
+        let entries = crate::script::parse(text).map_err(ExplicitCallError::Parse)?;
+        let mut list = entries.as_slice();
+        let (last, parents) = entry_path
+            .split_last()
+            .ok_or(ExplicitCallError::InvalidShape)?;
+        for (depth, &index) in parents.iter().enumerate() {
+            let (key, "=", Value::Block(body)) =
+                assignment(list.get(index).ok_or(ExplicitCallError::InvalidShape)?)
+                    .ok_or(ExplicitCallError::InvalidShape)?
+            else {
+                return Err(ExplicitCallError::InvalidShape);
+            };
+            let valid = match depth {
+                0 => key == "on_actions",
+                1 => {
+                    key.starts_with("on_")
+                        && key.len() > 3
+                        && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                }
+                2 => key == "effect",
+                // A caller can explicitly witness a reached dynamic scope, but
+                // declarations nested inside a predicate or presentation
+                // body are never accepted as reached effects here.
+                _ => !matches!(
+                    key.to_ascii_lowercase().as_str(),
+                    "limit"
+                        | "trigger"
+                        | "hidden_trigger"
+                        | "effect_tooltip"
+                        | "custom_effect_tooltip"
+                        | "tooltip"
+                        | "custom_trigger_tooltip"
+                        | "available"
+                        | "potential"
+                        | "allow"
+                        | "bypass"
+                        | "cancel"
+                        | "ai_will_do"
+                        | "mean_time_to_happen"
+                ),
+            };
+            if !valid {
+                return Err(ExplicitCallError::InvalidShape);
+            }
+            list = body;
+        }
+        let Some((key, "=", Value::Block(body))) = list.get(*last).and_then(assignment) else {
+            return Err(ExplicitCallError::InvalidShape);
+        };
+        if EventKind::from_key(key) != Some(expected_kind)
+            || unique_atom(body, "id").as_deref() != Some(expected_target)
+        {
+            return Err(ExplicitCallError::InvalidTarget);
+        }
+        let delay = documented_delay(body);
+        if !delay.uncertainties.is_empty()
+            || delay.base_hours.is_none()
+            || delay.random_hours_exclusive.is_none()
+            || delay.random_days_hours_exclusive.is_none()
+        {
+            return Err(ExplicitCallError::UncertainDelay);
+        }
+
+        let mut matching = self
+            .files
+            .iter()
+            .enumerate()
+            .filter(|(_, file)| file.path == clean);
+        let existing = matching.next();
+        if matching.next().is_some() {
+            return Err(ExplicitCallError::StaleSource);
+        }
+        let file = if let Some((index, prior)) = existing {
+            if prior.kind != FileKind::OnAction || prior.entries != entries {
+                return Err(ExplicitCallError::StaleSource);
+            }
+            index
+        } else {
+            self.files.len()
+        };
+        let source = SourceRef {
+            file,
+            entry_path: entry_path.to_vec(),
+        };
+        if let Some((index, prior)) = self
+            .event_calls
+            .iter()
+            .enumerate()
+            .find(|(_, call)| call.source == source)
+        {
+            if prior.kind == expected_kind
+                && prior.target.as_deref() == Some(expected_target)
+                && prior.delay == delay
+            {
+                return Ok(index);
+            }
+            return Err(ExplicitCallError::StaleSource);
+        }
+        if existing.is_none() {
+            self.files.push(IndexedFile {
+                path: clean,
+                kind: FileKind::OnAction,
+                entries,
+            });
+        }
+        let index = self.event_calls.len();
+        self.event_calls.push(EventCall {
+            kind: expected_kind,
+            target: Some(expected_target.to_owned()),
+            source,
+            delay,
+        });
+        Ok(index)
     }
     fn malformed(&mut self, path: &Path, source: SourceRef, message: String) {
         self.diagnostics.push(Diagnostic {

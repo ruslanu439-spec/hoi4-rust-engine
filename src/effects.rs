@@ -88,20 +88,22 @@ pub enum HaltReason {
 #[derive(Debug)]
 pub struct Halt<'a> {
     pub reason: HaltReason,
-    /// Zero-based source indexes: each intermediate index is the branch entry.
+    /// Zero-based source indexes: each intermediate index is a selected
+    /// branch or transparent hidden-effect wrapper entry.
     pub path: Vec<usize>,
     /// First source entry that was not executed, followed by its block suffix.
     /// For an unknown condition, contains the undecided branch and alternatives.
     /// This is an audit view, not a standalone block to pass back to execute.
     pub pending: &'a [Entry],
-    /// Pending suffixes of enclosing selected branches, nearest first. These
-    /// never include alternatives known not to have run.
+    /// Pending suffixes of enclosing selected branches and hidden-effect
+    /// wrappers, nearest first. Never includes unselected alternatives.
     pub continuations: Vec<&'a [Entry]>,
 }
 
 #[derive(Debug, Default)]
 pub struct ExecutionReport<'a> {
-    /// Successfully interpreted primitive commands, including idempotent ones.
+    /// Successfully interpreted primitive commands, including idempotent
+    /// ones. Transparent wrappers and presentation-only metadata count zero.
     pub applied: usize,
     /// Selected bodies, even if execution stopped partway through one.
     pub selected_branches: usize,
@@ -225,6 +227,47 @@ fn sequence<'a>(
             return pending(HaltReason::InvalidShape, i);
         }
         let key = control_key(key);
+        if key == "hidden_effect" {
+            // Documented transparent same-scope wrapper. It is invisible to
+            // tooltips, not invisible to the simulation projection.
+            let Value::Block(body) = value else {
+                return pending(HaltReason::InvalidShape, i);
+            };
+            if parent.len() >= MAX_BRANCH_DEPTH {
+                return pending(HaltReason::NestingLimit, i);
+            }
+            parent.push(offset + i);
+            let mut halt = sequence(body, 0, facts, global_flags, report, parent);
+            parent.pop();
+            if let Some(halt) = halt.as_mut() {
+                if i + 1 < entries.len() {
+                    halt.continuations.push(&entries[i + 1..]);
+                }
+            }
+            if halt.is_some() {
+                return halt;
+            }
+            i += 1;
+            continue;
+        }
+        if key == "effect_tooltip" {
+            // "Shows just tooltip of effects": presentation only. Preserve
+            // the opaque AST; never traverse, execute or render its body.
+            if !matches!(value, Value::Block(_)) {
+                return pending(HaltReason::InvalidShape, i);
+            }
+            i += 1;
+            continue;
+        }
+        if key == "custom_effect_tooltip" {
+            // Admit only the documented simple localization key. Dynamic
+            // bindable localization blocks and rendering remain unsupported.
+            if !atom(value).is_ok_and(symbol) {
+                return pending(HaltReason::InvalidShape, i);
+            }
+            i += 1;
+            continue;
+        }
         if key == "if" {
             if parent.len() >= MAX_BRANCH_DEPTH {
                 return pending(HaltReason::NestingLimit, i);
@@ -422,7 +465,7 @@ fn require_scope(actual: Scope, required: Scope) -> Result<(), HaltReason> {
     }
 }
 
-/// Exact control and primitive identifiers reserved by this projection.
+/// Exact controls, wrappers, metadata and primitive names reserved here.
 /// Keep this list synchronized with `control_key` and `primitive`; a scripted
 /// effect selection must never shadow an existing projected stock command.
 pub(crate) fn reserved_projection_effect_name(key: &str) -> bool {
@@ -432,6 +475,9 @@ pub(crate) fn reserved_projection_effect_name(key: &str) -> bool {
             | "else"
             | "limit"
             | "LIMIT"
+            | "hidden_effect"
+            | "effect_tooltip"
+            | "custom_effect_tooltip"
             | "set_global_flag"
             | "clr_global_flag"
             | "set_country_flag"

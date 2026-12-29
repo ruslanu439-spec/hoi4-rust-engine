@@ -553,3 +553,50 @@ fn original_denmark_event_option_clears_explicit_synthetic_flag() {
     assert!(text.contains("Caller observation country_flag DEN DEN_has_foreign_support_flag: supplied=true; resulting=Some(false)"),"{text}");
     assert_eq!(fs::read_to_string(path).unwrap(), observation);
 }
+
+#[test]
+fn event_observations_accept_ideas_and_points_and_restrict_country() {
+    let f = Fixture::new();
+    f.write("events/fixture.txt","add_namespace=cli country_event={id=cli.1 is_triggered_only=yes option={country_event={id=cli.2}}} country_event={id=cli.2 is_triggered_only=yes trigger={has_idea=known has_political_power>0} immediate={add_political_power=-1} option={set_country_flag=chosen}}");
+    let path = f.0.join("obs.txt");
+    let run = |obs: &str| {
+        f.write("obs.txt", obs);
+        f.run(&[
+            "--event-run",
+            "0",
+            "AAA",
+            "1936.2.28",
+            "0",
+            "0",
+            "confirmed",
+            "0",
+            "--observations",
+            path.to_str().unwrap(),
+        ])
+    };
+    let ok = run("country_idea AAA known yes\ncountry_political_power AAA 0.125\n");
+    assert!(
+        ok.status.success(),
+        "stdout={} stderr={}",
+        out(&ok),
+        err(&ok)
+    );
+    assert!(out(&ok).contains(
+        "Caller observation country_idea AAA known: supplied=true; resulting=Some(true)"
+    ));
+    assert!(out(&ok).contains(
+        "Caller observation country_political_power AAA: supplied=0.125; resulting=Some(-0.875)"
+    ));
+    for obs in [
+        "country_idea BBB known no\n",
+        "country_political_power BBB 1\n",
+    ] {
+        let rejected = run(obs);
+        assert!(!rejected.status.success());
+        assert!(
+            err(&rejected).contains("country observation must target selected country AAA"),
+            "{}",
+            err(&rejected)
+        );
+    }
+}

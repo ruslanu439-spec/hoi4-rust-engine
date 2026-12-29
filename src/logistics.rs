@@ -1208,3 +1208,350 @@ mod tests {
         );
     }
 }
+
+/// Explicit current owner observation for an endpoint's mapped state. This is
+/// not an observed controller, stockpile location, railway access or proof of
+/// wartime passability.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StockRailEndpointWitness {
+    pub province: u32,
+    pub state: u32,
+    pub owner: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EndpointWitnessError {
+    UnknownProvince {
+        province: u32,
+    },
+    MissingState {
+        province: u32,
+    },
+    MissingStateFacts {
+        province: u32,
+        state: u32,
+    },
+    InvalidStateIdentity {
+        province: u32,
+        state: u32,
+    },
+    MissingCountry {
+        country: String,
+    },
+    InvalidCountryIdentity {
+        country: String,
+    },
+    UnknownOwner {
+        province: u32,
+        state: u32,
+    },
+    OwnerMismatch {
+        province: u32,
+        state: u32,
+        expected: String,
+        observed: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StockRailError {
+    ZeroQuantity,
+    Endpoint(EndpointWitnessError),
+    Timed(TimedSupplyError),
+    CapacityShortfall {
+        requested: u64,
+        allocated: u64,
+    },
+    Stock(crate::production::StockTransferError),
+    /// Internal timed source/escrow identities must agree on a single final
+    /// arrival. A mismatch cannot publish either progress or a stock credit.
+    InvalidCompletion,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StockRailDispatchReceipt {
+    pub id: u64,
+    pub source_key: crate::production::ProductionKey,
+    pub destination_key: crate::production::ProductionKey,
+    pub departure: StockRailEndpointWitness,
+    pub destination: StockRailEndpointWitness,
+    pub quantity: u64,
+    pub dispatch_hour: u64,
+    pub due_hour: u64,
+    pub source_before: u64,
+    pub source_after: u64,
+    pub destination_at_dispatch: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StockRailBatch {
+    pub timed: TimedShipmentBatch,
+    /// A newly settled exact stock import, once and only after a destination
+    /// arrival. The cumulative timed delivered quantity is not another credit.
+    pub import: Option<crate::production::StockImportReceipt>,
+}
+
+/// Privately binds one already-debited exact inventory escrow to one validated
+/// static timed rail schedule. No caller can mutate the inner schedule or
+/// obtain the escrow ticket for unrelated credit. This is not a model of
+/// game supply, trains, convoy losses or international trade/access rules.
+/// Dropping an unfinished projection neither refunds nor credits stock/capacity.
+#[derive(Debug)]
+pub struct StockRailShipment {
+    shipment: TimedShipment,
+    ticket: crate::production::StockEscrowTicket,
+    dispatch: StockRailDispatchReceipt,
+}
+
+fn verify_endpoint_owner(
+    world: &crate::runtime::RuntimeWorld,
+    province: u32,
+    state: u32,
+    expected: &str,
+) -> Result<(), EndpointWitnessError> {
+    use crate::triggers::Scope;
+    use EndpointWitnessError::*;
+    let facts = world
+        .states
+        .get(&state)
+        .ok_or(MissingStateFacts { province, state })?;
+    if facts.triggers.scope != Scope::State || facts.triggers.state.id != Some(state) {
+        return Err(InvalidStateIdentity { province, state });
+    }
+    let owner = facts
+        .triggers
+        .state
+        .owner
+        .as_deref()
+        .ok_or(UnknownOwner { province, state })?;
+    if owner != expected {
+        return Err(OwnerMismatch {
+            province,
+            state,
+            expected: expected.into(),
+            observed: owner.into(),
+        });
+    }
+    let country = world
+        .countries
+        .get(expected)
+        .ok_or_else(|| MissingCountry {
+            country: expected.into(),
+        })?;
+    if country.triggers.scope != Scope::Country
+        || country.triggers.country.tag.as_deref() != Some(expected)
+    {
+        return Err(InvalidCountryIdentity {
+            country: expected.into(),
+        });
+    }
+    Ok(())
+}
+
+fn witness_endpoint(
+    index: &LogisticsIndex,
+    world: &crate::runtime::RuntimeWorld,
+    province: u32,
+    expected: &str,
+) -> Result<StockRailEndpointWitness, EndpointWitnessError> {
+    let facts = index
+        .province_facts(province)
+        .map_err(|_| EndpointWitnessError::UnknownProvince { province })?;
+    let state = facts
+        .state
+        .ok_or(EndpointWitnessError::MissingState { province })?;
+    // The map supplies only the province->state relation. Never substitute
+    // index.declared_state_owner (initial history) for a missing current fact.
+    verify_endpoint_owner(world, province, state, expected)?;
+    Ok(StockRailEndpointWitness {
+        province,
+        state,
+        owner: expected.into(),
+    })
+}
+
+impl SupplyCapacityLedger<'_> {
+    /// Dispatch a fully covered, explicit exact-equipment transfer between two
+    /// distinct country-level stock keys. Endpoint state ownership must be
+    /// witnessed in the supplied RuntimeWorld; rail access/control, stockpile
+    /// geography, trade and supply are not inferred. Capacity and source stock
+    /// are reserved together on private drafts; partial capacity is rejected,
+    /// not silently accepted as a reduced transfer.
+    pub fn dispatch_equipment_transfer(
+        &mut self,
+        world: &crate::runtime::RuntimeWorld,
+        book: &mut crate::production::ProductionBook,
+        source: &crate::production::ProductionKey,
+        destination: &crate::production::ProductionKey,
+        quantity: u64,
+        route: &[u32],
+        travel_hours: &[u64],
+        dispatch_hour: u64,
+    ) -> Result<StockRailShipment, StockRailError> {
+        if quantity == 0 {
+            return Err(StockRailError::ZeroQuantity);
+        }
+        if route.len() < 2 {
+            return Err(StockRailError::Timed(SupplyError::RouteTooShort.into()));
+        }
+        let departure = witness_endpoint(self.index, world, route[0], &source.country)
+            .map_err(StockRailError::Endpoint)?;
+        let destination_witness = witness_endpoint(
+            self.index,
+            world,
+            *route.last().expect("nonempty route"),
+            &destination.country,
+        )
+        .map_err(StockRailError::Endpoint)?;
+
+        let mut capacity_draft = SupplyCapacityLedger {
+            index: self.index,
+            residual: self.residual.clone(),
+        };
+        let shipment = capacity_draft
+            .dispatch_timed_shipment(route, quantity, travel_hours, dispatch_hour)
+            .map_err(StockRailError::Timed)?;
+        if shipment.allocation().delivered != quantity {
+            return Err(StockRailError::CapacityShortfall {
+                requested: quantity,
+                allocated: shipment.allocation().delivered,
+            });
+        }
+        let due_hour = shipment
+            .planned_delivery_hour()
+            .ok_or(StockRailError::InvalidCompletion)?;
+        let mut book_draft = book.clone();
+        let ticket = book_draft
+            .reserve_stock_escrow(source, destination, quantity, dispatch_hour, due_hour)
+            .map_err(StockRailError::Stock)?;
+        let dispatch = StockRailDispatchReceipt {
+            id: ticket.id(),
+            source_key: ticket.source().clone(),
+            destination_key: ticket.destination().clone(),
+            departure,
+            destination: destination_witness,
+            quantity: ticket.quantity(),
+            dispatch_hour: ticket.dispatch_hour(),
+            due_hour: ticket.due_hour(),
+            source_before: ticket.source_before(),
+            source_after: ticket.source_after(),
+            destination_at_dispatch: ticket.destination_at_dispatch(),
+        };
+        // All schedule/route/owner/stock checks succeeded. Publish both
+        // reservations atomically; no fallible work follows.
+        self.residual = capacity_draft.residual;
+        *book = book_draft;
+        Ok(StockRailShipment {
+            shipment,
+            ticket,
+            dispatch,
+        })
+    }
+}
+
+impl StockRailShipment {
+    pub fn shipment(&self) -> &TimedShipment {
+        &self.shipment
+    }
+    pub fn dispatch_receipt(&self) -> &StockRailDispatchReceipt {
+        &self.dispatch
+    }
+
+    /// Bound the explicit arrival projection. Each in-flight call verifies the
+    /// same pending stock escrow, and intermediate hops never credit inventory.
+    /// Before a call that would reach the final hop, re-check the current
+    /// destination owner and stage the exact-hour settlement on a book draft.
+    /// If that fails, no hop from the call advances and no book changes;
+    /// escrow remains pending. The external book must be explicitly advanced
+    /// to the scheduled final hour (never backdated or implicitly progressed).
+    pub fn advance_budgeted(
+        &mut self,
+        world: &crate::runtime::RuntimeWorld,
+        book: &mut crate::production::ProductionBook,
+        horizon: u64,
+        max_arrivals: usize,
+    ) -> Result<StockRailBatch, StockRailError> {
+        if max_arrivals == 0 {
+            return Err(StockRailError::Timed(TimedSupplyError::ZeroBudget));
+        }
+        if horizon < self.shipment.clock() {
+            return Err(StockRailError::Timed(TimedSupplyError::BackwardTime {
+                current: self.shipment.clock(),
+                requested: horizon,
+            }));
+        }
+        if self.shipment.complete() {
+            // A previously finished projection has already settled its
+            // escrow. Idle clock progress cannot replay an import.
+            let timed = self
+                .shipment
+                .advance_budgeted(horizon, max_arrivals)
+                .map_err(StockRailError::Timed)?;
+            return Ok(StockRailBatch {
+                timed,
+                import: None,
+            });
+        }
+        book.validate_pending_stock_escrow(&self.ticket)
+            .map_err(StockRailError::Stock)?;
+        let remaining = self.shipment.allocation.steps.len() - self.shipment.completed_edges;
+        let due = self.ticket.due_hour();
+        if self.shipment.planned_delivery_hour() != Some(due) {
+            return Err(StockRailError::InvalidCompletion);
+        }
+        if due > horizon || remaining > max_arrivals {
+            // This bounded call cannot reach the final receipt: no inventory
+            // mutation is possible and no whole-route draft is needed.
+            let timed = self
+                .shipment
+                .advance_budgeted(horizon, max_arrivals)
+                .map_err(StockRailError::Timed)?;
+            debug_assert!(!timed.complete);
+            return Ok(StockRailBatch {
+                timed,
+                import: None,
+            });
+        }
+
+        let destination = &self.dispatch.destination;
+        verify_endpoint_owner(
+            world,
+            destination.province,
+            destination.state,
+            &destination.owner,
+        )
+        .map_err(StockRailError::Endpoint)?;
+        let mut book_draft = book.clone();
+        let import = book_draft
+            .settle_stock_escrow(&self.ticket)
+            .map_err(StockRailError::Stock)?;
+        // Private one-time final-route draft keeps both progress and inventory
+        // atomic even if a future scheduler change violates our expectation
+        // that a fully affordable due final hop is processed here.
+        let mut shipment_draft = TimedShipment {
+            allocation: self.shipment.allocation.clone(),
+            arrival_hours: self.shipment.arrival_hours.clone(),
+            completed_edges: self.shipment.completed_edges,
+            clock: self.shipment.clock,
+        };
+        let timed = shipment_draft
+            .advance_budgeted(horizon, max_arrivals)
+            .map_err(StockRailError::Timed)?;
+        if !timed.complete
+            || !timed.receipts.last().is_some_and(|receipt| {
+                receipt.destination
+                    && receipt.arrive_hour == due
+                    && receipt.to == destination.province
+                    && receipt.allocated_quantity == self.ticket.quantity()
+            })
+        {
+            return Err(StockRailError::InvalidCompletion);
+        }
+        self.shipment = shipment_draft;
+        *book = book_draft;
+        Ok(StockRailBatch {
+            timed,
+            import: Some(import),
+        })
+    }
+}

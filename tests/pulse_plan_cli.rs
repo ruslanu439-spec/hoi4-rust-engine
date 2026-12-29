@@ -491,7 +491,7 @@ fn literal_routing_is_explicit_and_preserves_cross_scope_tie_order() {
     assert!(routed.status.success(), "{}", stderr(&routed));
     let out = stdout(&routed);
     assert!(
-        out.contains("Explicit caller routing: literal top-level country/state wrappers"),
+        out.contains("Explicit caller routing: literal country/state wrappers"),
         "{out}"
     );
     assert!(out.contains("Explicit caller observations: 1"), "{out}");
@@ -898,4 +898,106 @@ fn scripted_trigger_directives_are_exact_and_combined_binding_limit_is_enforced(
         stderr(&output)
     );
     assert!(!stdout(&output).contains("Committed pulses:"));
+}
+
+#[test]
+fn idea_and_political_power_observations_are_explicit_and_bounded() {
+    let f = Fixture::new();
+    f.write("common/on_actions/00.txt", "on_actions={on_daily_AAA={effect={if={limit={has_idea=known has_political_power>0} add_political_power=-1}}}}");
+    for (observations, effects) in [
+        (
+            "country_idea AAA known yes\ncountry_political_power AAA 0.125\n",
+            1,
+        ),
+        (
+            "country_idea AAA known no\ncountry_political_power AAA 0.125\n",
+            0,
+        ),
+        (
+            "country_idea AAA known yes\ncountry_political_power AAA -500\n",
+            0,
+        ),
+        (
+            "country_idea AAA known yes\ncountry_political_power AAA 2000\n",
+            1,
+        ),
+    ] {
+        let result = f.run(&format!("{observations}0 AAA 0 0 0\n"), "gregorian");
+        assert!(result.status.success(), "{}", stderr(&result));
+        assert!(stdout(&result).contains(&format!(
+            "Committed pulses: 1; primitive effects: {effects}"
+        )));
+    }
+    let unknown = f.run("country_idea AAA known yes\n0 AAA 0 0 0\n", "gregorian");
+    assert!(!unknown.status.success());
+    assert!(stderr(&unknown).contains("UnknownCondition"));
+    f.write("history/countries/AAA - A.txt", "add_ideas=history_idea");
+    for (obs, diagnostic) in [
+        (
+            "country_idea AAA history_idea yes\n",
+            "duplicate known observation",
+        ),
+        (
+            "country_idea AAA history_idea no\n",
+            "conflicting known observation",
+        ),
+        (
+            "country_idea AAA known yes\ncountry_idea AAA known no\n",
+            "conflicting observation",
+        ),
+        (
+            "country_political_power AAA 1\ncountry_political_power AAA 1.000\n",
+            "duplicate observation",
+        ),
+        (
+            "country_idea AAA var:name yes\n",
+            "invalid observation symbol",
+        ),
+        ("country_idea FRA known no\n", "unknown country FRA"),
+        (
+            "country_political_power AAA 2000.001\n",
+            "country_political_power must be in the range",
+        ),
+        (
+            "country_political_power AAA -500.001\n",
+            "country_political_power must be in the range",
+        ),
+        (
+            "country_political_power AAA 1.0001\n",
+            "invalid decimal observation",
+        ),
+    ] {
+        let result = f.run(&format!("{obs}0 AAA 0 0 0\n"), "gregorian");
+        assert!(!result.status.success(), "accepted {obs}");
+        assert!(stderr(&result).contains(diagnostic), "{}", stderr(&result));
+    }
+}
+
+#[test]
+#[ignore = "requires installed original HOI4, explicit synthetic MTG ideas; no automatic dispatch"]
+fn original_mtg_selected_trigger_and_effect_bindings_one_explicit_noop() {
+    let root = PathBuf::from(std::env::var_os("HOI4_DIR").expect("set HOI4_DIR"));
+    let f = Fixture::new();
+    let plan = "scripted_effect MTG_naval_treaty_sync_ui_compliance_effect 00_scripted_effects.txt\nscripted_effect MTG_naval_treaty_mark_over_allowance_effect 00_scripted_effects.txt\nscripted_effect MTG_naval_treaty_clear_over_allowance_effect 00_scripted_effects.txt\nscripted_trigger has_naval_treaty_trigger 00_scripted_triggers.txt\nscripted_trigger has_naval_treaty_over_allowance_trigger 00_scripted_triggers.txt\ncountry_idea GER MTG_naval_treaty_adherent no\ncountry_idea GER MTG_naval_treaty_cheating no\ncountry_idea GER MTG_naval_treaty_adherent_reduced no\ncountry_idea GER MTG_naval_treaty_cheating_reduced no\n9 GER 0 0 0\n";
+    f.write("plan.txt", plan);
+    let result = Command::new(env!("CARGO_BIN_EXE_hoi4-data-engine"))
+        .arg(root)
+        .arg("--pulse-plan-calendar")
+        .arg(f.0.join("plan.txt"))
+        .args(["1936.1.1", "gregorian"])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "stdout={} stderr={}",
+        stdout(&result),
+        stderr(&result)
+    );
+    let out = stdout(&result);
+    println!("{out}");
+    assert!(out.contains("Explicit caller observations: 4"));
+    assert!(
+        out.contains("Explicit caller scripted-effect bindings: 3; scripted-trigger bindings: 2")
+    );
+    assert!(out.contains("Committed pulses: 1; primitive effects: 0; hour: 0"));
 }

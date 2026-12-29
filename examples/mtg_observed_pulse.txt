@@ -1,0 +1,12 @@
+# Caller-selected stock pulse and synthetic explicit negative idea observations.
+# No actual dispatch or campaign state is inferred.
+scripted_effect MTG_naval_treaty_sync_ui_compliance_effect 00_scripted_effects.txt
+scripted_effect MTG_naval_treaty_mark_over_allowance_effect 00_scripted_effects.txt
+scripted_effect MTG_naval_treaty_clear_over_allowance_effect 00_scripted_effects.txt
+scripted_trigger has_naval_treaty_trigger 00_scripted_triggers.txt
+scripted_trigger has_naval_treaty_over_allowance_trigger 00_scripted_triggers.txt
+country_idea GER MTG_naval_treaty_adherent no
+country_idea GER MTG_naval_treaty_cheating no
+country_idea GER MTG_naval_treaty_adherent_reduced no
+country_idea GER MTG_naval_treaty_cheating_reduced no
+9 GER 0 0 0

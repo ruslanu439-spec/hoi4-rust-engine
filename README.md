@@ -192,3 +192,16 @@ cargo run --release --locked --offline --example headless_arg -- 'C:\Program Fil
 ```
 
 The executable reads one original ARG declaration and verifies the exact equipment mapping. It supplies synthetic initial counts, credit amounts, one effective cost and a 3-hour adjacent-route duration. In the verified run, hour 24 produced known counts of 400/500 for the two selected equipment variants and increased the observed infrastructure count from 1 to 2 in state 278. The exact reservation then consumed those 900 units and 9,000 observed manpower; the separate movement projection completed province 12364 to 1555 at hour 27 without changing the economy clock. This is a reproducible bounded workflow, not an autonomous original campaign or actual stock/production speed.
+
+### Explicit rail stock transfer and original-rule projections
+
+```powershell
+cargo run --release --locked --offline --example headless_rail -- 'C:\Program Files (x86)\Steam\steamapps\common\Hearts of Iron IV'
+cargo run --release --locked --offline -- 'C:\Program Files (x86)\Steam\steamapps\common\Hearts of Iron IV' --pulse-plan-calendar examples/mtg_observed_pulse.txt 1936.1.1 gregorian
+```
+
+The first example uses the original declared route 6402 → 3380 → 362 and verifies current explicit endpoint state owners. All stock counts (10 and 3), edge capacities (10 each), reserved quantity (4), and travel times (3 and 2 hours) are synthetic caller inputs. Hour 100 reserves cargo and debits the source to 6; hour 103 intermediate arrival leaves destination at 3; hour 105 exact terminal settlement raises destination to 7 once. Unknown ownership or stock, insufficient capacity, incorrect book hour, overflow, or a mismatched reservation rejects the operation; no inferred actual supply, access, controller, trains, throughput, or automatic refund.
+
+The second example explicitly binds three original scripted effects and two scripted triggers, supplies four synthetic negative country-idea observations and chooses stock pulse 9. The verified result commits one pulse, with no applied effects. CLI observation directives now also include `country_idea TAG NAME yes|no` and `country_political_power TAG DECIMAL`, using exact existing canonical observations and conflict checks; idea observation alone never proves a mutating idea definition safe.
+
+The runtime executes bounded exact same-scope `hidden_effect` blocks; `effect_tooltip` block contents and exact literal `custom_effect_tooltip` are presentation-only and are never executed. The prepared expansion preserves visible and hidden AST provenance, leaves tooltips opaque, and rejects invalid shapes. A caller can select one exact event invocation in a provided direct on_actions source using `Catalog::select_on_action_call_text`; this verifies exact source/path, literal ID and documented delay without scanning other hooks, inferring caller scope or dispatching a single event automatically. Original Finnish event AAT_finland_national_defense.01 was projected from an explicitly selected original call and synthetic recipient observations: two real local effects, no modifier changes from presentation-only content.
