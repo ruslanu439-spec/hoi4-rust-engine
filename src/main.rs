@@ -5,7 +5,7 @@ const EVENT_CLI_USAGE: &str = "Usage: hoi4-data-engine <installation> --event-li
 const SCENARIO_CLI_USAGE: &str = "Usage: hoi4-data-engine <installation> --scenario-calendar <plan.txt> <epoch YYYY.M.D> <gregorian|noleap>\nFinite ordered rows: pulse DECLARATION TAG HOUR; event CALL TAG SCHEDULED_HOUR DUE_HOUR confirmed OPTION; focus_complete ID TAG HOUR confirmed; research_complete ID TAG HOUR time_confirmed slot_confirmed tree_confirmed root_selected|root_unbound; root_literal CURRENT_SCOPE ROOT_SCOPE HOUR confirmed SCRIPT (typed country:TAG or state:ID, caller-provided single-line script, <=64KiB, no inferred context). Focus confirmation means normal selected tree/time/cost paid, not bypassed; research confirmations are explicit elapsed time, eligible slot and chosen tree, not simulated. Known incomplete facts required. OPTION is explicit zero-based ordinal or none for no-option event. Due hours nondecreasing, equal-hour file order. Same observation and optional routing/scripted-binding headers as pulse plans (bindings/routing affect pulses only). Limits: 1 MiB, 4096 rows, 4096 observations including <=64 DLC, 1024 combined bindings. No random draws, inferred dispatch, or auto choices. Failed row rolls back; prior successful rows retained in memory.";
 const AI_OBSERVE_USAGE: &str = "Usage: hoi4-data-engine <installation> --ai-observe <plan|strategy|focus> <exact filename.txt> <id> <TAG> <history epoch YYYY.M.D> [--observations FILE]\nObservations file: common event-observation directives for selected TAG, plus country_original_tag TAG ORIGINAL_TAG, historical_focus yes|no and game_rule RULE OPTION. Explicit caller facts only; no settings or original identity inferred. Exact UTF-8 source <=16 MiB; max 1 MiB observation file/4096 directives/128 rules/64 DLC, up to 64 ordered focus rows shown with omitted count. Read-only; no assignment, ranking or selection.";
 const PULSE_DRAW_USAGE: &str = "Usage: hoi4-data-engine <installation> --pulse-preview-draw INDEX TAG EPOCH DRAWS.txt [--observations FILE]\nDraw rows: draw BLOCK ENTRY VARIABLE MIN MAX VALUE (zero-based effect block/entry; exact signed integer witness, min inclusive/max exclusive). Max 1 MiB/64 draw witnesses. Optional existing selected-country observation file excludes global_flag: this preview is local-only, no world globals. History epoch only; no clock advancement. All selected declaration blocks must complete. Read-only projected named or changed local variables only; no RNG, automatic dispatch or world mutation.";
-const RECURRING_SCENARIO_USAGE: &str = "Usage: hoi4-data-engine <installation> --recurring-scenario-calendar PLAN EPOCH gregorian|noleap\nRows: pulse_series INDEX TAG FIRST INTERVAL LAST (zero interval only when FIRST==LAST; positive recurrence only for supported daily/weekly hooks); pulse_monthly INDEX TAG YYYY.M.D HOUR COUNT (explicit same day 1..28/hour 0..23 under caller calendar, monthly hooks only); event CALL TAG SCHEDULED DUE confirmed OPTION (zero-based ordinal or none). Rows need not be chronological: due hour then full caller row ordinal. Same strict observation/routing/script-binding headers as pulse plans, routing/bindings pulse-only. Optional recurring-only integer_draw SELECTION DUE INDEX TAG FILENAME WRAPPER MEMBER BLOCK ENTRY VARIABLE MIN MAX VALUE headers before selections; fully explicit zero-based caller selection/source coordinates. Draw mode local-only (no routing/script bindings/global_flag/state observations), <=4096 witnessed occurrences/16384 witnesses; no inferred RNG. Optional report_country_variable TAG NAME headers before rows (read-only initial/final names, max128). Max 1 MiB, 4096 selections, 1000000 occurrences including events; bounded 128 receipt batches and first 128 detailed receipts, aggregate all rows. No auto dispatch or inferred recurrence; failed row rolls back.";
+const RECURRING_SCENARIO_USAGE: &str = "Usage: hoi4-data-engine <installation> --recurring-scenario-calendar PLAN EPOCH gregorian|noleap\nRows: pulse_series INDEX TAG FIRST INTERVAL LAST (zero interval only when FIRST==LAST; positive recurrence only for supported daily/weekly hooks); pulse_monthly INDEX TAG YYYY.M.D HOUR COUNT (explicit same day 1..28/hour 0..23 under caller calendar, monthly hooks only); event CALL TAG SCHEDULED DUE confirmed OPTION (zero-based ordinal or none). Rows may also include root_literal CURRENT_SCOPE ROOT_SCOPE HOUR confirmed SCRIPT (typed country:TAG/state:ID, one caller inline block). Rows need not be chronological: due hour then full caller row ordinal. Same strict observation/routing/script-binding headers as pulse plans, routing/bindings pulse-only. Optional recurring-only integer_draw SELECTION DUE INDEX TAG FILENAME WRAPPER MEMBER BLOCK ENTRY VARIABLE MIN MAX VALUE headers before selections; fully explicit zero-based caller selection/source coordinates. Draw mode local-only (no routing/script bindings unless partitioned, no global_flag/state observations), <=4096 witnessed occurrences/16384 witnesses; no inferred RNG. To combine modes explicitly, scripted_selection INDEX headers identify the full caller row ordinals to expand/route; disjoint declarations from draw witnesses, exact binding(s) and draw(s) required. All other pulses raw local. Optional report_country_variable TAG NAME headers before rows (read-only initial/final names, max128). Max 1 MiB, 4096 selections, 1000000 occurrences including events; bounded 128 receipt batches and first 128 detailed receipts, aggregate all rows. No auto dispatch or inferred recurrence; failed row rolls back.";
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
     let Some(arg) = args.next() else {
@@ -1270,6 +1270,7 @@ struct PulsePlanInput {
     scenario_rows: Vec<ScenarioPlanRow>,
     recurring_rows: Vec<RecurringPlanRow>,
     draw_groups: Vec<IntegerDrawPlanGroup>,
+    scripted_selections: Vec<(usize, usize)>,
     variable_reports: Vec<VariableReportRow>,
     observations: Vec<PulseObservationRow>,
     literal_routing: bool,
@@ -1647,6 +1648,59 @@ fn parse_pulse_observation(
     Some(parse())
 }
 
+fn parse_root_literal_action(
+    line: &str,
+    current: &str,
+    root: &str,
+) -> Result<hoi4_data_engine::on_actions::RootBoundLiteralActionSelection, String> {
+    use hoi4_data_engine::on_actions::{PulseScope, RootBoundLiteralActionSelection};
+    let scope = |token: &str| -> Result<PulseScope, String> {
+        if let Some(tag) = token.strip_prefix("country:") {
+            if pulse_plan_tag(tag) && tag.bytes().any(|b| b.is_ascii_uppercase()) {
+                return Ok(PulseScope::Country(tag.to_owned()));
+            }
+        } else if let Some(id) = token.strip_prefix("state:") {
+            if !id.is_empty() && !id.starts_with('0') && id.bytes().all(|b| b.is_ascii_digit()) {
+                if let Ok(id) = id.parse::<u32>() {
+                    return Ok(PulseScope::State(id));
+                }
+            }
+        }
+        Err("expected typed scope country:TAG or state:ID".into())
+    };
+    let mut tail = line;
+    for _ in 0..5 {
+        let (_, rest) = tail
+            .trim_start()
+            .split_once(char::is_whitespace)
+            .ok_or("missing root literal source text")?;
+        tail = rest;
+    }
+    let source_text = tail.trim();
+    if source_text.is_empty() || source_text.len() > 64 * 1024 {
+        return Err("root literal source text must be nonempty and <=64 KiB".into());
+    }
+    Ok(RootBoundLiteralActionSelection {
+        current: scope(current)?,
+        root: scope(root)?,
+        source_text: source_text.to_owned(),
+    })
+}
+fn exact_root_scope_exists(
+    world: &hoi4_data_engine::runtime::RuntimeWorld,
+    scope: &hoi4_data_engine::on_actions::PulseScope,
+) -> bool {
+    use hoi4_data_engine::{on_actions::PulseScope, triggers::Scope};
+    match scope {
+        PulseScope::Country(tag) => world.countries.get(tag).is_some_and(|f| {
+            f.triggers.scope == Scope::Country && f.triggers.country.tag.as_deref() == Some(tag)
+        }),
+        PulseScope::State(id) => world
+            .states
+            .get(id)
+            .is_some_and(|f| f.triggers.scope == Scope::State && f.triggers.state.id == Some(*id)),
+    }
+}
 fn read_pulse_plan(
     path: &std::path::Path,
     calendar: &hoi4_data_engine::scheduler::CivilCalendar,
@@ -1675,6 +1729,8 @@ fn read_pulse_plan(
     let mut draw_coordinates =
         std::collections::BTreeMap::<(usize, GameHour, usize, usize), usize>::new();
     let mut draw_count = 0usize;
+    let mut scripted_selections = Vec::<(usize, usize)>::new();
+    let mut scripted_selection_lines = std::collections::BTreeMap::<usize, usize>::new();
     let mut variable_reports = Vec::<VariableReportRow>::new();
     let mut variable_report_lines = std::collections::BTreeMap::<(String, String), usize>::new();
     let mut observations: Vec<PulseObservationRow> = Vec::new();
@@ -1694,6 +1750,35 @@ fn read_pulse_plan(
         }
         let fail = |message: &str| format!("plan line {line_number}: {message}");
         let fields: Vec<_> = line.split_whitespace().collect();
+        if fields.first() == Some(&"scripted_selection") {
+            if mode != PlanMode::Recurring {
+                return Err(fail(
+                    "scripted_selection is only allowed in recurring scenario plans",
+                ));
+            }
+            if !recurring_rows.is_empty() {
+                return Err(fail("scripted_selection headers must precede selections"));
+            }
+            let ["scripted_selection", ordinal] = fields.as_slice() else {
+                return Err(fail("expected scripted_selection INDEX"));
+            };
+            if ordinal.is_empty() || !ordinal.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(fail("invalid scripted selection ordinal"));
+            }
+            let ordinal = ordinal
+                .parse::<usize>()
+                .map_err(|_| fail("overflowing scripted selection ordinal"))?;
+            if scripted_selections.len() >= 4096 {
+                return Err(fail("scripted_selection count exceeds 4096"));
+            }
+            if let Some(previous) = scripted_selection_lines.insert(ordinal, line_number) {
+                return Err(fail(&format!(
+                    "duplicate scripted_selection (previous plan line {previous})"
+                )));
+            }
+            scripted_selections.push((line_number, ordinal));
+            continue;
+        }
         if fields.first() == Some(&"report_country_variable") {
             if mode != PlanMode::Recurring {
                 return Err(fail(
@@ -1883,6 +1968,7 @@ fn read_pulse_plan(
                 || !scenario_rows.is_empty()
                 || !recurring_rows.is_empty()
                 || !draw_groups.is_empty()
+                || !scripted_selections.is_empty()
                 || !variable_reports.is_empty()
                 || !scripted_bindings.is_empty()
                 || !scripted_trigger_bindings.is_empty()
@@ -1903,6 +1989,7 @@ fn read_pulse_plan(
                 || !recurring_rows.is_empty()
                 || !observations.is_empty()
                 || !draw_groups.is_empty()
+                || !scripted_selections.is_empty()
                 || !variable_reports.is_empty()
             {
                 return Err(fail(&format!(
@@ -2121,9 +2208,22 @@ fn read_pulse_plan(
                             1,
                         )
                     }
+                    ["root_literal", current, root, at, "confirmed", ..] => {
+                        let action =
+                            parse_root_literal_action(line, current, root).map_err(|e| fail(&e))?;
+                        (
+                            String::new(),
+                            RecurringScenarioSelection::RootBoundLiteral {
+                                at: hour(at, "root literal hour")?,
+                                caller_confirmed: Truth::True,
+                                actions: vec![action],
+                            },
+                            1,
+                        )
+                    }
                     _ => {
                         return Err(fail(
-                            "expected pulse_series INDEX TAG FIRST INTERVAL LAST, pulse_monthly INDEX TAG YYYY.M.D HOUR COUNT, or event CALL TAG SCHEDULED DUE confirmed OPTION",
+                            "expected pulse_series INDEX TAG FIRST INTERVAL LAST, pulse_monthly INDEX TAG YYYY.M.D HOUR COUNT, event CALL TAG SCHEDULED DUE confirmed OPTION, or root_literal CURRENT_SCOPE ROOT_SCOPE HOUR confirmed SCRIPT",
                         ));
                     }
                 };
@@ -2158,53 +2258,16 @@ fn read_pulse_plan(
                     (tag, GovernanceStep::Scenario(step))
                 }
                 ["root_literal", current, root, at, "confirmed", ..] => {
-                    let scope = |token: &str| -> Result<PulseScope, String> {
-                        if let Some(tag) = token.strip_prefix("country:") {
-                            if pulse_plan_tag(tag) && tag.bytes().any(|b| b.is_ascii_uppercase()) {
-                                return Ok(PulseScope::Country(tag.to_owned()));
-                            }
-                        } else if let Some(id) = token.strip_prefix("state:") {
-                            if !id.is_empty()
-                                && !id.starts_with('0')
-                                && id.bytes().all(|b| b.is_ascii_digit())
-                            {
-                                if let Ok(id) = id.parse::<u32>() {
-                                    return Ok(PulseScope::State(id));
-                                }
-                            }
-                        }
-                        Err(fail("expected typed scope country:TAG or state:ID"))
-                    };
-                    // Preserve the original inline script tail, including its
-                    // whitespace and quoted atoms, rather than rebuilding tokens.
-                    let mut tail = line;
-                    for _ in 0..5 {
-                        let (_, rest) = tail
-                            .trim_start()
-                            .split_once(char::is_whitespace)
-                            .ok_or_else(|| fail("missing root literal source text"))?;
-                        tail = rest;
-                    }
-                    let source_text = tail.trim();
-                    if source_text.is_empty() || source_text.len() > 64 * 1024 {
-                        return Err(fail(
-                            "root literal source text must be nonempty and <=64 KiB",
-                        ));
-                    }
-                    let current = scope(current)?;
-                    let root = scope(root)?;
-                    let step = GovernanceStep::RootBoundLiteral {
-                        at: hour(at, "root literal hour")?,
-                        caller_confirmed: Truth::True,
-                        actions: vec![
-                            hoi4_data_engine::on_actions::RootBoundLiteralActionSelection {
-                                current,
-                                root,
-                                source_text: source_text.to_owned(),
-                            },
-                        ],
-                    };
-                    (String::new(), step)
+                    let action =
+                        parse_root_literal_action(line, current, root).map_err(|e| fail(&e))?;
+                    (
+                        String::new(),
+                        GovernanceStep::RootBoundLiteral {
+                            at: hour(at, "root literal hour")?,
+                            caller_confirmed: Truth::True,
+                            actions: vec![action],
+                        },
+                    )
                 }
                 ["focus_complete", id, country, at, "confirmed"] => {
                     let tag = tag(country)?;
@@ -2323,22 +2386,38 @@ fn read_pulse_plan(
             last,
         });
     }
-    if !draw_groups.is_empty() {
-        let line = draw_groups[0].line;
-        if literal_routing
-            || !scripted_bindings.is_empty()
-            || !scripted_trigger_bindings.is_empty()
-            || observations.iter().any(|r| {
-                matches!(
-                    &r.value,
-                    PulseObservation::GlobalFlag { .. }
-                        | PulseObservation::StateDynamicModifier { .. }
-                        | PulseObservation::StateFullyControlledBy { .. }
-                )
-            })
+    if !scripted_selections.is_empty() {
+        let line = scripted_selections[0].0;
+        if draw_groups.is_empty()
+            || (scripted_bindings.is_empty() && scripted_trigger_bindings.is_empty())
         {
             return Err(format!(
-                "plan line {line}: integer_draw mode is local-only; routing/scripted bindings/global_flag/state observations cannot mix"
+                "plan line {line}: partitioned scripted_selection mode requires exact scripted bindings and integer_draw witnesses"
+            ));
+        }
+    }
+    if !draw_groups.is_empty() {
+        let line = draw_groups[0].line;
+        let scoped_observations = observations.iter().any(|r| {
+            matches!(
+                &r.value,
+                PulseObservation::GlobalFlag { .. }
+                    | PulseObservation::StateDynamicModifier { .. }
+                    | PulseObservation::StateFullyControlledBy { .. }
+            )
+        });
+        if scoped_observations {
+            return Err(format!(
+                "plan line {line}: integer_draw mode is local-only; global/state observations cannot mix"
+            ));
+        }
+        if scripted_selections.is_empty()
+            && (literal_routing
+                || !scripted_bindings.is_empty()
+                || !scripted_trigger_bindings.is_empty())
+        {
+            return Err(format!(
+                "plan line {line}: integer_draw mode is local-only; routing/scripted bindings require explicit scripted_selection partition"
             ));
         }
     }
@@ -2356,6 +2435,7 @@ fn read_pulse_plan(
         scenario_rows,
         recurring_rows,
         draw_groups,
+        scripted_selections,
         variable_reports,
         observations,
         literal_routing,
@@ -2847,9 +2927,9 @@ fn run_recurring_scenario_cli(
     use hoi4_data_engine::{
         events::Catalog,
         on_actions::{
-            IntegerDrawPrepareError, PulseScope, RecurringScenarioBuildError,
-            RecurringScenarioReceipt, RecurringScenarioRunError, RecurringScenarioRunner,
-            RecurringScenarioSelection,
+            IntegerDrawPrepareError, PartitionedPulsePrepareError, PulseScope,
+            RecurringScenarioBuildError, RecurringScenarioReceipt, RecurringScenarioRunError,
+            RecurringScenarioRunner, RecurringScenarioSelection,
         },
         runtime::RuntimeWorld,
         triggers::Scope,
@@ -2858,6 +2938,7 @@ fn run_recurring_scenario_cli(
     let PulsePlanInput {
         recurring_rows: rows,
         mut draw_groups,
+        scripted_selections,
         variable_reports,
         observations,
         literal_routing,
@@ -2875,6 +2956,12 @@ fn run_recurring_scenario_cli(
     let has_events = rows
         .iter()
         .any(|r| matches!(&r.selection, RecurringScenarioSelection::Event { .. }));
+    let has_root_bound = rows.iter().any(|r| {
+        matches!(
+            &r.selection,
+            RecurringScenarioSelection::RootBoundLiteral { .. }
+        )
+    });
     let pulses = if has_pulses {
         load_pulse_catalog(root)?
     } else {
@@ -2895,6 +2982,23 @@ fn run_recurring_scenario_cli(
     let mut world = RuntimeWorld::load(root, epoch)?;
     apply_pulse_observations(&mut world, &observations, "plan")?;
     for row in &rows {
+        if let RecurringScenarioSelection::RootBoundLiteral { actions, .. } = &row.selection {
+            for action in actions {
+                if !exact_root_scope_exists(&world, &action.current) {
+                    return Err(format!(
+                        "plan line {}: unknown or unverified current scope {:?}",
+                        row.line, action.current
+                    ));
+                }
+                if !exact_root_scope_exists(&world, &action.root) {
+                    return Err(format!(
+                        "plan line {}: unknown or unverified root scope {:?}",
+                        row.line, action.root
+                    ));
+                }
+            }
+            continue;
+        }
         if !world.countries.get(&row.tag).is_some_and(|f| {
             f.triggers.scope == Scope::Country
                 && f.triggers.country.tag.as_deref() == Some(&row.tag)
@@ -2933,7 +3037,8 @@ fn run_recurring_scenario_cli(
         let selection = match &e {
             RecurringScenarioBuildError::Pulse { selection, .. }
             | RecurringScenarioBuildError::Event { selection, .. }
-            | RecurringScenarioBuildError::WrongDue { selection, .. } => Some(*selection),
+            | RecurringScenarioBuildError::WrongDue { selection, .. }
+            | RecurringScenarioBuildError::RootBound { selection, .. } => Some(*selection),
             _ => None,
         };
         match selection.and_then(|i| rows.get(i)) {
@@ -2947,13 +3052,20 @@ fn run_recurring_scenario_cli(
         runner.total_occurrences(),
         observations.len()
     );
+    let partitioned = !scripted_selections.is_empty();
     if literal_routing {
         runner = runner.with_literal_scope_blocks();
-        println!("Explicit literal routing applies to pulse rows only.");
+        if partitioned {
+            println!(
+                "Explicit literal routing applies only to scripted_selection rows in this partition."
+            );
+        } else {
+            println!("Explicit literal routing applies to pulse rows only.");
+        }
     }
-    if let Some(inputs) =
-        load_plan_scripted_inputs(root, &scripted_bindings, &scripted_trigger_bindings)?
-    {
+    let scripted_inputs =
+        load_plan_scripted_inputs(root, &scripted_bindings, &scripted_trigger_bindings)?;
+    if let Some(inputs) = scripted_inputs.as_ref().filter(|_| !partitioned) {
         if let Some(triggers) = &inputs.triggers {
             runner
                 .prepare_scripted_effects_and_triggers(
@@ -3007,32 +3119,57 @@ fn run_recurring_scenario_cli(
             // indexed path itself so platform-specific path spelling is exact.
             w.source = actual.clone();
         }
-        runner
-            .prepare_integer_draws(draw_groups.iter().map(|g| g.witness.clone()).collect())
-            .map_err(|e| {
-                let key = match &e {
-                    IntegerDrawPrepareError::MissingSelection { selection } => {
-                        Some((*selection, None))
-                    }
-                    IntegerDrawPrepareError::WitnessMismatch { selection, due }
-                    | IntegerDrawPrepareError::OutsideSchedule { selection, due }
-                    | IntegerDrawPrepareError::DuplicateOccurrence { selection, due }
-                    | IntegerDrawPrepareError::InvalidDraw { selection, due, .. } => {
-                        Some((*selection, Some(*due)))
-                    }
-                    _ => None,
-                };
-                let line = key
-                    .and_then(|(selection, due)| {
-                        draw_groups.iter().find(|g| {
-                            g.witness.selection == selection
-                                && due.is_none_or(|d| g.witness.due == d)
-                        })
+        let draw_error = |e: &IntegerDrawPrepareError| {
+            let key = match e {
+                IntegerDrawPrepareError::MissingSelection { selection } => Some((*selection, None)),
+                IntegerDrawPrepareError::WitnessMismatch { selection, due }
+                | IntegerDrawPrepareError::OutsideSchedule { selection, due }
+                | IntegerDrawPrepareError::DuplicateOccurrence { selection, due }
+                | IntegerDrawPrepareError::InvalidDraw { selection, due, .. } => {
+                    Some((*selection, Some(*due)))
+                }
+                _ => None,
+            };
+            let line = key
+                .and_then(|(selection, due)| {
+                    draw_groups.iter().find(|g| {
+                        g.witness.selection == selection && due.is_none_or(|d| g.witness.due == d)
                     })
-                    .map_or(draw_groups[0].line, |g| g.line);
-                format!("plan line {line}: integer draw preflight failed before execution: {e:?}")
-            })?;
-        // Only touched caller-selected draw country scopes, never the whole
+                })
+                .map_or(draw_groups[0].line, |g| g.line);
+            format!("plan line {line}: integer draw preflight failed before execution: {e:?}")
+        };
+        let draws = draw_groups.iter().map(|g| g.witness.clone()).collect();
+        if partitioned {
+            let inputs = scripted_inputs
+                .as_ref()
+                .ok_or("missing partitioned scripted bindings")?;
+            let empty_triggers =
+                hoi4_data_engine::scripted_triggers::ScriptedTriggerCatalog::default();
+            let triggers = inputs.triggers.as_ref().unwrap_or(&empty_triggers);
+            runner.prepare_partitioned_scripted_and_draws(scripted_selections.iter().map(|(_,ordinal)|*ordinal).collect(),&inputs.scripted,&inputs.mapping,triggers,&inputs.trigger_mapping,Default::default(),draws)
+                .map_err(|e|{
+                    if let PartitionedPulsePrepareError::Draw(error)=&e{return draw_error(error);}
+                    let ordinal=match &e{
+                        PartitionedPulsePrepareError::MissingScriptedSelection{selection}|PartitionedPulsePrepareError::DuplicateScriptedSelection{selection}=>Some(*selection),
+                        PartitionedPulsePrepareError::Overlap{scripted_selection,..}=>Some(*scripted_selection),
+                        _=>None,
+                    };
+                    let line=ordinal.and_then(|n|scripted_selections.iter().find(|(_,selection)|*selection==n)).map_or(scripted_selections[0].0,|(line,_)|*line);
+                    format!("plan line {line}: partitioned scripted/draw preflight failed before execution: {e:?}")
+                })?;
+            println!(
+                "Explicit partitioned scripted/draw preflight: {} scripted selections; {} effect bindings; {} trigger bindings; prepared usage {:?}.",
+                scripted_selections.len(),
+                inputs.mapping.len(),
+                inputs.trigger_mapping.len(),
+                runner.scripted_effect_usage()
+            );
+        } else {
+            runner
+                .prepare_integer_draws(draws)
+                .map_err(|e| draw_error(&e))?;
+        } // Only touched caller-selected draw country scopes, never the whole
         // world. Bound the extra snapshot used to describe changes across
         // this in-memory scenario (not causal attribution to any one draw).
         let (mut baseline_count, mut baseline_bytes) = (0usize, 0usize);
@@ -3071,6 +3208,7 @@ fn run_recurring_scenario_cli(
     let (mut draw_occurrences, mut draw_witnesses, mut draw_details) = (0u64, 0u64, 0u64);
     let mut stats = vec![PulsePlanStats::default(); rows.len()];
     let (mut pulse_count, mut event_count, mut effects) = (0u64, 0u64, 0u64);
+    let mut root_count = 0u64;
     loop {
         let (receipts, complete, failure) = match runner.advance_budgeted(128) {
             Ok(batch) => (batch.receipts, batch.complete, None),
@@ -3164,6 +3302,44 @@ fn run_recurring_scenario_cli(
                         details += 1;
                     }
                 }
+                RecurringScenarioReceipt::RootBoundLiteral {
+                    selection,
+                    receipts,
+                } => {
+                    let row = rows
+                        .get(selection)
+                        .ok_or("invalid root literal receipt ordinal")?;
+                    let RecurringScenarioSelection::RootBoundLiteral { at, actions, .. } =
+                        &row.selection
+                    else {
+                        return Err("invalid root literal selection".into());
+                    };
+                    if receipts.len() != actions.len() {
+                        return Err("invalid root literal receipt block count".into());
+                    }
+                    root_count += 1;
+                    let mut applied = 0u64;
+                    let mut branches = 0u64;
+                    for receipt in receipts {
+                        applied = applied
+                            .checked_add(receipt.applied as u64)
+                            .ok_or("effect count overflow")?;
+                        branches = branches
+                            .checked_add(receipt.selected_branches as u64)
+                            .ok_or("branch count overflow")?;
+                    }
+                    effects = effects
+                        .checked_add(applied)
+                        .ok_or("effect count overflow")?;
+                    stats[selection].add(1, applied, branches)?;
+                    if details < DETAIL_LIMIT {
+                        println!(
+                            "Recurring line {} root literal hour {} current {:?} root {:?}: caller-confirmed text; primitive effects: {applied}; selected branches: {branches}",
+                            row.line, at.0, actions[0].current, actions[0].root
+                        );
+                        details += 1;
+                    }
+                }
             }
         }
         if complete || failure.is_some() {
@@ -3202,6 +3378,18 @@ fn run_recurring_scenario_cli(
                             call.source.entry_path
                         );
                     }
+                    RecurringScenarioSelection::RootBoundLiteral { at, actions, .. } => {
+                        println!(
+                            "Aggregate plan line {} selection {index} root literal hour {} current {:?} root {:?}: committed occurrences: {}; primitive effects: {}; selected branches: {}",
+                            row.line,
+                            at.0,
+                            actions[0].current,
+                            actions[0].root,
+                            stat.pulses,
+                            stat.effects,
+                            stat.branches
+                        );
+                    }
                 }
             }
             let completed = runner.completed_occurrences();
@@ -3209,12 +3397,22 @@ fn run_recurring_scenario_cli(
                 "Detailed receipts: shown {details}; omitted {}",
                 completed.saturating_sub(details)
             );
-            println!(
-                "Committed recurring occurrences: {completed}; pulses: {pulse_count}; events: {event_count}; primitive effects: {effects}; hour: {}; pending pulse series: {}; pending events: {}",
-                runner.now().0,
-                runner.pending_pulse_series(),
-                runner.pending_events()
-            );
+            if has_root_bound {
+                println!(
+                    "Committed recurring occurrences: {completed}; pulses: {pulse_count}; events: {event_count}; root literal rows: {root_count}; primitive effects: {effects}; hour: {}; pending pulse series: {}; pending events: {}; pending root literal rows: {}",
+                    runner.now().0,
+                    runner.pending_pulse_series(),
+                    runner.pending_events(),
+                    runner.pending_root_bound_rows()
+                );
+            } else {
+                println!(
+                    "Committed recurring occurrences: {completed}; pulses: {pulse_count}; events: {event_count}; primitive effects: {effects}; hour: {}; pending pulse series: {}; pending events: {}",
+                    runner.now().0,
+                    runner.pending_pulse_series(),
+                    runner.pending_events()
+                );
+            }
             if draw_mode {
                 println!(
                     "Draw receipts: committed occurrences {draw_occurrences}; witnesses {draw_witnesses}; pending occurrences {}; detailed shown {draw_details}; omitted {}",

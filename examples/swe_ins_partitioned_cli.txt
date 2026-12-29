@@ -1,0 +1,32 @@
+# Independent original selected SWE and INS rules in one explicit calendar.
+# Only selection 0 receives scripted expansion; selection 1 has exact draw witnesses.
+routing literal
+scripted_effect SWE_calc_communist_folkhemmet SWE_scripted_effects.txt
+scripted_effect SWE_is_norway_mostly_occupied SWE_scripted_effects.txt
+scripted_effect SWE_is_finland_mostly_occupied SWE_scripted_effects.txt
+scripted_effect SWE_is_denmark_mostly_occupied SWE_scripted_effects.txt
+scripted_effect SWE_is_ice_mostly_occupied SWE_scripted_effects.txt
+scripted_trigger is_eligible_for_train_the_sheltered SWE_scripted_triggers.txt
+scripted_selection 0
+country_dynamic_modifier SWE SWE_folkhemmet_communism no
+country_flag SWE SWE_has_unlocked_vattenfall_upgrade yes
+country_flag SWE SWE_has_activated_train_the_sheltered no
+country_completed_focus SWE SWE_strike_the_capitalist_beast_down no
+country_completed_focus SWE SWE_train_the_sheltered yes
+country_has_war_with SWE DEN no
+country_capitulated DEN yes
+country_flag NOR SWE_already_capped_once yes
+country_flag FIN SWE_already_capped_once yes
+country_flag DEN SWE_already_capped_once yes
+country_flag ICE SWE_already_capped_once yes
+country_variable SWE SWE_train_the_sheltered_manpower_current_manpower 120
+country_variable SWE SWE_train_the_sheltered_manpower_current_cap 100
+country_completed_focus INS INS_the_three_year_plan yes
+country_flag INS INS_three_year_plan_capped no
+integer_draw 1 0 55 INS 16_taog_on_actions.txt 0 2 0 0 INS_random_seed 1 100 42
+integer_draw 1 744 55 INS 16_taog_on_actions.txt 0 2 0 0 INS_random_seed 1 100 42
+integer_draw 1 1440 55 INS 16_taog_on_actions.txt 0 2 0 0 INS_random_seed 1 100 42
+report_country_variable SWE SWE_train_the_sheltered_manpower_current_manpower
+report_country_variable INS INS_the_three_year_plan_modifier_production_speed_buildings_factor
+pulse_series 29 SWE 0 0 0
+pulse_monthly 55 INS 1936.1.1 0 3

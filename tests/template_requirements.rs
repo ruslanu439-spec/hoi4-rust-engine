@@ -484,3 +484,88 @@ fn original_selected_explicit_oobs_cached_projection_matches_single_shot_and_pro
     assert!(placements_total > 8);
     assert!(cached.cached_definition_count() > 0);
 }
+
+#[test]
+fn layout_cache_keys_exact_physical_template_and_restores_every_current_source() {
+    let source = r#"
+        division_template={name=A regiments={good={x=0 y=0} good={x=0 y=1}}}
+        division_template={name=Bad regiments={missing={x=0 y=0} dup_coord={x=1 y=0} other_dup={x=1 y=0}}}
+        units={division={location=1 division_template=A} division={location=1 division_template=A} division={location=1 division_template=Bad}}
+    "#;
+    let definitions = [("base", "sub_units={good={manpower=10 need={eq=2}}}")];
+    let (mut countries, mut units) = fixture(source, &definitions);
+    // Two countries deliberately share the same physical OOB, while a third
+    // selects a distinct source at identical template AST coordinates.
+    countries.snapshots.insert(
+        "BBB".into(),
+        read_country_snapshot("oob=chosen", Date(1936, 1, 1)).unwrap(),
+    );
+    countries.snapshots.insert(
+        "CCC".into(),
+        read_country_snapshot("oob=second", Date(1936, 1, 1)).unwrap(),
+    );
+    units.history.insert(
+        "second".into(),
+        parse_history_file("second.txt".into(), source).unwrap(),
+    );
+    let aaa = select(&countries, &units).project_division_placements([1]);
+    let other = |tag, key| {
+        let OobResolution::Projected(oob) =
+            units.project_country_oob(&countries, tag, OobCommand::Oob, key)
+        else {
+            panic!("fixture OOB missing")
+        };
+        oob.project_division_placements([1])
+    };
+    let bbb = other("BBB", "chosen");
+    let ccc = other("CCC", "second");
+    let mut layout = units.template_requirement_projector();
+    let mut token_only = TemplateRequirementProjector::token_only(&units);
+    assert_eq!(layout.cached_layout_count(), 0);
+    for (placement, count) in [
+        (&aaa.placements()[0], 1),
+        (&aaa.placements()[1], 1),
+        (&bbb.placements()[0], 1),
+        (&ccc.placements()[0], 2),
+        (&aaa.placements()[2], 3),
+        (&aaa.placements()[2], 3),
+    ] {
+        let reference = token_only.project(placement).unwrap();
+        let result = layout.project(placement).unwrap();
+        assert_eq!(result, reference);
+        assert_eq!(result.source, placement.source());
+        assert!(std::ptr::eq(
+            result.template_path,
+            placement.template().path.as_slice()
+        ));
+        for (slot, expected) in result.slots.iter().zip(&reference.slots) {
+            if let (Some(a), Some(b)) = (slot.definition, expected.definition) {
+                assert!(std::ptr::eq(a.file_path, b.file_path));
+                assert!(std::ptr::eq(a.declaration_path, b.declaration_path));
+            }
+        }
+        assert_eq!(layout.cached_layout_count(), count);
+        assert_eq!(token_only.cached_layout_count(), 0);
+        assert_eq!(
+            layout.cached_definition_count(),
+            token_only.cached_definition_count()
+        );
+    }
+    assert_eq!(layout.cached_definition_count(), 2);
+    let mut changed = layout.project(&aaa.placements()[0]).unwrap();
+    changed.slots.clear();
+    changed.declared_manpower = Some(999);
+    // Returned mutable reports never alias or mutate cached data.
+    assert_eq!(
+        layout.project(&bbb.placements()[0]).unwrap(),
+        token_only.project(&bbb.placements()[0]).unwrap()
+    );
+
+    let (foreign_countries, foreign_units) = fixture(source, &definitions);
+    let foreign = select(&foreign_countries, &foreign_units).project_division_placements([1]);
+    assert_eq!(
+        layout.project(&foreign.placements()[0]).unwrap_err(),
+        TemplateProjectionError::ForeignPlacement
+    );
+    assert_eq!(layout.cached_layout_count(), 3);
+}

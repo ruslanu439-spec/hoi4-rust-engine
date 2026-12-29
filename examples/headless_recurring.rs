@@ -121,6 +121,9 @@ fn main() {
                 RecurringScenarioReceipt::Event { selection, receipt } => {
                     observed.push((selection, receipt.due.0, receipt.applied))
                 }
+                RecurringScenarioReceipt::RootBoundLiteral { .. } => {
+                    panic!("unexpected ROOT row in pulse/event-only example")
+                }
             }
         }
     }

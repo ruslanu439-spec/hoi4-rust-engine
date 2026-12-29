@@ -1881,6 +1881,8 @@ pub enum ScenarioReceipt {
 pub enum ScenarioIssue {
     Pulse(PulseFailure),
     Event(EventProjectionError),
+    RootBoundLiteral(LiteralScopeError),
+    RootBoundCalendar(TimingError),
     /// Internal pulse plan does not match the next explicitly ordered row.
     UnexpectedPulsePlan,
 }
@@ -2199,6 +2201,107 @@ fn bounded_root_bound_entries(entries: &[Entry], limit: usize) -> Option<usize> 
     Some(count)
 }
 
+fn prepare_root_bound_row(
+    index: usize,
+    caller_confirmed: Truth,
+    actions: &[RootBoundLiteralActionSelection],
+    root_bound_bytes: &mut usize,
+    root_bound_entries: &mut usize,
+) -> Result<Vec<PreparedRootBoundAction>, GovernanceBuildError> {
+    if caller_confirmed != Truth::True {
+        return Err(GovernanceBuildError::RootBoundUnconfirmed {
+            index,
+            caller_confirmed: caller_confirmed,
+        });
+    }
+    let bounds = || GovernanceBuildError::RootBoundBounds { index };
+    if actions.is_empty() || actions.len() > MAX_ROOT_BOUND_BLOCKS {
+        return Err(bounds());
+    }
+    let mut row_bytes = 0usize;
+    let mut row_entries = 0usize;
+    let mut prepared = Vec::with_capacity(actions.len());
+    for (action_index, action) in actions.iter().enumerate() {
+        if !root_bound_scope_syntax(&action.current) {
+            return Err(GovernanceBuildError::RootBoundScopeSyntax {
+                index,
+                action_index,
+                root: false,
+            });
+        }
+        if !root_bound_scope_syntax(&action.root) {
+            return Err(GovernanceBuildError::RootBoundScopeSyntax {
+                index,
+                action_index,
+                root: true,
+            });
+        }
+        row_bytes = row_bytes.saturating_add(action.source_text.len());
+        *root_bound_bytes = root_bound_bytes.saturating_add(action.source_text.len());
+        if row_bytes > MAX_ROOT_BOUND_ROW_BYTES || *root_bound_bytes > MAX_ROOT_BOUND_TOTAL_BYTES {
+            return Err(bounds());
+        }
+        let entries = script::parse(&action.source_text).map_err(|message| {
+            GovernanceBuildError::RootBoundParse {
+                index,
+                action_index,
+                message,
+            }
+        })?;
+        if entries.is_empty() {
+            return Err(bounds());
+        }
+        let limit = (MAX_ROOT_BOUND_ROW_ENTRIES - row_entries)
+            .min(MAX_ROOT_BOUND_TOTAL_ENTRIES - *root_bound_entries);
+        let count = bounded_root_bound_entries(&entries, limit).ok_or_else(bounds)?;
+        row_entries += count;
+        *root_bound_entries += count;
+        prepared.push(PreparedRootBoundAction {
+            current: action.current.clone(),
+            root: action.root.clone(),
+            entries,
+        });
+    }
+    Ok(prepared)
+}
+
+fn project_root_bound_row(
+    runner: &mut PulseRunner<'_>,
+    at: GameHour,
+    actions: &[PreparedRootBoundAction],
+) -> Result<Vec<LiteralScopeReceipt>, ScenarioIssue> {
+    if at < runner.now() || runner.next_due_at().is_some_and(|due| due < at) {
+        return Err(ScenarioIssue::UnexpectedPulsePlan);
+    }
+    let date = runner
+        .calendar
+        .as_ref()
+        .map(|calendar| ClockLabel::from_hour(at, calendar).map(|clock| clock.date))
+        .transpose()
+        .map_err(ScenarioIssue::RootBoundCalendar)?;
+    let blocks: Vec<_> = actions
+        .iter()
+        .map(|a| {
+            let current = match &a.current {
+                PulseScope::Country(tag) => RuntimeAction::Country(tag, &a.entries),
+                PulseScope::State(id) => RuntimeAction::State(*id, &a.entries),
+            };
+            let root = match &a.root {
+                PulseScope::Country(tag) => LiteralRootBinding::Country(tag),
+                PulseScope::State(id) => LiteralRootBinding::State(*id),
+            };
+            RootBoundAction { current, root }
+        })
+        .collect();
+    let receipts = runner
+        .world
+        .execute_literal_scoped_batch_with_root_at_date(&blocks, date)
+        .map_err(ScenarioIssue::RootBoundLiteral)?;
+    runner.now = at;
+    runner.started = true;
+    Ok(receipts)
+}
+
 /// Additive governance rows; the original pulse/event scenario API is unchanged.
 /// Dates/times are caller observations, not calculated completion schedules.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2485,64 +2588,13 @@ impl<'p, 'e, 't> GovernanceScenarioRunner<'p, 'e, 't> {
                     actions,
                     ..
                 } => {
-                    if *caller_confirmed != Truth::True {
-                        return Err(GovernanceBuildError::RootBoundUnconfirmed {
-                            index,
-                            caller_confirmed: *caller_confirmed,
-                        });
-                    }
-                    let bounds = || GovernanceBuildError::RootBoundBounds { index };
-                    if actions.is_empty() || actions.len() > MAX_ROOT_BOUND_BLOCKS {
-                        return Err(bounds());
-                    }
-                    let mut row_bytes = 0usize;
-                    let mut row_entries = 0usize;
-                    let mut prepared = Vec::with_capacity(actions.len());
-                    for (action_index, action) in actions.iter().enumerate() {
-                        if !root_bound_scope_syntax(&action.current) {
-                            return Err(GovernanceBuildError::RootBoundScopeSyntax {
-                                index,
-                                action_index,
-                                root: false,
-                            });
-                        }
-                        if !root_bound_scope_syntax(&action.root) {
-                            return Err(GovernanceBuildError::RootBoundScopeSyntax {
-                                index,
-                                action_index,
-                                root: true,
-                            });
-                        }
-                        row_bytes = row_bytes.saturating_add(action.source_text.len());
-                        root_bound_bytes =
-                            root_bound_bytes.saturating_add(action.source_text.len());
-                        if row_bytes > MAX_ROOT_BOUND_ROW_BYTES
-                            || root_bound_bytes > MAX_ROOT_BOUND_TOTAL_BYTES
-                        {
-                            return Err(bounds());
-                        }
-                        let entries = script::parse(&action.source_text).map_err(|message| {
-                            GovernanceBuildError::RootBoundParse {
-                                index,
-                                action_index,
-                                message,
-                            }
-                        })?;
-                        if entries.is_empty() {
-                            return Err(bounds());
-                        }
-                        let limit = (MAX_ROOT_BOUND_ROW_ENTRIES - row_entries)
-                            .min(MAX_ROOT_BOUND_TOTAL_ENTRIES - root_bound_entries);
-                        let count =
-                            bounded_root_bound_entries(&entries, limit).ok_or_else(bounds)?;
-                        row_entries += count;
-                        root_bound_entries += count;
-                        prepared.push(PreparedRootBoundAction {
-                            current: action.current.clone(),
-                            root: action.root.clone(),
-                            entries,
-                        });
-                    }
+                    let prepared = prepare_root_bound_row(
+                        index,
+                        *caller_confirmed,
+                        actions,
+                        &mut root_bound_bytes,
+                        &mut root_bound_entries,
+                    )?;
                     prepared_root_bound.insert(index, prepared);
                 }
                 _ => {}
@@ -2720,28 +2772,16 @@ impl<'p, 'e, 't> GovernanceScenarioRunner<'p, 'e, 't> {
         at: GameHour,
         actions: &[PreparedRootBoundAction],
     ) -> Result<GovernanceReceipt, GovernanceIssue> {
-        let date = Self::row_date(&inner.runner, at)?;
-        let blocks: Vec<_> = actions
-            .iter()
-            .map(|a| {
-                let current = match &a.current {
-                    PulseScope::Country(tag) => RuntimeAction::Country(tag, &a.entries),
-                    PulseScope::State(id) => RuntimeAction::State(*id, &a.entries),
-                };
-                let root = match &a.root {
-                    PulseScope::Country(tag) => LiteralRootBinding::Country(tag),
-                    PulseScope::State(id) => LiteralRootBinding::State(*id),
-                };
-                RootBoundAction { current, root }
-            })
-            .collect();
-        let receipts = inner
-            .runner
-            .world
-            .execute_literal_scoped_batch_with_root_at_date(&blocks, date)
-            .map_err(GovernanceIssue::RootBoundLiteral)?;
-        inner.runner.now = at;
-        inner.runner.started = true;
+        let receipts =
+            project_root_bound_row(&mut inner.runner, at, actions).map_err(
+                |issue| match issue {
+                    ScenarioIssue::RootBoundLiteral(error) => {
+                        GovernanceIssue::RootBoundLiteral(error)
+                    }
+                    ScenarioIssue::RootBoundCalendar(error) => GovernanceIssue::Calendar(error),
+                    _ => GovernanceIssue::UnexpectedScenarioPlan,
+                },
+            )?;
         Ok(GovernanceReceipt::RootBoundLiteral { index, receipts })
     }
     pub fn advance_budgeted(
@@ -2848,6 +2888,11 @@ pub enum RecurringScenarioSelection {
         request: ExplicitEventOccurrence,
         progress: FocusProgress,
     },
+    RootBoundLiteral {
+        at: GameHour,
+        caller_confirmed: Truth,
+        actions: Vec<RootBoundLiteralActionSelection>,
+    },
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecurringScenarioBuildError {
@@ -2866,6 +2911,10 @@ pub enum RecurringScenarioBuildError {
         expected: GameHour,
         actual: GameHour,
     },
+    RootBound {
+        selection: usize,
+        issue: GovernanceBuildError,
+    },
     Plan(PlanError),
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2879,6 +2928,10 @@ pub enum RecurringScenarioReceipt {
     Event {
         selection: usize,
         receipt: EventProjectionReceipt,
+    },
+    RootBoundLiteral {
+        selection: usize,
+        receipts: Vec<LiteralScopeReceipt>,
     },
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2905,6 +2958,12 @@ struct RecurringEventRow {
     request: ExplicitEventOccurrence,
     progress: FocusProgress,
 }
+#[derive(Debug, Clone, Copy)]
+enum RecurringRowKind {
+    Pulse,
+    Event,
+    Root,
+}
 /// A finite explicitly selected set of lazy pulse series and independent
 /// one-shot confirmed events. The merged queue orders by due hour and full
 /// caller selection ordinal, even at recurrence ties. No original automatic
@@ -2914,6 +2973,7 @@ pub struct RecurringScenarioRunner<'p, 'e> {
     runner: PulseRunner<'p>,
     events: &'e EventCatalog,
     event_rows: BTreeMap<(GameHour, usize), RecurringEventRow>,
+    root_rows: BTreeMap<(GameHour, usize), Vec<PreparedRootBoundAction>>,
     pulse_ordinals: Vec<usize>,
     total: u64,
     completed: u64,
@@ -2933,6 +2993,9 @@ impl<'p, 'e> RecurringScenarioRunner<'p, 'e> {
         let mut pulse_selections = Vec::new();
         let mut pulse_ordinals = Vec::new();
         let mut event_rows = BTreeMap::new();
+        let mut root_rows = BTreeMap::new();
+        let mut root_bound_bytes = 0;
+        let mut root_bound_entries = 0;
         let mut total = 0u64;
         let event_runtime = EventRuntime::new(events);
         for (selection, step) in selections.into_iter().enumerate() {
@@ -3007,6 +3070,22 @@ impl<'p, 'e> RecurringScenarioRunner<'p, 'e> {
                     event_rows.insert((at, selection), RecurringEventRow { request, progress });
                     1
                 }
+                RecurringScenarioSelection::RootBoundLiteral {
+                    at,
+                    caller_confirmed,
+                    actions,
+                } => {
+                    let prepared = prepare_root_bound_row(
+                        selection,
+                        caller_confirmed,
+                        &actions,
+                        &mut root_bound_bytes,
+                        &mut root_bound_entries,
+                    )
+                    .map_err(|issue| RecurringScenarioBuildError::RootBound { selection, issue })?;
+                    root_rows.insert((at, selection), prepared);
+                    1
+                }
             };
             total = total
                 .checked_add(count)
@@ -3024,6 +3103,7 @@ impl<'p, 'e> RecurringScenarioRunner<'p, 'e> {
             runner,
             events,
             event_rows,
+            root_rows,
             pulse_ordinals,
             total,
             completed: 0,
@@ -3203,6 +3283,9 @@ impl<'p, 'e> RecurringScenarioRunner<'p, 'e> {
     pub fn pending_events(&self) -> usize {
         self.event_rows.len()
     }
+    pub fn pending_root_bound_rows(&self) -> usize {
+        self.root_rows.len()
+    }
     pub fn failure(&self) -> Option<&RecurringScenarioFailure> {
         self.failure.as_ref()
     }
@@ -3210,22 +3293,25 @@ impl<'p, 'e> RecurringScenarioRunner<'p, 'e> {
     pub fn next_due_at(&self) -> Option<GameHour> {
         self.next_row().map(|(at, _, _)| at)
     }
-    fn next_row(&self) -> Option<(GameHour, usize, bool)> {
+    fn next_row(&self) -> Option<(GameHour, usize, RecurringRowKind)> {
         let pulse = self
             .runner
             .plan
             .pending
             .first_key_value()
-            .map(|(&(at, ordinal), _)| (at, self.pulse_ordinals[ordinal], true));
+            .map(|(&(at, ordinal), _)| (at, self.pulse_ordinals[ordinal], RecurringRowKind::Pulse));
         let event = self
             .event_rows
             .first_key_value()
-            .map(|(&(at, selection), _)| (at, selection, false));
-        match (pulse, event) {
-            (Some(p), Some(e)) => Some(p.min(e)),
-            (p, None) => p,
-            (None, e) => e,
-        }
+            .map(|(&(at, selection), _)| (at, selection, RecurringRowKind::Event));
+        let root = self
+            .root_rows
+            .first_key_value()
+            .map(|(&(at, selection), _)| (at, selection, RecurringRowKind::Root));
+        [pulse, event, root]
+            .into_iter()
+            .flatten()
+            .min_by_key(|(at, selection, _)| (*at, *selection))
     }
     pub fn advance_budgeted(
         &mut self,
@@ -3242,11 +3328,11 @@ impl<'p, 'e> RecurringScenarioRunner<'p, 'e> {
         }
         let mut receipts = Vec::new();
         while receipts.len() < max_occurrences {
-            let Some((at, selection, pulse)) = self.next_row() else {
+            let Some((at, selection, kind)) = self.next_row() else {
                 break;
             };
-            let outcome = if pulse {
-                match self.runner.advance_budgeted(at, 1) {
+            let outcome = match kind {
+                RecurringRowKind::Pulse => match self.runner.advance_budgeted(at, 1) {
                     Ok(mut batch) if batch.receipts.len() == 1 => {
                         Ok(RecurringScenarioReceipt::Pulse {
                             selection,
@@ -3257,20 +3343,43 @@ impl<'p, 'e> RecurringScenarioRunner<'p, 'e> {
                         Err(ScenarioIssue::Pulse(failure))
                     }
                     _ => Err(ScenarioIssue::UnexpectedPulsePlan),
+                },
+                RecurringRowKind::Event => {
+                    // The merged head proves no earlier pending pulse can be
+                    // skipped. A same-hour pulse may follow this explicit event.
+                    let row = &self.event_rows[&(at, selection)];
+                    let result = self
+                        .runner
+                        .project_explicit_event_at(
+                            self.events,
+                            at,
+                            row.request.clone(),
+                            &row.progress,
+                        )
+                        .map(|receipt| RecurringScenarioReceipt::Event { selection, receipt })
+                        .map_err(ScenarioIssue::Event);
+                    if result.is_ok() {
+                        self.event_rows.remove(&(at, selection));
+                    }
+                    result
                 }
-            } else {
-                // The merged head proves no earlier pending pulse can be
-                // skipped. A same-hour pulse may follow this explicit event.
-                let row = &self.event_rows[&(at, selection)];
-                let result = self
-                    .runner
-                    .project_explicit_event_at(self.events, at, row.request.clone(), &row.progress)
-                    .map(|receipt| RecurringScenarioReceipt::Event { selection, receipt })
-                    .map_err(ScenarioIssue::Event);
-                if result.is_ok() {
-                    self.event_rows.remove(&(at, selection));
+                RecurringRowKind::Root => {
+                    let result = project_root_bound_row(
+                        &mut self.runner,
+                        at,
+                        &self.root_rows[&(at, selection)],
+                    )
+                    .map(|receipts| {
+                        RecurringScenarioReceipt::RootBoundLiteral {
+                            selection,
+                            receipts,
+                        }
+                    });
+                    if result.is_ok() {
+                        self.root_rows.remove(&(at, selection));
+                    }
+                    result
                 }
-                result
             };
             match outcome {
                 Ok(receipt) => {

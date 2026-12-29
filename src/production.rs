@@ -107,6 +107,38 @@ pub struct Catalog {
     pub empty_files: Vec<String>,
     pub search_filters: Vec<SearchFilter>,
 }
+/// Exact metadata lookup for repeated queries against one immutably borrowed
+/// catalog. It retains every definition reference in original encounter order,
+/// indexed by kind and literal ID. It does not cache cost values, resolve
+/// overrides or replace the raw source checks. The borrow prevents public
+/// catalog fields from changing until this view is released.
+#[derive(Debug)]
+pub struct CatalogLookup<'a> {
+    catalog: &'a Catalog,
+    by_kind: BTreeMap<Kind, BTreeMap<&'a str, Vec<&'a Definition>>>,
+}
+
+impl<'a> CatalogLookup<'a> {
+    fn candidates(&self, kind: Kind, id: &str) -> &[&'a Definition] {
+        self.by_kind
+            .get(&kind)
+            .and_then(|ids| ids.get(id))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// Materialize all matches, in the same order as Catalog::find.
+    pub fn find(&self, kind: Kind, id: &str) -> Vec<&'a Definition> {
+        self.candidates(kind, id).to_vec()
+    }
+
+    /// Recheck the same exact raw source AST and cost field as the one-shot
+    /// lookup. Only candidate discovery uses the index.
+    pub fn declared_cost(&self, field: CostField, id: &str) -> CostLookup<'a> {
+        self.catalog
+            .declared_cost_candidates(field, self.candidates(field.kind(), id))
+    }
+}
 fn finite(raw: &str) -> Option<f64> {
     raw.parse::<f64>().ok().filter(|n| n.is_finite())
 }
@@ -394,6 +426,23 @@ impl Catalog {
             }
         }
         Ok(c)
+    }
+    /// Build an immutable lookup view when querying many IDs. One-shot calls
+    /// can continue to use the original scan without paying setup cost.
+    pub fn lookup_index(&self) -> CatalogLookup<'_> {
+        let mut by_kind = BTreeMap::<Kind, BTreeMap<&str, Vec<&Definition>>>::new();
+        for definition in &self.definitions {
+            by_kind
+                .entry(definition.kind)
+                .or_default()
+                .entry(definition.id.as_str())
+                .or_default()
+                .push(definition);
+        }
+        CatalogLookup {
+            catalog: self,
+            by_kind,
+        }
     }
     /// All declarations with this ID. No override or DLC precedence guessed.
     pub fn find(&self, kind: Kind, id: &str) -> Vec<&Definition> {
@@ -914,7 +963,15 @@ impl Catalog {
     /// not validate whether the item can be built or selected in gameplay.
     pub fn declared_cost(&self, field: CostField, id: &str) -> CostLookup<'_> {
         let candidates = self.find(field.kind(), id);
-        let definition = match candidates.as_slice() {
+        self.declared_cost_candidates(field, &candidates)
+    }
+
+    fn declared_cost_candidates<'a>(
+        &'a self,
+        field: CostField,
+        candidates: &[&'a Definition],
+    ) -> CostLookup<'a> {
+        let definition = match candidates {
             [] => return CostLookup::MissingDefinition,
             [definition] => *definition,
             _ => {

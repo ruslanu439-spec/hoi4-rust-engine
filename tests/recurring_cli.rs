@@ -523,3 +523,104 @@ fn original_swe_prepared_cap_correction() {
     ));
     assert!(text.contains("Reported country variable SWE SWE_train_the_sheltered_manpower_current_manpower: before=Some(120.0); after=Some(100.0)"));
 }
+
+#[test]
+fn explicit_partition_routes_only_scripted_rows_and_refuses_overlap() {
+    let f = Fixture::new();
+    f.write("common/on_actions/a.txt","on_actions={on_daily_AAA={effect={macro=yes}} on_daily_AAA={effect={set_variable_to_random={var=r min=1 max=100 integer=yes}}}}");
+    f.write(
+        "common/scripted_effects/selected.txt",
+        "macro={1={set_state_flag=macro_seen} set_country_flag=ready}",
+    );
+    let headers = "routing literal\nscripted_effect macro selected.txt\nscripted_selection 0\ninteger_draw 1 24 1 AAA a.txt 0 1 0 0 r 1 100 42\n";
+    let rows = "pulse_series 0 AAA 0 0 0\npulse_series 1 AAA 24 0 24\n";
+    let r = f.run(&format!("{headers}{rows}"));
+    assert!(r.status.success(), "stdout={} stderr={}", out(&r), err(&r));
+    let text = out(&r);
+    assert!(text.contains("Explicit partitioned scripted/draw preflight"));
+    assert!(text.contains(
+        "Committed recurring occurrences: 2; pulses: 2; events: 0; primitive effects: 3; hour: 24"
+    ));
+    assert!(
+        text.contains("Draw receipts: committed occurrences 1; witnesses 1; pending occurrences 0")
+    );
+    let overlapping = f.run(&format!(
+        "{}{}pulse_series 1 AAA 48 0 48\n",
+        headers.replace("scripted_selection 0\n", "scripted_selection 2\n"),
+        rows
+    ));
+    assert!(!overlapping.status.success());
+    assert!(
+        err(&overlapping).contains("Overlap"),
+        "{}",
+        err(&overlapping)
+    );
+    let duplicate = f.run(&format!("{}{}{}", headers, "scripted_selection 0\n", rows));
+    assert!(!duplicate.status.success());
+    assert!(err(&duplicate).contains("duplicate scripted_selection"));
+    let missing = f.run(&format!(
+        "{}{}",
+        headers.replace("scripted_selection 0\n", ""),
+        rows
+    ));
+    assert!(!missing.status.success());
+    assert!(err(&missing).contains("local-only"));
+    let mixed = f.run(&format!(
+        "{}{}{}",
+        headers, "global_flag shared yes\n", rows
+    ));
+    assert!(!mixed.status.success());
+    assert!(err(&mixed).contains("global/state"));
+}
+#[test]
+#[ignore = "installed original SWE prepared and INS explicit monthly draws; independent caller-selected inputs, not actual dispatch"]
+fn original_partitioned_swe_and_ins_calendar() {
+    let root = PathBuf::from(std::env::var_os("HOI4_DIR").expect("set HOI4_DIR"));
+    let f = Fixture::new();
+    let plan = "routing literal\nscripted_effect SWE_calc_communist_folkhemmet SWE_scripted_effects.txt\nscripted_effect SWE_is_norway_mostly_occupied SWE_scripted_effects.txt\nscripted_effect SWE_is_finland_mostly_occupied SWE_scripted_effects.txt\nscripted_effect SWE_is_denmark_mostly_occupied SWE_scripted_effects.txt\nscripted_effect SWE_is_ice_mostly_occupied SWE_scripted_effects.txt\nscripted_trigger is_eligible_for_train_the_sheltered SWE_scripted_triggers.txt\nscripted_selection 0\ncountry_dynamic_modifier SWE SWE_folkhemmet_communism no\ncountry_flag SWE SWE_has_unlocked_vattenfall_upgrade yes\ncountry_flag SWE SWE_has_activated_train_the_sheltered no\ncountry_completed_focus SWE SWE_strike_the_capitalist_beast_down no\ncountry_completed_focus SWE SWE_train_the_sheltered yes\ncountry_has_war_with SWE DEN no\ncountry_capitulated DEN yes\ncountry_flag NOR SWE_already_capped_once yes\ncountry_flag FIN SWE_already_capped_once yes\ncountry_flag DEN SWE_already_capped_once yes\ncountry_flag ICE SWE_already_capped_once yes\ncountry_variable SWE SWE_train_the_sheltered_manpower_current_manpower 120\ncountry_variable SWE SWE_train_the_sheltered_manpower_current_cap 100\ncountry_completed_focus INS INS_the_three_year_plan yes\ncountry_flag INS INS_three_year_plan_capped no\ninteger_draw 1 0 55 INS 16_taog_on_actions.txt 0 2 0 0 INS_random_seed 1 100 42\ninteger_draw 1 744 55 INS 16_taog_on_actions.txt 0 2 0 0 INS_random_seed 1 100 42\ninteger_draw 1 1440 55 INS 16_taog_on_actions.txt 0 2 0 0 INS_random_seed 1 100 42\nreport_country_variable SWE SWE_train_the_sheltered_manpower_current_manpower\nreport_country_variable INS INS_the_three_year_plan_modifier_production_speed_buildings_factor\npulse_series 29 SWE 0 0 0\npulse_monthly 55 INS 1936.1.1 0 3\n";
+    f.write("plan.txt", plan);
+    let r = Command::new(env!("CARGO_BIN_EXE_hoi4-data-engine"))
+        .arg(root)
+        .arg("--recurring-scenario-calendar")
+        .arg(f.0.join("plan.txt"))
+        .args(["1936.1.1", "gregorian"])
+        .output()
+        .unwrap();
+    assert!(r.status.success(), "stdout={} stderr={}", out(&r), err(&r));
+    let text = out(&r);
+    println!("{text}");
+    assert!(text.contains(
+        "Committed recurring occurrences: 4; pulses: 4; events: 0; primitive effects: 7; hour: 1440"
+    ));
+    assert!(text.contains("Reported country variable SWE SWE_train_the_sheltered_manpower_current_manpower: before=Some(120.0); after=Some(100.0)"));
+    assert!(text.contains("Reported country variable INS INS_the_three_year_plan_modifier_production_speed_buildings_factor: before=Some(-0.1); after=Some(-0.07)"));
+    assert!(
+        text.contains("Draw receipts: committed occurrences 3; witnesses 3; pending occurrences 0")
+    );
+}
+
+#[test]
+fn recurring_root_literal_is_independent_tied_row_and_sticky_on_halt() {
+    let f = Fixture::new();
+    let plan = "root_literal state:1 country:AAA 5 confirmed ROOT={set_country_flag=ready}\nevent 0 AAA 0 5 confirmed 0\npulse_series 1 AAA 5 5 10\n";
+    let r = f.run(plan);
+    assert!(r.status.success(), "stdout={} stderr={}", out(&r), err(&r));
+    let text = out(&r);
+    assert!(
+        text.find("Recurring line 1 root literal hour 5").unwrap()
+            < text.find("Recurring line 2 event call 0").unwrap()
+    );
+    assert!(text.contains("Committed recurring occurrences: 4; pulses: 2; events: 1; root literal rows: 1; primitive effects: 4; hour: 10"));
+    let malformed = f.run("root_literal AAA country:AAA 0 confirmed set_country_flag=x\n");
+    assert!(!malformed.status.success());
+    assert!(err(&malformed).contains("typed scope"));
+    let fail=f.run("country_flag AAA prefix no\npulse_series 0 AAA 0 5 10\nroot_literal state:1 country:AAA 5 confirmed ROOT={set_country_flag=prefix} unknown_effect=yes\n");
+    assert!(!fail.status.success());
+    assert!(err(&fail).contains("recurring scenario stopped at plan line 3"));
+    assert!(out(&fail).contains(
+        "Committed recurring occurrences: 2; pulses: 2; events: 0; root literal rows: 0"
+    ));
+    assert!(out(&fail).contains(
+        "Caller observation country_flag AAA prefix: supplied=false; resulting=Some(false)"
+    ));
+}

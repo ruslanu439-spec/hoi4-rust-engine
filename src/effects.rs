@@ -797,6 +797,7 @@ pub(crate) fn reserved_projection_effect_name(key: &str) -> bool {
             | "remove_claim_by"
             | "add_political_power"
             | "add_manpower"
+            | "set_fuel_ratio"
             | "add_stability"
             | "add_war_support"
             | "set_stability"
@@ -954,6 +955,15 @@ fn primitive(
         "add_manpower" => {
             require_scope(scope, Scope::Country)?;
             add_country_manpower(value, &mut facts.triggers.country.manpower)
+        }
+        "set_fuel_ratio" => {
+            require_scope(scope, Scope::Country)?;
+            set_country_ratio(value, &mut facts.triggers.country.fuel_ratio)?;
+            // The documented setter changes the ratio relative to capacity;
+            // the absolute amount observation is now stale. We have no
+            // capacity observation and must not infer an absolute fuel amount.
+            facts.triggers.country.fuel = None;
+            Ok(())
         }
         "add_stability" | "add_war_support" | "set_stability" | "set_war_support" => {
             require_scope(scope, Scope::Country)?;

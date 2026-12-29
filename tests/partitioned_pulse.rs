@@ -142,7 +142,8 @@ fn partition_preflight_atomic_and_missing_witness_halts_after_committed_rows() {
         .iter()
         .map(|x| match x {
             RecurringScenarioReceipt::Pulse { selection, .. } => *selection,
-            RecurringScenarioReceipt::Event { selection, .. } => *selection,
+            RecurringScenarioReceipt::Event { selection, .. }
+            | RecurringScenarioReceipt::RootBoundLiteral { selection, .. } => *selection,
         })
         .collect();
     assert_eq!(ordinals, vec![0, 1, 2, 3]);

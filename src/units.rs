@@ -1345,7 +1345,7 @@ pub enum TemplateProjectionError {
 /// Direct literal requirements for a single declared regiment/support slot.
 /// Independently missing components remain None. This is raw source data, not
 /// present strength, issued equipment, availability or an actual game unit.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TemplateSlotRequirements<'a> {
     pub group: RequirementSlotGroup,
     pub path: Vec<usize>,
@@ -1362,7 +1362,7 @@ pub struct TemplateSlotRequirements<'a> {
 /// not zero; per-slot observations remain visible. No effective variants,
 /// modifiers, replacement equipment, supply consumption or actual game formula
 /// is simulated.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DivisionTemplateRequirements<'a> {
     pub source: PlacementSource<'a>,
     pub template_path: &'a [usize],
@@ -1458,15 +1458,17 @@ impl<'a> DefinitionRequirements<'a> {
     }
 }
 
-/// Reuses exact subunit-definition resolution results for a series of
-/// caller-selected template projections against one immutably borrowed
-/// dataset. Missing, ambiguous and structurally unsupported definitions are
-/// cached with the same diagnostics; invalid placement/slot identities are
-/// still checked on every request before consulting the token cache.
-/// No source mutation, global index or inferred gameplay state.
+/// Reuses exact subunit-definition and verified physical-template layout
+/// projections against one immutably borrowed dataset. Missing, ambiguous
+/// and structurally unsupported components retain the same diagnostics.
+/// Placement source/pointer membership is checked on every request before
+/// using the cache. No source mutation, global index or game state inferred.
 pub struct TemplateRequirementProjector<'a> {
     dataset: &'a UnitsDataset,
     definitions: BTreeMap<&'a str, DefinitionRequirements<'a>>,
+    // Key is the address of a validated, nonzero-sized Declaration borrowed
+    // from this immutable dataset. Used only for identity; never dereferenced.
+    layouts: Option<BTreeMap<usize, DivisionTemplateRequirements<'a>>>,
 }
 
 impl<'a> TemplateRequirementProjector<'a> {
@@ -1474,6 +1476,18 @@ impl<'a> TemplateRequirementProjector<'a> {
         Self {
             dataset,
             definitions: BTreeMap::new(),
+            layouts: Some(BTreeMap::new()),
+        }
+    }
+
+    /// Reuse only subunit-token resolution (the previous projection path),
+    /// without retaining whole layouts. Useful for one-shot/unique templates
+    /// or exact comparisons of cache behavior.
+    pub fn token_only(dataset: &'a UnitsDataset) -> Self {
+        Self {
+            dataset,
+            definitions: BTreeMap::new(),
+            layouts: None,
         }
     }
 
@@ -1481,14 +1495,23 @@ impl<'a> TemplateRequirementProjector<'a> {
         &mut self,
         placement: &DivisionPlacement<'a>,
     ) -> Result<DivisionTemplateRequirements<'a>, TemplateProjectionError> {
-        self.dataset
-            .project_template_requirements_cached(placement, &mut self.definitions)
+        self.dataset.project_template_requirements_cached(
+            placement,
+            &mut self.definitions,
+            self.layouts.as_mut(),
+        )
     }
 
     /// Distinct validated slot tokens examined in this immutable projector;
     /// unresolved definitions count, but invalid coordinate/layout slots do not.
     pub fn cached_definition_count(&self) -> usize {
         self.definitions.len()
+    }
+
+    /// Number of verified physical template reports retained, including
+    /// independently unresolved layout/slot components.
+    pub fn cached_layout_count(&self) -> usize {
+        self.layouts.as_ref().map_or(0, BTreeMap::len)
     }
 }
 
@@ -1702,10 +1725,10 @@ impl UnitsDataset {
         &'a self,
         placement: &DivisionPlacement<'a>,
     ) -> Result<DivisionTemplateRequirements<'a>, TemplateProjectionError> {
-        self.template_requirement_projector().project(placement)
+        TemplateRequirementProjector::token_only(self).project(placement)
     }
 
-    /// Start a lazy per-token cache tied to this immutable source dataset.
+    /// Start lazy per-token and physical-template caches tied to this immutable source dataset.
     pub fn template_requirement_projector(&self) -> TemplateRequirementProjector<'_> {
         TemplateRequirementProjector::new(self)
     }
@@ -1714,6 +1737,7 @@ impl UnitsDataset {
         &'a self,
         placement: &DivisionPlacement<'a>,
         definitions: &mut BTreeMap<&'a str, DefinitionRequirements<'a>>,
+        layouts: Option<&mut BTreeMap<usize, DivisionTemplateRequirements<'a>>>,
     ) -> Result<DivisionTemplateRequirements<'a>, TemplateProjectionError> {
         let source = placement.source();
         let template = placement.template();
@@ -1729,6 +1753,32 @@ impl UnitsDataset {
         {
             return Err(TemplateProjectionError::ForeignPlacement);
         }
+        // Pointer membership above is mandatory even for a previously
+        // cached physical template. Its raw source cannot mutate during
+        // this dataset borrow. A placement may share this exact template
+        // but carry a different explicit country/command/source selection.
+        let identity = std::ptr::from_ref(template).addr();
+        if let Some(cache) = layouts.as_ref()
+            && let Some(cached) = cache.get(&identity)
+        {
+            let mut result = cached.clone();
+            result.source = source;
+            return Ok(result);
+        }
+        let result = self.project_verified_template_layout(source, template, file, definitions)?;
+        if let Some(cache) = layouts {
+            cache.insert(identity, result.clone());
+        }
+        Ok(result)
+    }
+
+    fn project_verified_template_layout<'a>(
+        &'a self,
+        source: PlacementSource<'a>,
+        template: &'a Declaration,
+        file: &'a UnitFile,
+        definitions: &mut BTreeMap<&'a str, DefinitionRequirements<'a>>,
+    ) -> Result<DivisionTemplateRequirements<'a>, TemplateProjectionError> {
         let [root] = template.path.as_slice() else {
             return Err(TemplateProjectionError::InvalidTemplateSource);
         };
