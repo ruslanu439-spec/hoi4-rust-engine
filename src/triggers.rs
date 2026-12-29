@@ -145,6 +145,10 @@ pub struct StateFacts {
     /// Explicit ID of the state in scope, not a resolved target or owner.
     pub id: Option<u32>,
     pub owner: Option<String>,
+    /// Independent explicit observations that a literal country fully controls
+    /// this state. Ownership or coarse country control is not full control.
+    /// Missing tags remain unknown; multiple known full controllers conflict.
+    pub fully_controlled_by: BTreeMap<String, bool>,
     pub category: Option<String>,
     pub cores: BTreeMap<String, bool>,
     pub claims: BTreeMap<String, bool>,
@@ -932,6 +936,20 @@ fn eval_entry(
         },
         "is_owned_by" if facts.scope == Scope::State && tag_literal(arg) => {
             match_text(&facts.state.owner, arg)
+        }
+        "is_fully_controlled_by"
+            if facts.scope == Scope::State
+                && tag_literal(arg)
+                && arg.bytes().any(|b| b.is_ascii_uppercase()) =>
+        {
+            let observed = &facts.state.fully_controlled_by;
+            // A state cannot be fully controlled by several countries at
+            // once. Do not choose one contradictory observation.
+            if observed.values().filter(|value| **value).take(2).count() > 1 {
+                Truth::Unknown
+            } else {
+                membership(observed, arg)
+            }
         }
         "is_core_of" if facts.scope == Scope::State && tag_literal(arg) => {
             membership(&facts.state.cores, arg)

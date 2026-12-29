@@ -180,3 +180,118 @@ fn recurring_uses_explicit_pulse_script_bindings_and_combined_cap() {
     assert!(err(&cap).contains("plan line 2: total occurrences exceed 1000000"));
     assert!(!out(&cap).contains("Committed recurring occurrences:"));
 }
+
+#[test]
+fn recurring_draw_headers_use_full_ordinals_and_commit_only_exact_occurrences() {
+    let f = Fixture::new();
+    f.write("common/on_actions/a.txt","on_actions={on_daily_AAA={effect={set_variable_to_random={var=r min=1 max=100 integer=yes} set_country_flag=ready add_to_variable={x=1}}}}");
+    let first = "integer_draw 1 0 0 AAA a.txt 0 0 0 0 r 1 100 42\n";
+    let second = "integer_draw 1 24 0 AAA a.txt 0 0 0 0 r 1 100 43\n";
+    let rows = "event 0 AAA 0 5 confirmed 0\npulse_series 0 AAA 0 24 24\n";
+    let success = f.run(&format!("{first}{second}{rows}"));
+    assert!(
+        success.status.success(),
+        "stdout={} stderr={}",
+        out(&success),
+        err(&success)
+    );
+    let text = out(&success);
+    assert!(text.contains("Committed recurring occurrences: 3"));
+    assert!(
+        text.contains("Draw receipts: committed occurrences 2; witnesses 2; pending occurrences 0")
+    );
+    assert!(text.contains("Committed draw selection 1 hour 0 block 0 entry 0"));
+    assert!(text.contains("Committed draw selection 1 hour 24 block 0 entry 0"));
+    assert!(text.contains("Draw-scope variable AAA r: before=None; after=Some(43.0)"));
+    assert!(text.contains("Draw-scope variable AAA x: before=Some(0.0); after=Some(2.0)"));
+    let missing = f.run(&format!("{first}{rows}"));
+    assert!(!missing.status.success());
+    assert!(err(&missing).contains("recurring scenario stopped at plan line 3"));
+    assert!(out(&missing).contains("Committed recurring occurrences: 2"));
+    assert!(out(&missing).contains("Draw-scope variable AAA r: before=None; after=Some(42.0)"));
+    assert!(
+        out(&missing)
+            .contains("Draw receipts: committed occurrences 1; witnesses 1; pending occurrences 0")
+    );
+}
+#[test]
+fn recurring_draw_stale_conflicting_and_mixed_witnesses_fail_preflight() {
+    let f = Fixture::new();
+    f.write("common/on_actions/a.txt","on_actions={on_daily_AAA={effect={set_variable_to_random={var=r min=1 max=100 integer=yes} set_country_flag=ready}}}");
+    let first = "integer_draw 1 0 0 AAA a.txt 0 0 0 0 r 1 100 42\n";
+    let rows = "event 0 AAA 0 5 confirmed 0\npulse_series 0 AAA 0 24 24\n";
+    for (header, diag) in [
+        (format!("{first}{first}"), "duplicate draw coordinate"),
+        (
+            format!("{first}integer_draw 1 0 0 AAA a.txt 0 1 0 1 s 1 100 42\n"),
+            "conflicting draw occurrence",
+        ),
+        (first.replace("1 0 0 AAA", "0 0 0 AAA"), "MissingSelection"),
+        (first.replace("a.txt", "wrong.txt"), "WitnessMismatch"),
+        (first.replace("1 0 0 AAA", "1 1 0 AAA"), "OutsideSchedule"),
+        (first.replace("42", "100"), "OutOfRange"),
+        (
+            first.replace("a.txt", "../a.txt"),
+            "exact .txt source basename",
+        ),
+        (format!("routing literal\n{first}"), "local-only"),
+        (format!("global_flag x no\n{first}"), "local-only"),
+        (
+            format!("scripted_effect helper a.txt\n{first}"),
+            "local-only",
+        ),
+    ] {
+        let r = f.run(&format!("{header}{rows}"));
+        assert!(!r.status.success(), "accepted {header}");
+        assert!(err(&r).contains(diag), "expected {diag}, got {}", err(&r));
+        assert!(!out(&r).contains("Committed recurring occurrences:"));
+    }
+}
+#[test]
+#[ignore = "original loaded INS, caller-confirmed synthetic local observations and exact draw; no RNG or autonomous recurrence"]
+fn original_ins_exact_draw_commit() {
+    let root = PathBuf::from(std::env::var_os("HOI4_DIR").expect("set HOI4_DIR"));
+    let f = Fixture::new();
+    let plan = "country_completed_focus INS INS_the_three_year_plan yes\ncountry_flag INS INS_three_year_plan_capped no\ninteger_draw 0 24 55 INS 16_taog_on_actions.txt 0 2 0 0 INS_random_seed 1 100 42\npulse_series 55 INS 24 0 24\n";
+    f.write("plan.txt", plan);
+    let r = Command::new(env!("CARGO_BIN_EXE_hoi4-data-engine"))
+        .arg(root)
+        .arg("--recurring-scenario-calendar")
+        .arg(f.0.join("plan.txt"))
+        .args(["1936.1.1", "gregorian"])
+        .output()
+        .unwrap();
+    assert!(r.status.success(), "stdout={} stderr={}", out(&r), err(&r));
+    let text = out(&r);
+    println!("{text}");
+    assert!(text.contains(
+        "Committed recurring occurrences: 1; pulses: 1; events: 0; primitive effects: 2; hour: 24"
+    ));
+    assert!(
+        text.contains("Draw-scope variable INS INS_random_seed: before=None; after=Some(42.0)")
+    );
+    assert!(text.contains("Draw-scope variable INS INS_the_three_year_plan_modifier_production_speed_buildings_factor: before=Some(-0.1); after=Some(-0.09)"));
+    assert!(
+        text.contains("Draw receipts: committed occurrences 1; witnesses 1; pending occurrences 0")
+    );
+}
+
+#[test]
+fn recurring_multi_draw_group_consumes_native_source_order() {
+    let f = Fixture::new();
+    f.write("common/on_actions/a.txt","on_actions={on_daily_AAA={effect={set_variable_to_random={var=a min=1 max=100 integer=yes} set_variable_to_random={var=b min=1 max=100 integer=yes}}}}");
+    let plan = "integer_draw 0 0 0 AAA a.txt 0 0 0 1 b 1 100 43\ninteger_draw 0 0 0 AAA a.txt 0 0 0 0 a 1 100 42\npulse_series 0 AAA 0 0 0\n";
+    let r = f.run(plan);
+    assert!(r.status.success(), "stdout={} stderr={}", out(&r), err(&r));
+    let text = out(&r);
+    assert!(
+        text.contains("Draw receipts: committed occurrences 1; witnesses 2; pending occurrences 0")
+    );
+    assert!(
+        text.find("Committed draw selection 0 hour 0 block 0 entry 0")
+            .unwrap()
+            < text
+                .find("Committed draw selection 0 hour 0 block 0 entry 1")
+                .unwrap()
+    );
+}

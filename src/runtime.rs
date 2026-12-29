@@ -779,9 +779,19 @@ impl RuntimeWorld {
         &mut self,
         blocks: &[RootBoundAction<'_>],
     ) -> Result<Vec<LiteralScopeReceipt>, LiteralScopeError> {
+        self.execute_literal_scoped_batch_with_root_at_date(blocks, None)
+    }
+
+    /// Internal timed scenario bridge. The caller supplies the same explicit
+    /// binding and a selected occurrence date; ordinary calls never infer it.
+    pub(crate) fn execute_literal_scoped_batch_with_root_at_date(
+        &mut self,
+        blocks: &[RootBoundAction<'_>],
+        occurrence_date: Option<DateLabel>,
+    ) -> Result<Vec<LiteralScopeReceipt>, LiteralScopeError> {
         self.execute_literal_scoped_batch_with_bindings(
             blocks.iter().map(|b| (b.current, Some(b.root))),
-            None,
+            occurrence_date,
         )
     }
 
@@ -900,7 +910,9 @@ impl RuntimeWorld {
     /// Control is distinct from ownership. Only the new controller and explicit
     /// earlier controller observations are edited; other missing control facts
     /// remain unknown. Potentially stale control counts and controlled-neighbor
-    /// observations are invalidated, not recalculated. Other facts are outside
+    /// observations are invalidated, not recalculated. Every assigned state
+    /// also loses independent full-control observations, including an
+    /// idempotent coarse assignment. Other facts are outside
     /// this projection; callers need fresh observations of dependent mechanics.
     pub fn project_literal_state_relations(
         &mut self,
@@ -1015,13 +1027,18 @@ impl RuntimeWorld {
         // Validation of the entire explicit block succeeded. No mutating
         // operation above could have changed the world's state or country facts.
         for (id, draft) in drafts {
+            let state = &mut self
+                .states
+                .get_mut(&id)
+                .expect("validated state")
+                .triggers
+                .state;
+            // Every successful coarse assignment makes independently observed
+            // full control stale, even if owner/controller is unchanged.
+            // A coarse state relation never proves full province control.
+            state.fully_controlled_by.clear();
             if let Some(owner) = draft.owner {
-                self.states
-                    .get_mut(&id)
-                    .expect("validated state")
-                    .triggers
-                    .state
-                    .owner = Some(owner.into());
+                state.owner = Some(owner.into());
             }
             if let Some(controller) = draft.controller {
                 for (tag, facts) in &mut self.countries {
@@ -1468,13 +1485,13 @@ mod explicit_root_calendar_tests {
             .triggers
             .observed_date = Some(DateLabel::new(1935, 1, 1));
         let body=parse("set_global_flag=before if={limit={ROOT={date>1936.1.1}} ROOT={set_country_flag=seen}} ").unwrap();
-        let action = (
-            RuntimeAction::Country("GER", &body),
-            Some(LiteralRootBinding::Country("DEN")),
-        );
+        let action = RootBoundAction {
+            current: RuntimeAction::Country("GER", &body),
+            root: LiteralRootBinding::Country("DEN"),
+        };
         let date = Some(DateLabel::new(1936, 1, 2));
         let e = world
-            .execute_literal_scoped_batch_with_bindings(std::iter::once(action), date)
+            .execute_literal_scoped_batch_with_root_at_date(&[action], date)
             .unwrap_err();
         assert_eq!(
             (e.block, e.path, e.reason),
@@ -1489,7 +1506,7 @@ mod explicit_root_calendar_tests {
             .triggers
             .observed_date = None;
         let r = world
-            .execute_literal_scoped_batch_with_bindings(std::iter::once(action), date)
+            .execute_literal_scoped_batch_with_root_at_date(&[action], date)
             .unwrap();
         assert_eq!((r[0].applied, r[0].selected_branches), (2, 1));
         assert_eq!(

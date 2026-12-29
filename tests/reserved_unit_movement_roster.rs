@@ -451,3 +451,126 @@ fn original_arg_selected_declaration_reserved_from_synthetic_stock_and_static_ro
     assert_eq!(p.province(), 12364);
     assert_eq!((book, men), before);
 }
+
+#[test]
+fn mixed_country_batch_matches_previous_sequential_clone_receipts_and_first_error() {
+    use hoi4_data_engine::production::{CreditProgress, LineCredit};
+    let (mut countries, mut units) = fixture();
+    // Physical source identity is path + declaration index, even across
+    // countries. Give BBB a genuinely distinct explicit source file.
+    countries.snapshots.insert(
+        "BBB".into(),
+        read_country_snapshot("oob=other", Date(1936, 1, 1)).unwrap(),
+    );
+    units.history.insert("other".into(),parse_history_file("other.txt".into(),"division_template={name=A regiments={one={x=0 y=0}}} units={division={name=Other location=1 division_template=A}}").unwrap());
+    let aaa = oob(&countries, &units, "AAA").project_division_placements([1, 2, 3]);
+    let OobResolution::Projected(other_oob) =
+        units.project_country_oob(&countries, "BBB", OobCommand::Oob, "other")
+    else {
+        panic!("fixture OOB missing")
+    };
+    let bbb = other_oob.project_division_placements([1, 2, 3]);
+    let (first, second, other) = (
+        &aaa.placements()[0],
+        &aaa.placements()[1],
+        &bbb.placements()[0],
+    );
+    let cat = catalog();
+    let map_a = units
+        .project_template_requirements(first)
+        .unwrap()
+        .map_exact_equipment_needs(&cat, &[row("v0", 3), row("v1", 4)])
+        .unwrap();
+    let map_b = units
+        .project_template_requirements(other)
+        .unwrap()
+        .map_exact_equipment_needs(&cat, &[row("v1", 7)])
+        .unwrap();
+    let graph = graph();
+    for adequate in [true, false] {
+        let (mut book, mut men) = books(4, 20, 6, if adequate { 8 } else { 7 });
+        book.add_line(
+            "unrelated_active",
+            key("BBB", "v1"),
+            CreditProgress::from_observed_effective_cost(1000, 4).unwrap(),
+        )
+        .unwrap();
+        book.apply_slice(
+            5,
+            &[LineCredit {
+                line: "unrelated_active",
+                credit_milli: 1500,
+            }],
+        )
+        .unwrap();
+        for i in 0..256 {
+            book.observe_initial_stock(key("BBB", &format!("untouched_{i:04}")), i)
+                .unwrap();
+        }
+        let before = (book.clone(), men.clone());
+        let (mut old_book, mut old_men) = before.clone();
+        let mut reference = Vec::new();
+        let mut error = None;
+        for (i, (placement, mapped)) in [(first, &map_a), (other, &map_b), (second, &map_a)]
+            .into_iter()
+            .enumerate()
+        {
+            match old_book.reserve_mapped_template_needs(
+                &mut old_men,
+                placement.source().selected_country_tag,
+                mapped,
+                1,
+            ) {
+                Ok(reservation) => reference.push(UnitRosterReservation {
+                    selection: i,
+                    source: placement.source(),
+                    declaration_path: placement.declaration().path.as_slice(),
+                    template_path: placement.template().path.as_slice(),
+                    reserved_hour: 5,
+                    reservation,
+                }),
+                Err(e) => {
+                    error = Some(ReservedUnitMovementError::Allocation {
+                        selection: i,
+                        error: e,
+                    });
+                    break;
+                }
+            }
+        }
+        let result = ReservedUnitMovementRoster::reserve_and_plan(
+            &units,
+            &graph,
+            vec![
+                selection(first, &map_a, &[1, 2], &[1], 5),
+                selection(other, &map_b, &[1, 2], &[2], 5),
+                selection(second, &map_a, &[1, 2], &[3], 5),
+            ],
+            &mut book,
+            &mut men,
+        );
+        if adequate {
+            let roster = result.unwrap();
+            assert!(error.is_none());
+            assert_eq!(roster.reservations(), reference);
+            assert_eq!((book, men), (old_book, old_men));
+            assert_eq!(roster.roster().clock(), 5);
+            assert_eq!(
+                roster
+                    .reservations()
+                    .iter()
+                    .map(|row| row.reservation.manpower_after)
+                    .collect::<Vec<_>>(),
+                vec![Some(10), Some(70), Some(0)]
+            );
+        } else {
+            let expected = error.unwrap();
+            assert!(matches!(
+                expected,
+                ReservedUnitMovementError::Allocation { selection: 2, .. }
+            ));
+            assert_eq!(result.unwrap_err(), expected);
+            assert_eq!((book, men), before);
+        }
+    }
+}

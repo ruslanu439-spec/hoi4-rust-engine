@@ -5,7 +5,7 @@ const EVENT_CLI_USAGE: &str = "Usage: hoi4-data-engine <installation> --event-li
 const SCENARIO_CLI_USAGE: &str = "Usage: hoi4-data-engine <installation> --scenario-calendar <plan.txt> <epoch YYYY.M.D> <gregorian|noleap>\nFinite ordered rows: pulse DECLARATION TAG HOUR; event CALL TAG SCHEDULED_HOUR DUE_HOUR confirmed OPTION; focus_complete ID TAG HOUR confirmed; research_complete ID TAG HOUR time_confirmed slot_confirmed tree_confirmed root_selected|root_unbound. Focus confirmation means normal selected tree/time/cost paid, not bypassed; research confirmations are explicit elapsed time, eligible slot and chosen tree, not simulated. Known incomplete facts required. OPTION is explicit zero-based ordinal or none for no-option event. Due hours nondecreasing, equal-hour file order. Same observation and optional routing/scripted-binding headers as pulse plans (bindings/routing affect pulses only). Limits: 1 MiB, 4096 rows, 4096 observations including <=64 DLC, 1024 combined bindings. No random draws, inferred dispatch, or auto choices. Failed row rolls back; prior successful rows retained in memory.";
 const AI_OBSERVE_USAGE: &str = "Usage: hoi4-data-engine <installation> --ai-observe <plan|strategy|focus> <exact filename.txt> <id> <TAG> <history epoch YYYY.M.D> [--observations FILE]\nObservations file: common event-observation directives for selected TAG, plus country_original_tag TAG ORIGINAL_TAG, historical_focus yes|no and game_rule RULE OPTION. Explicit caller facts only; no settings or original identity inferred. Exact UTF-8 source <=16 MiB; max 1 MiB observation file/4096 directives/128 rules/64 DLC, up to 64 ordered focus rows shown with omitted count. Read-only; no assignment, ranking or selection.";
 const PULSE_DRAW_USAGE: &str = "Usage: hoi4-data-engine <installation> --pulse-preview-draw INDEX TAG EPOCH DRAWS.txt [--observations FILE]\nDraw rows: draw BLOCK ENTRY VARIABLE MIN MAX VALUE (zero-based effect block/entry; exact signed integer witness, min inclusive/max exclusive). Max 1 MiB/64 draw witnesses. Optional existing selected-country observation file excludes global_flag: this preview is local-only, no world globals. History epoch only; no clock advancement. All selected declaration blocks must complete. Read-only projected named or changed local variables only; no RNG, automatic dispatch or world mutation.";
-const RECURRING_SCENARIO_USAGE: &str = "Usage: hoi4-data-engine <installation> --recurring-scenario-calendar PLAN EPOCH gregorian|noleap\nRows: pulse_series INDEX TAG FIRST INTERVAL LAST (zero interval only when FIRST==LAST; positive recurrence only for supported daily/weekly hooks); event CALL TAG SCHEDULED DUE confirmed OPTION (zero-based ordinal or none). Rows need not be chronological: due hour then full caller row ordinal. Same strict observation/routing/script-binding headers as pulse plans, routing/bindings pulse-only. Max 1 MiB, 4096 selections, 1000000 occurrences including events; bounded 128 receipt batches and first 128 detailed receipts, aggregate all rows. No auto dispatch or inferred recurrence; failed row rolls back.";
+const RECURRING_SCENARIO_USAGE: &str = "Usage: hoi4-data-engine <installation> --recurring-scenario-calendar PLAN EPOCH gregorian|noleap\nRows: pulse_series INDEX TAG FIRST INTERVAL LAST (zero interval only when FIRST==LAST; positive recurrence only for supported daily/weekly hooks); event CALL TAG SCHEDULED DUE confirmed OPTION (zero-based ordinal or none). Rows need not be chronological: due hour then full caller row ordinal. Same strict observation/routing/script-binding headers as pulse plans, routing/bindings pulse-only. Optional recurring-only integer_draw SELECTION DUE INDEX TAG FILENAME WRAPPER MEMBER BLOCK ENTRY VARIABLE MIN MAX VALUE headers before selections; fully explicit zero-based caller selection/source coordinates. Draw mode local-only (no routing/script bindings/global_flag), <=4096 witnessed occurrences/16384 witnesses; no inferred RNG. Max 1 MiB, 4096 selections, 1000000 occurrences including events; bounded 128 receipt batches and first 128 detailed receipts, aggregate all rows. No auto dispatch or inferred recurrence; failed row rolls back.";
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
     let Some(arg) = args.next() else {
@@ -1221,10 +1221,16 @@ enum PlanMode {
     Scenario,
     Recurring,
 }
+struct IntegerDrawPlanGroup {
+    line: usize,
+    // Source path is a literal basename until verified against the chosen catalog.
+    witness: hoi4_data_engine::on_actions::PulseIntegerDrawSelection,
+}
 struct PulsePlanInput {
     rows: Vec<PulsePlanRow>,
     scenario_rows: Vec<ScenarioPlanRow>,
     recurring_rows: Vec<RecurringPlanRow>,
+    draw_groups: Vec<IntegerDrawPlanGroup>,
     observations: Vec<PulseObservationRow>,
     literal_routing: bool,
     scripted_bindings: Vec<PulseScriptedBinding>,
@@ -1523,6 +1529,11 @@ fn read_pulse_plan(
     let mut rows = Vec::new();
     let mut scenario_rows = Vec::<ScenarioPlanRow>::new();
     let mut recurring_rows = Vec::<RecurringPlanRow>::new();
+    let mut draw_groups = Vec::<IntegerDrawPlanGroup>::new();
+    let mut draw_group_indices = std::collections::BTreeMap::<(usize, GameHour), usize>::new();
+    let mut draw_coordinates =
+        std::collections::BTreeMap::<(usize, GameHour, usize, usize), usize>::new();
+    let mut draw_count = 0usize;
     let mut observations: Vec<PulseObservationRow> = Vec::new();
     let mut literal_routing = false;
     let mut scripted_bindings = Vec::<PulseScriptedBinding>::new();
@@ -1540,6 +1551,155 @@ fn read_pulse_plan(
         }
         let fail = |message: &str| format!("plan line {line_number}: {message}");
         let fields: Vec<_> = line.split_whitespace().collect();
+        if fields.first() == Some(&"integer_draw") {
+            use hoi4_data_engine::{
+                effects::ExplicitIntegerVariableDraw,
+                on_actions::{PulseIntegerDrawSelection, SourceRef},
+            };
+            if mode != PlanMode::Recurring {
+                return Err(fail(
+                    "integer_draw is only allowed in recurring scenario plans",
+                ));
+            }
+            if !recurring_rows.is_empty() {
+                return Err(fail("integer_draw headers must precede selections"));
+            }
+            if draw_count >= 16384 {
+                return Err(fail("integer draw witness count exceeds 16384"));
+            }
+            let [
+                "integer_draw",
+                selection,
+                due,
+                declaration,
+                country,
+                filename,
+                wrapper,
+                member,
+                block,
+                entry,
+                variable,
+                min,
+                max,
+                value,
+            ] = fields.as_slice()
+            else {
+                return Err(fail(
+                    "expected integer_draw SELECTION DUE INDEX TAG FILENAME WRAPPER MEMBER BLOCK ENTRY VARIABLE MIN MAX VALUE",
+                ));
+            };
+            let ordinal = |token: &str, label: &str| -> Result<usize, String> {
+                if token.is_empty() || !token.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(fail(&format!(
+                        "invalid {label}; expected unsigned decimal integer"
+                    )));
+                }
+                token
+                    .parse()
+                    .map_err(|_| fail(&format!("overflowing {label}")))
+            };
+            let due = GameHour(
+                due.parse::<u64>()
+                    .ok()
+                    .filter(|_| !due.is_empty() && due.bytes().all(|b| b.is_ascii_digit()))
+                    .ok_or_else(|| fail("invalid due hour"))?,
+            );
+            ClockLabel::from_hour(due, calendar)
+                .map_err(|e| fail(&format!("hour {} outside caller calendar: {e:?}", due.0)))?;
+            if !pulse_plan_tag(country) {
+                return Err(fail("expected a three-character uppercase country tag"));
+            }
+            let path = std::path::Path::new(filename);
+            if filename.is_empty()
+                || filename.len() > 255
+                || filename.contains("..")
+                || !filename
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+                || path.components().count() != 1
+                || !path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("txt"))
+                || path.file_stem().is_none_or(|s| s.is_empty())
+            {
+                return Err(fail(
+                    "expected an exact .txt source basename (no path or traversal)",
+                ));
+            }
+            if !pulse_observation_symbol(variable) || variable.len() > 128 {
+                return Err(fail("invalid literal draw variable"));
+            }
+            let integer = |token: &str| -> Result<i64, String> {
+                let digits = token
+                    .strip_prefix('-')
+                    .or_else(|| token.strip_prefix('+'))
+                    .unwrap_or(token);
+                if digits.is_empty()
+                    || digits.len() > 6
+                    || !digits.bytes().all(|b| b.is_ascii_digit())
+                {
+                    return Err(fail("expected bounded signed integer (up to six digits)"));
+                }
+                token
+                    .parse()
+                    .map_err(|_| fail("invalid bounded signed integer"))
+            };
+            let selection = ordinal(selection, "selection ordinal")?;
+            let declaration = ordinal(declaration, "declaration index")?;
+            let source = SourceRef {
+                path: PathBuf::from(*filename),
+                wrapper: ordinal(wrapper, "wrapper")?,
+                member: ordinal(member, "member")?,
+            };
+            let scope = PulseScope::Country((*country).to_owned());
+            let draw = ExplicitIntegerVariableDraw {
+                block: ordinal(block, "effect block")?,
+                entry: ordinal(entry, "entry")?,
+                variable: (*variable).to_owned(),
+                min: integer(min)?,
+                max: integer(max)?,
+                value: integer(value)?,
+            };
+            if let Some(&group_index) = draw_group_indices.get(&(selection, due)) {
+                let group = &mut draw_groups[group_index];
+                if group.witness.declaration != declaration
+                    || group.witness.source != source
+                    || group.witness.scope != scope
+                {
+                    return Err(fail(&format!(
+                        "conflicting draw occurrence witness (previous plan line {})",
+                        group.line
+                    )));
+                }
+                if let Some(previous) =
+                    draw_coordinates.insert((selection, due, draw.block, draw.entry), line_number)
+                {
+                    return Err(fail(&format!(
+                        "duplicate draw coordinate in occurrence (previous plan line {previous})"
+                    )));
+                }
+                group.witness.draws.push(draw);
+            } else {
+                if draw_groups.len() >= 4096 {
+                    return Err(fail("integer draw occurrence count exceeds 4096"));
+                }
+                draw_group_indices.insert((selection, due), draw_groups.len());
+                draw_coordinates.insert((selection, due, draw.block, draw.entry), line_number);
+                draw_groups.push(IntegerDrawPlanGroup {
+                    line: line_number,
+                    witness: PulseIntegerDrawSelection {
+                        selection,
+                        due,
+                        declaration,
+                        source,
+                        scope,
+                        draws: vec![draw],
+                    },
+                });
+            }
+            draw_count += 1;
+            continue;
+        }
         if fields.first() == Some(&"routing") {
             if literal_routing {
                 return Err(fail("duplicate routing directive"));
@@ -1548,6 +1708,7 @@ fn read_pulse_plan(
                 || !rows.is_empty()
                 || !scenario_rows.is_empty()
                 || !recurring_rows.is_empty()
+                || !draw_groups.is_empty()
                 || !scripted_bindings.is_empty()
                 || !scripted_trigger_bindings.is_empty()
             {
@@ -1566,6 +1727,7 @@ fn read_pulse_plan(
                 || !scenario_rows.is_empty()
                 || !recurring_rows.is_empty()
                 || !observations.is_empty()
+                || !draw_groups.is_empty()
             {
                 return Err(fail(&format!(
                     "{directive} mappings must precede observations and selections"
@@ -1908,6 +2070,20 @@ fn read_pulse_plan(
             last,
         });
     }
+    if !draw_groups.is_empty() {
+        let line = draw_groups[0].line;
+        if literal_routing
+            || !scripted_bindings.is_empty()
+            || !scripted_trigger_bindings.is_empty()
+            || observations
+                .iter()
+                .any(|r| matches!(&r.value, PulseObservation::GlobalFlag { .. }))
+        {
+            return Err(format!(
+                "plan line {line}: integer_draw mode is local-only; routing/scripted bindings/global_flag observations cannot mix"
+            ));
+        }
+    }
     if mode == PlanMode::Scenario && scenario_rows.is_empty() {
         return Err("plan contains no scenario rows".into());
     }
@@ -1921,6 +2097,7 @@ fn read_pulse_plan(
         rows,
         scenario_rows,
         recurring_rows,
+        draw_groups,
         observations,
         literal_routing,
         scripted_bindings,
@@ -2334,8 +2511,9 @@ fn run_recurring_scenario_cli(
     use hoi4_data_engine::{
         events::Catalog,
         on_actions::{
-            RecurringScenarioBuildError, RecurringScenarioReceipt, RecurringScenarioRunError,
-            RecurringScenarioRunner, RecurringScenarioSelection,
+            IntegerDrawPrepareError, PulseScope, RecurringScenarioBuildError,
+            RecurringScenarioReceipt, RecurringScenarioRunError, RecurringScenarioRunner,
+            RecurringScenarioSelection,
         },
         runtime::RuntimeWorld,
         triggers::Scope,
@@ -2343,6 +2521,7 @@ fn run_recurring_scenario_cli(
     let (epoch, calendar) = parse_pulse_calendar(&flags[2], &flags[3])?;
     let PulsePlanInput {
         recurring_rows: rows,
+        mut draw_groups,
         observations,
         literal_routing,
         scripted_bindings,
@@ -2445,8 +2624,97 @@ fn run_recurring_scenario_cli(
             runner.scripted_effect_usage()
         );
     }
+    let mut draw_baselines =
+        std::collections::BTreeMap::<String, std::collections::BTreeMap<String, f64>>::new();
+    let draw_mode = !draw_groups.is_empty();
+    if draw_mode {
+        for group in &mut draw_groups {
+            let w = &mut group.witness;
+            let actual = pulses
+                .declarations()
+                .get(w.declaration)
+                .map(|d| &d.source)
+                .ok_or_else(|| {
+                    format!(
+                        "plan line {}: integer draw WitnessMismatch: unknown declaration {}",
+                        group.line, w.declaration
+                    )
+                })?;
+            if actual.path.file_name() != Some(w.source.path.as_os_str())
+                || actual.wrapper != w.source.wrapper
+                || actual.member != w.source.member
+            {
+                return Err(format!(
+                    "plan line {}: integer draw WitnessMismatch: exact source basename/wrapper/member differs from selected declaration",
+                    group.line
+                ));
+            }
+            // Only after checking the complete CLI source witness, use the
+            // indexed path itself so platform-specific path spelling is exact.
+            w.source = actual.clone();
+        }
+        runner
+            .prepare_integer_draws(draw_groups.iter().map(|g| g.witness.clone()).collect())
+            .map_err(|e| {
+                let key = match &e {
+                    IntegerDrawPrepareError::MissingSelection { selection } => {
+                        Some((*selection, None))
+                    }
+                    IntegerDrawPrepareError::WitnessMismatch { selection, due }
+                    | IntegerDrawPrepareError::OutsideSchedule { selection, due }
+                    | IntegerDrawPrepareError::DuplicateOccurrence { selection, due }
+                    | IntegerDrawPrepareError::InvalidDraw { selection, due, .. } => {
+                        Some((*selection, Some(*due)))
+                    }
+                    _ => None,
+                };
+                let line = key
+                    .and_then(|(selection, due)| {
+                        draw_groups.iter().find(|g| {
+                            g.witness.selection == selection
+                                && due.is_none_or(|d| g.witness.due == d)
+                        })
+                    })
+                    .map_or(draw_groups[0].line, |g| g.line);
+                format!("plan line {line}: integer draw preflight failed before execution: {e:?}")
+            })?;
+        // Only touched caller-selected draw country scopes, never the whole
+        // world. Bound the extra snapshot used to describe changes across
+        // this in-memory scenario (not causal attribution to any one draw).
+        let (mut baseline_count, mut baseline_bytes) = (0usize, 0usize);
+        for group in &draw_groups {
+            let PulseScope::Country(tag) = &group.witness.scope else {
+                return Err("unexposed draw scope".into());
+            };
+            if draw_baselines.contains_key(tag) {
+                continue;
+            }
+            let facts = runner
+                .world()
+                .countries
+                .get(tag)
+                .ok_or("invalid draw baseline country")?;
+            baseline_count = baseline_count.saturating_add(facts.variables.len());
+            for name in facts.variables.keys() {
+                baseline_bytes = baseline_bytes.saturating_add(name.len());
+            }
+            if baseline_count > 65536 || baseline_bytes > 16 * 1024 * 1024 {
+                return Err("draw-scope reporting baseline exceeds bounded size".into());
+            }
+            draw_baselines.insert(tag.clone(), facts.variables.clone());
+        }
+        println!(
+            "Explicit local-only integer draw preflight: {} occurrences, {} witnesses; no inferred RNG.",
+            draw_groups.len(),
+            draw_groups
+                .iter()
+                .map(|g| g.witness.draws.len())
+                .sum::<usize>()
+        );
+    }
     const DETAIL_LIMIT: u64 = 128;
     let mut details = 0u64;
+    let (mut draw_occurrences, mut draw_witnesses, mut draw_details) = (0u64, 0u64, 0u64);
     let mut stats = vec![PulsePlanStats::default(); rows.len()];
     let (mut pulse_count, mut event_count, mut effects) = (0u64, 0u64, 0u64);
     loop {
@@ -2490,6 +2758,27 @@ fn run_recurring_scenario_cli(
                             source.member
                         );
                         details += 1;
+                    }
+                    if let Some(draws) =
+                        runner.committed_integer_draws(selection, receipt.occurrence.due)
+                    {
+                        draw_occurrences += 1;
+                        draw_witnesses = draw_witnesses
+                            .checked_add(draws.len() as u64)
+                            .ok_or("draw count overflow")?;
+                        for draw in draws.iter().take((DETAIL_LIMIT - draw_details) as usize) {
+                            println!(
+                                "Committed draw selection {selection} hour {} block {} entry {}: {} bounds {}..{} supplied={}",
+                                receipt.occurrence.due.0,
+                                draw.block,
+                                draw.entry,
+                                draw.variable,
+                                draw.min,
+                                draw.max,
+                                draw.value
+                            );
+                            draw_details += 1;
+                        }
                     }
                 }
                 RecurringScenarioReceipt::Event { selection, receipt } => {
@@ -2572,6 +2861,40 @@ fn run_recurring_scenario_cli(
                 runner.pending_pulse_series(),
                 runner.pending_events()
             );
+            if draw_mode {
+                println!(
+                    "Draw receipts: committed occurrences {draw_occurrences}; witnesses {draw_witnesses}; pending occurrences {}; detailed shown {draw_details}; omitted {}",
+                    runner.pending_integer_draw_occurrences(),
+                    draw_witnesses.saturating_sub(draw_details)
+                );
+                let (mut changed, mut shown) = (0usize, 0usize);
+                for (tag, before) in &draw_baselines {
+                    let after = &runner
+                        .world()
+                        .countries
+                        .get(tag)
+                        .ok_or("invalid final draw scope")?
+                        .variables;
+                    let names: std::collections::BTreeSet<_> =
+                        before.keys().chain(after.keys()).collect();
+                    for name in names {
+                        let (old, new) = (before.get(name), after.get(name));
+                        if old != new {
+                            changed += 1;
+                            if shown < 128 {
+                                println!(
+                                    "Draw-scope variable {tag} {name}: before={old:?}; after={new:?}"
+                                );
+                                shown += 1;
+                            }
+                        }
+                    }
+                }
+                println!(
+                    "Draw-scope local variable changes across committed scenario (may include other rows, not solely draw effects): {changed}; shown {shown}; omitted {}",
+                    changed.saturating_sub(shown)
+                );
+            }
             if !observations.is_empty() {
                 print_event_observation_outcomes(runner.world(), &observations);
             }

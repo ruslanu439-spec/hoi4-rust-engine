@@ -2255,6 +2255,26 @@ impl ProductionBook {
         declared_need: Option<&BTreeMap<String, u64>>,
         quantity: u64,
     ) -> Result<NeedAssessment, NeedAllocationError> {
+        Self::assess_exact_needs_with_observations(
+            country,
+            source_country,
+            declared_manpower,
+            declared_need,
+            quantity,
+            |tag| manpower.count(tag),
+            |key| self.stock_count(key),
+        )
+    }
+
+    fn assess_exact_needs_with_observations(
+        country: &str,
+        source_country: &str,
+        declared_manpower: Option<u64>,
+        declared_need: Option<&BTreeMap<String, u64>>,
+        quantity: u64,
+        observed_manpower: impl Fn(&str) -> Option<u64>,
+        observed_stock: impl Fn(&ProductionKey) -> Option<u64>,
+    ) -> Result<NeedAssessment, NeedAllocationError> {
         use NeedAllocationError::*;
         if !valid_need_country(country) {
             return Err(InvalidCountry {
@@ -2280,7 +2300,7 @@ impl ProductionBook {
                     })
             })
             .transpose()?;
-        let manpower_balance = NeedBalance::new(required_manpower, manpower.count(country));
+        let manpower_balance = NeedBalance::new(required_manpower, observed_manpower(country));
         let equipment = declared_need
             .map(|needs| {
                 let mut balances = BTreeMap::new();
@@ -2302,7 +2322,7 @@ impl ProductionBook {
                             })?;
                     balances.insert(
                         token.clone(),
-                        NeedBalance::new(Some(required), self.stock_count(&key)),
+                        NeedBalance::new(Some(required), observed_stock(&key)),
                     );
                 }
                 Ok::<_, NeedAllocationError>(balances)
@@ -2421,6 +2441,96 @@ impl ProductionBook {
     }
 }
 
+impl ProductionBook {
+    /// Reserve explicit mapped needs in caller order, against only the
+    /// touched observed balances. A late error reports its original index and
+    /// sequential assessment, with no debit to either live ledger.
+    pub(crate) fn reserve_mapped_template_needs_batch<'m, 'a: 'm>(
+        &mut self,
+        manpower: &mut ObservedManpowerBook,
+        requests: impl IntoIterator<
+            Item = (
+                &'a str,
+                &'m crate::units::MappedEquipmentRequirements<'a>,
+                u64,
+            ),
+        >,
+    ) -> Result<Vec<NeedReservation>, (usize, NeedAllocationError)> {
+        let mut stock_after = BTreeMap::<ProductionKey, u64>::new();
+        let mut manpower_after = BTreeMap::<String, u64>::new();
+        let mut reservations = Vec::new();
+        for (index, (country, mapped, quantity)) in requests.into_iter().enumerate() {
+            let assessment = Self::assess_exact_needs_with_observations(
+                country,
+                mapped.source().selected_country_tag,
+                mapped.declared_manpower(),
+                Some(mapped.exact_need()),
+                quantity,
+                |tag| {
+                    manpower_after
+                        .get(tag)
+                        .copied()
+                        .or_else(|| manpower.count(tag))
+                },
+                |key| {
+                    stock_after
+                        .get(key)
+                        .copied()
+                        .or_else(|| self.stock_count(key))
+                },
+            )
+            .map_err(|error| (index, error))?;
+            if !assessment.can_reserve() {
+                return Err((index, NeedAllocationError::NotFulfillable { assessment }));
+            }
+            let after_manpower = assessment.manpower.after();
+            if assessment.manpower.required.is_some_and(|n| n > 0) {
+                manpower_after.insert(
+                    country.to_owned(),
+                    after_manpower.expect("validated manpower observation"),
+                );
+            }
+            let mut after_equipment = BTreeMap::new();
+            for (token, balance) in assessment
+                .equipment
+                .as_ref()
+                .expect("validated known token map")
+            {
+                let after = balance.after();
+                if balance.required.is_some_and(|n| n > 0) {
+                    stock_after.insert(
+                        ProductionKey {
+                            country: country.to_owned(),
+                            equipment: token.clone(),
+                        },
+                        after.expect("validated stock observation"),
+                    );
+                }
+                after_equipment.insert(token.clone(), after);
+            }
+            reservations.push(NeedReservation {
+                assessment,
+                manpower_after: after_manpower,
+                equipment_after: after_equipment,
+            });
+        }
+        // No operation below can fail: every positive debit was established
+        // against a known original observation or a prior validated debit.
+        for (tag, after) in manpower_after {
+            *manpower
+                .counts
+                .get_mut(&tag)
+                .expect("validated manpower observation") = after;
+        }
+        for (key, after) in stock_after {
+            *self
+                .stock
+                .get_mut(&key)
+                .expect("validated stock observation") = after;
+        }
+        Ok(reservations)
+    }
+}
 // Private validated slice drafts are never exposed to callers. Both standalone
 // and synchronized entry points prepare against immutable books and commit
 // only when no intervening mutation is possible.
@@ -3805,5 +3915,144 @@ impl ObservedEconomyBook {
             factory,
             construction,
         })
+    }
+}
+#[cfg(test)]
+mod sparse_need_batch_tests {
+    use super::*;
+    use crate::{
+        country::{CountryDataset, read_country_snapshot},
+        history::Date,
+        units::*,
+    };
+
+    #[test]
+    fn sparse_batch_matches_ordered_single_reservations_and_rolls_back_late_failure() {
+        let mut countries = CountryDataset::default();
+        countries.snapshots.insert(
+            "AAA".into(),
+            read_country_snapshot("oob=chosen", Date(1936, 1, 1)).unwrap(),
+        );
+        let mut units = UnitsDataset::default();
+        units.history.insert("chosen".into(), parse_history_file("chosen.txt".into(),"division_template={name=A regiments={one={x=0 y=0}}} division_template={name=Z regiments={zero={x=0 y=0}}} units={division={location=1 division_template=A} division={location=1 division_template=Z}}").unwrap());
+        units.definition_files.insert(
+            "one".into(),
+            parse_definitions_file(
+                "common/units/one.txt".into(),
+                "sub_units={one={manpower=10 need={base=7}} zero={manpower=0 need={unused=0}}}",
+            )
+            .unwrap(),
+        );
+        units.definitions_attempted = 1;
+        let OobResolution::Projected(oob) =
+            units.project_country_oob(&countries, "AAA", OobCommand::Oob, "chosen")
+        else {
+            panic!()
+        };
+        let placements = oob.project_division_placements([1]);
+        let a = units
+            .project_template_requirements(&placements.placements()[0])
+            .unwrap();
+        let z = units
+            .project_template_requirements(&placements.placements()[1])
+            .unwrap();
+        let cat = Catalog::from_text(
+            Kind::Equipment,
+            "equipment.txt",
+            "equipments={base={is_archetype=yes} v0={archetype=base} v1={archetype=base}}",
+        );
+        let a = a
+            .map_exact_equipment_needs(
+                &cat,
+                &[
+                    EquipmentNeedSelection {
+                        need_key: "base",
+                        equipment_id: "v0",
+                        quantity: 3,
+                    },
+                    EquipmentNeedSelection {
+                        need_key: "base",
+                        equipment_id: "v1",
+                        quantity: 4,
+                    },
+                ],
+            )
+            .unwrap();
+        let z = z.map_exact_equipment_needs(&cat, &[]).unwrap();
+        let mut book = ProductionBook::new(5);
+        let key = |equipment: &str| ProductionKey {
+            country: "AAA".into(),
+            equipment: equipment.into(),
+        };
+        book.observe_initial_stock(key("v0"), 6).unwrap();
+        book.observe_initial_stock(key("v1"), 8).unwrap();
+        for i in 0..100 {
+            book.observe_initial_stock(key(&format!("unrelated_{i}")), i)
+                .unwrap();
+        }
+        book.add_line(
+            "untouched",
+            key("v0"),
+            CreditProgress::from_observed_effective_cost(9, 5).unwrap(),
+        )
+        .unwrap();
+        let sender = ProductionKey {
+            country: "BBB".into(),
+            equipment: "pending".into(),
+        };
+        let receiver = ProductionKey {
+            country: "CCC".into(),
+            equipment: "pending".into(),
+        };
+        book.observe_initial_stock(sender.clone(), 10).unwrap();
+        book.observe_initial_stock(receiver.clone(), 0).unwrap();
+        let ticket = book
+            .reserve_stock_escrow(&sender, &receiver, 2, 5, 9)
+            .unwrap();
+        let mut men = ObservedManpowerBook::default();
+        men.observe_initial("AAA", 20).unwrap();
+        men.observe_initial("BBB", 77).unwrap();
+        let before = (book.clone(), men.clone());
+        let requests = [("AAA", &a, 1), ("AAA", &z, 1), ("AAA", &a, 1)];
+        let mut singles = before.clone();
+        let expected: Vec<_> = requests
+            .iter()
+            .map(|&(country, mapping, count)| {
+                singles
+                    .0
+                    .reserve_mapped_template_needs(&mut singles.1, country, mapping, count)
+                    .unwrap()
+            })
+            .collect();
+        let last_error = singles
+            .0
+            .reserve_mapped_template_needs(&mut singles.1, "AAA", &a, 1)
+            .unwrap_err();
+        assert_eq!(
+            book.reserve_mapped_template_needs_batch(
+                &mut men,
+                requests.into_iter().chain([("AAA", &a, 1)])
+            ),
+            Err((3, last_error))
+        );
+        assert_eq!((book.clone(), men.clone()), before);
+        assert_eq!(
+            book.reserve_mapped_template_needs_batch(&mut men, requests)
+                .unwrap(),
+            expected
+        );
+        assert_eq!((book.clone(), men.clone()), singles);
+        assert_eq!(book.last_hour(), 5);
+        assert_eq!(book.pending_stock_escrow_count(), 1);
+        book.validate_pending_stock_escrow(&ticket).unwrap();
+        assert_eq!(men.count("BBB"), Some(77));
+        let mut absent = ProductionBook::new(5);
+        let mut absent_men = ObservedManpowerBook::default();
+        let result = absent
+            .reserve_mapped_template_needs_batch(&mut absent_men, [("AAA", &z, 1)])
+            .unwrap();
+        assert_eq!(result[0].manpower_after, None);
+        assert_eq!(absent_men.count("AAA"), None);
+        assert_eq!(absent.stock_count(&key("unused")), None);
     }
 }

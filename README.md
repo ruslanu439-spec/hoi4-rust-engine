@@ -290,3 +290,22 @@ The caller can explicitly witness integer draws for a particular recurring pulse
 An explicitly bound ROOT now resolves exact scope blocks and predicates in the transactional Rust API. No ROOT identity is inferred, and it remains fixed through nested scopes. An isolated original subject-free block cleared a known DEN flag while the separately selected FRA current scope retained its flag. This is not an original hook dispatch. Exact effect `custom_override_tooltip` executes the same-scope body while preserving validated literal presentation metadata and source paths. An original INS wrapper projects three effects before an unsupported fourth; no partial state is committed by the enclosing transaction.
 
 An observed factory allocation may now be applied in the same checked atomic slice as construction credits. With explicitly synthetic GER capacity (five observed factories, two usable) and credits 140,000/12,000,000, the original raw declared train and infrastructure costs yield two numeric train completions and infrastructure 1 to 3. No rates or original factory availability are inferred; invalid allocations or construction targets roll back the entire slice, budgets included.
+
+### Explicit recurring draw witnesses and state-control example
+
+```powershell
+cargo run --release --locked --offline -- '<installation>' --recurring-scenario-calendar examples/ins_recurring_draw_cli.txt 1936.1.1 gregorian
+cargo run --release --locked --offline --example headless_narvik_pulse -- '<installation>'
+```
+
+The recurring INS CLI validates the exact declaration, source file/member, occurrence hour, scope, draw position and integer bounds before executing anything. The verified example commits one pulse at hour 24 with draw 42, seed `None` to `42`, initialized variable -0.1 to -0.09, two primitives and no pending witness. The changed-variable report covers the whole committed scenario, not necessarily draw effects alone. No random generator is used.
+
+The selected original German monthly Narvik rule reads a distinct explicit full-control observation for state 144, not inferred from owner/controller, and an independent modifier observation for state 666. In the verified synthetic sequence, four explicit caller times (0/744/1440/2184 hours) produce three successful counter updates (2 to 5); the fourth attempts an unsupported factory operation, halts with source path `[0,2,1]`, and preserves counter 5 and all earlier commits. Contradictory or missing full-control observations remain Unknown, and projected coarse owner/controller changes invalidate them. No real resource shipments, factory construction or monthly hook dispatch is simulated.
+
+### Sparse reservation benchmark
+
+```powershell
+cargo run --release --locked --offline --example bench_reserved_unit_roster
+```
+
+Exact atomic reservation now touches only stock and manpower keys required by the caller-selected declarations instead of cloning whole ledgers. In the isolated synthetic benchmark with 50,000 unrelated stock keys and three selected declarations, all five alternating runs matched the previous clone-and-sequential reference receipts and entire final ledgers. The first five-round median was 20.322 ms vs 0.066 ms (about 307x); an independent post-test five-round repeat was 10.793 ms vs 0.040 ms (about 273x). Setup and parity comparisons are outside the timed sections. The reference reproduces the former validation/debit path and returns receipts rather than retaining the finished roster. This is not a game-tick or campaign performance measurement. In the original ARG declaration test, explicit factory and construction credits produce 500 of a verified direct infantry equipment variant and infrastructure 1 to 2, then exact 400/500 stock and 9,000 manpower are reserved for a static caller-selected route. No actual output rate or unit spawn is inferred.

@@ -12,7 +12,10 @@ use crate::{
     },
     events::Catalog as EventCatalog,
     focus_rules::{self, FocusCompletionError, FocusCompletionReceipt, FocusProgress},
-    runtime::{RuntimeAction, RuntimeBatchError, RuntimeWorld},
+    runtime::{
+        LiteralRootBinding, LiteralScopeError, LiteralScopeReceipt, RootBoundAction, RuntimeAction,
+        RuntimeBatchError, RuntimeWorld,
+    },
     scheduler::{CivilCalendar, ClockLabel, DateLabel, GameHour, TimingError},
     script::{self, Entry, Value},
     scripted_effects::{
@@ -1949,6 +1952,52 @@ struct PreparedDiplomaticAction {
     entries: Vec<Entry>,
 }
 
+/// Explicit current scope and independently bound ROOT for an exact caller
+/// selected literal effect list. No engine hook/implicit scope is inferred.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RootBoundLiteralActionSelection {
+    pub current: PulseScope,
+    pub root: PulseScope,
+    pub source_text: String,
+}
+const MAX_ROOT_BOUND_BLOCKS: usize = 64;
+const MAX_ROOT_BOUND_ROW_BYTES: usize = 64 * 1024;
+const MAX_ROOT_BOUND_ROW_ENTRIES: usize = 256;
+const MAX_ROOT_BOUND_TOTAL_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ROOT_BOUND_TOTAL_ENTRIES: usize = 16384;
+#[derive(Debug)]
+struct PreparedRootBoundAction {
+    current: PulseScope,
+    root: PulseScope,
+    entries: Vec<Entry>,
+}
+fn root_bound_scope_syntax(scope: &PulseScope) -> bool {
+    match scope {
+        PulseScope::Country(tag) => literal_tag(tag) && tag.bytes().any(|b| b.is_ascii_uppercase()),
+        PulseScope::State(id) => *id != 0,
+    }
+}
+fn bounded_root_bound_entries(entries: &[Entry], limit: usize) -> Option<usize> {
+    let mut lists = vec![entries];
+    let mut count = 0;
+    while let Some(list) = lists.pop() {
+        for entry in list {
+            count += 1;
+            if count > limit {
+                return None;
+            }
+            let value = match entry {
+                Entry::Assign { value, .. } | Entry::Bare(value) => value,
+            };
+            match value {
+                Value::Block(body) | Value::Tagged(_, body) => lists.push(body),
+                _ => {}
+            }
+        }
+    }
+    Some(count)
+}
+
 /// Additive governance rows; the original pulse/event scenario API is unchanged.
 /// Dates/times are caller observations, not calculated completion schedules.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1971,12 +2020,20 @@ pub enum GovernanceStep {
         caller_confirmed: Truth,
         actions: Vec<DiplomaticActionSelection>,
     },
+    RootBoundLiteral {
+        at: GameHour,
+        caller_confirmed: Truth,
+        actions: Vec<RootBoundLiteralActionSelection>,
+    },
 }
 impl GovernanceStep {
     pub fn at(&self) -> GameHour {
         match self {
             Self::Scenario(step) => step.at(),
-            Self::Focus { at, .. } | Self::Research { at, .. } | Self::Diplomatic { at, .. } => *at,
+            Self::Focus { at, .. }
+            | Self::Research { at, .. }
+            | Self::Diplomatic { at, .. }
+            | Self::RootBoundLiteral { at, .. } => *at,
         }
     }
 }
@@ -2012,6 +2069,23 @@ pub enum GovernanceBuildError {
         action_index: usize,
         message: String,
     },
+    RootBoundUnconfirmed {
+        index: usize,
+        caller_confirmed: Truth,
+    },
+    RootBoundBounds {
+        index: usize,
+    },
+    RootBoundScopeSyntax {
+        index: usize,
+        action_index: usize,
+        root: bool,
+    },
+    RootBoundParse {
+        index: usize,
+        action_index: usize,
+        message: String,
+    },
     /// Original ScenarioRunner error; index, when available, is remapped to
     /// the outer governance row rather than the filtered pulse/event list.
     Scenario {
@@ -2041,6 +2115,10 @@ pub enum GovernanceReceipt {
         index: usize,
         receipts: Vec<LiteralDiplomaticReceipt>,
     },
+    RootBoundLiteral {
+        index: usize,
+        receipts: Vec<LiteralScopeReceipt>,
+    },
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GovernanceIssue {
@@ -2048,6 +2126,7 @@ pub enum GovernanceIssue {
     Focus(FocusCompletionError),
     Research(ResearchCompletionError),
     Diplomatic(LiteralDiplomaticError),
+    RootBoundLiteral(LiteralScopeError),
     MissingCountry { country: String },
     Calendar(TimingError),
     ConflictingDateObservation,
@@ -2084,6 +2163,7 @@ pub struct GovernanceScenarioRunner<'p, 'e, 't> {
     cursor: usize,
     failure: Option<GovernanceFailure>,
     prepared_diplomatic: BTreeMap<usize, Vec<PreparedDiplomaticAction>>,
+    prepared_root_bound: BTreeMap<usize, Vec<PreparedRootBoundAction>>,
 }
 impl<'p, 'e, 't> GovernanceScenarioRunner<'p, 'e, 't> {
     pub fn new(
@@ -2103,6 +2183,9 @@ impl<'p, 'e, 't> GovernanceScenarioRunner<'p, 'e, 't> {
         let mut prepared_diplomatic = BTreeMap::new();
         let mut diplomatic_bytes = 0usize;
         let mut diplomatic_entries = 0usize;
+        let mut prepared_root_bound = BTreeMap::new();
+        let mut root_bound_bytes = 0usize;
+        let mut root_bound_entries = 0usize;
         for (index, step) in steps.iter().enumerate() {
             let at = step.at();
             if at < prior {
@@ -2196,6 +2279,71 @@ impl<'p, 'e, 't> GovernanceScenarioRunner<'p, 'e, 't> {
                     }
                     prepared_diplomatic.insert(index, prepared);
                 }
+                GovernanceStep::RootBoundLiteral {
+                    caller_confirmed,
+                    actions,
+                    ..
+                } => {
+                    if *caller_confirmed != Truth::True {
+                        return Err(GovernanceBuildError::RootBoundUnconfirmed {
+                            index,
+                            caller_confirmed: *caller_confirmed,
+                        });
+                    }
+                    let bounds = || GovernanceBuildError::RootBoundBounds { index };
+                    if actions.is_empty() || actions.len() > MAX_ROOT_BOUND_BLOCKS {
+                        return Err(bounds());
+                    }
+                    let mut row_bytes = 0usize;
+                    let mut row_entries = 0usize;
+                    let mut prepared = Vec::with_capacity(actions.len());
+                    for (action_index, action) in actions.iter().enumerate() {
+                        if !root_bound_scope_syntax(&action.current) {
+                            return Err(GovernanceBuildError::RootBoundScopeSyntax {
+                                index,
+                                action_index,
+                                root: false,
+                            });
+                        }
+                        if !root_bound_scope_syntax(&action.root) {
+                            return Err(GovernanceBuildError::RootBoundScopeSyntax {
+                                index,
+                                action_index,
+                                root: true,
+                            });
+                        }
+                        row_bytes = row_bytes.saturating_add(action.source_text.len());
+                        root_bound_bytes =
+                            root_bound_bytes.saturating_add(action.source_text.len());
+                        if row_bytes > MAX_ROOT_BOUND_ROW_BYTES
+                            || root_bound_bytes > MAX_ROOT_BOUND_TOTAL_BYTES
+                        {
+                            return Err(bounds());
+                        }
+                        let entries = script::parse(&action.source_text).map_err(|message| {
+                            GovernanceBuildError::RootBoundParse {
+                                index,
+                                action_index,
+                                message,
+                            }
+                        })?;
+                        if entries.is_empty() {
+                            return Err(bounds());
+                        }
+                        let limit = (MAX_ROOT_BOUND_ROW_ENTRIES - row_entries)
+                            .min(MAX_ROOT_BOUND_TOTAL_ENTRIES - root_bound_entries);
+                        let count =
+                            bounded_root_bound_entries(&entries, limit).ok_or_else(bounds)?;
+                        row_entries += count;
+                        root_bound_entries += count;
+                        prepared.push(PreparedRootBoundAction {
+                            current: action.current.clone(),
+                            root: action.root.clone(),
+                            entries,
+                        });
+                    }
+                    prepared_root_bound.insert(index, prepared);
+                }
                 _ => {}
             }
         }
@@ -2219,6 +2367,7 @@ impl<'p, 'e, 't> GovernanceScenarioRunner<'p, 'e, 't> {
             cursor: 0,
             failure: None,
             prepared_diplomatic,
+            prepared_root_bound,
         })
     }
     pub fn with_literal_scope_blocks(mut self) -> Self {
@@ -2364,6 +2513,36 @@ impl<'p, 'e, 't> GovernanceScenarioRunner<'p, 'e, 't> {
         inner.runner.started = true;
         Ok(GovernanceReceipt::Diplomatic { index, receipts })
     }
+    fn root_bound_row(
+        inner: &mut ScenarioRunner<'p, 'e>,
+        index: usize,
+        at: GameHour,
+        actions: &[PreparedRootBoundAction],
+    ) -> Result<GovernanceReceipt, GovernanceIssue> {
+        let date = Self::row_date(&inner.runner, at)?;
+        let blocks: Vec<_> = actions
+            .iter()
+            .map(|a| {
+                let current = match &a.current {
+                    PulseScope::Country(tag) => RuntimeAction::Country(tag, &a.entries),
+                    PulseScope::State(id) => RuntimeAction::State(*id, &a.entries),
+                };
+                let root = match &a.root {
+                    PulseScope::Country(tag) => LiteralRootBinding::Country(tag),
+                    PulseScope::State(id) => LiteralRootBinding::State(*id),
+                };
+                RootBoundAction { current, root }
+            })
+            .collect();
+        let receipts = inner
+            .runner
+            .world
+            .execute_literal_scoped_batch_with_root_at_date(&blocks, date)
+            .map_err(GovernanceIssue::RootBoundLiteral)?;
+        inner.runner.now = at;
+        inner.runner.started = true;
+        Ok(GovernanceReceipt::RootBoundLiteral { index, receipts })
+    }
     pub fn advance_budgeted(
         &mut self,
         max_steps: usize,
@@ -2431,6 +2610,12 @@ impl<'p, 'e, 't> GovernanceScenarioRunner<'p, 'e, 't> {
                     Some(actions) => Self::diplomatic_row(&mut self.inner, index, at, actions),
                     None => Err(GovernanceIssue::UnexpectedScenarioPlan),
                 },
+                GovernanceStep::RootBoundLiteral { .. } => {
+                    match self.prepared_root_bound.get(&index) {
+                        Some(actions) => Self::root_bound_row(&mut self.inner, index, at, actions),
+                        None => Err(GovernanceIssue::UnexpectedScenarioPlan),
+                    }
+                }
             };
             match outcome {
                 Ok(receipt) => {

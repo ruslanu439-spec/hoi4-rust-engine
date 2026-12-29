@@ -1,0 +1,6 @@
+# Caller-selected original Monthly_INS: explicitly witnessed integer draw, no RNG.
+# Retain known history value and supply two independent synthetic flags/focus observations.
+country_completed_focus INS INS_the_three_year_plan yes
+country_flag INS INS_three_year_plan_capped no
+integer_draw 0 24 55 INS 16_taog_on_actions.txt 0 2 0 0 INS_random_seed 1 100 42
+pulse_series 55 INS 24 0 24

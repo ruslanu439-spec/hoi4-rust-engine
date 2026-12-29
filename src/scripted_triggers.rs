@@ -154,6 +154,7 @@ fn reserved_name(key: &str) -> bool {
             | "has_tech"
             | "state"
             | "is_owned_by"
+            | "is_fully_controlled_by"
             | "is_core_of"
             | "is_claimed_by"
             | "has_state_flag"

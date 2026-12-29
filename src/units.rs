@@ -2376,9 +2376,9 @@ impl<'a> ReservedUnitMovementRoster<'a> {
     /// from the same source dataset, and validate the entire static route plan
     /// before reserving anything. Route starts cannot precede the current
     /// production book hour. Reserve one template per distinct selected
-    /// declaration on private ledger drafts in caller order; if any route or
-    /// allocation fails, neither external ledger changes and no roster is
-    /// returned. Source uniqueness applies inside this explicit roster.
+    /// declaration in caller order via the atomic sparse ledger batch; if
+    /// any route or allocation fails, neither external ledger changes and
+    /// no roster is returned. Source uniqueness applies inside this roster.
     pub fn reserve_and_plan(
         units: &'a UnitsDataset,
         graph: &crate::navigation::NavigationGraph,
@@ -2427,35 +2427,43 @@ impl<'a> ReservedUnitMovementRoster<'a> {
         // Every route starts at or after reservation_hour and durations are
         // positive. Therefore no arrival is skipped by this initial horizon.
         roster.clock = reservation_hour;
-        let mut production_draft = production.clone();
-        let mut manpower_draft = manpower.clone();
-        let mut reservations = Vec::with_capacity(mappings.len());
-        for (selection, mapped) in mappings.into_iter().enumerate() {
+        // All source and route validation above is unchanged. Request the
+        // exact same one-copy reservations, in caller order, from the
+        // production book's sparse atomic batch. Only touched balances are
+        // drafted; first failed row retains its original selection index.
+        let requests = mappings.into_iter().enumerate().map(|(selection, mapped)| {
             let placement = roster
                 .selection(selection)
                 .expect("validated selected roster")
                 .placement();
-            let reservation = production_draft
-                .reserve_mapped_template_needs(
-                    &mut manpower_draft,
-                    placement.source().selected_country_tag,
-                    mapped,
-                    1,
-                )
-                .map_err(|error| ReservedUnitMovementError::Allocation { selection, error })?;
-            reservations.push(UnitRosterReservation {
+            (placement.source().selected_country_tag, mapped, 1)
+        });
+        let committed = production
+            .reserve_mapped_template_needs_batch(manpower, requests)
+            .map_err(|(selection, error)| ReservedUnitMovementError::Allocation {
                 selection,
-                source: placement.source(),
-                declaration_path: placement.declaration().path.as_slice(),
-                template_path: placement.template().path.as_slice(),
-                reserved_hour: reservation_hour,
-                reservation,
-            });
-        }
-        // Every validation and debit succeeded against the drafts. Publish
-        // both ledgers together; no fallible operation follows this commit.
-        *production = production_draft;
-        *manpower = manpower_draft;
+                error,
+            })?;
+        // The batch commits both ledgers only after every indexed assessment
+        // succeeds; no fallible validation follows that commit.
+        let reservations = committed
+            .into_iter()
+            .enumerate()
+            .map(|(selection, reservation)| {
+                let placement = roster
+                    .selection(selection)
+                    .expect("validated selected roster")
+                    .placement();
+                UnitRosterReservation {
+                    selection,
+                    source: placement.source(),
+                    declaration_path: placement.declaration().path.as_slice(),
+                    template_path: placement.template().path.as_slice(),
+                    reserved_hour: reservation_hour,
+                    reservation,
+                }
+            })
+            .collect();
         Ok(Self {
             roster,
             reservations,
