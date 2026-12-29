@@ -11,6 +11,7 @@ use crate::{
         Issue as EventIssue,
     },
     events::Catalog as EventCatalog,
+    explicit_hooks::{ExplicitHook, HookSource},
     focus_rules::{self, FocusCompletionError, FocusCompletionReceipt, FocusProgress},
     runtime::{
         LiteralRootBinding, LiteralScopeError, LiteralScopeReceipt, RootBoundAction, RuntimeAction,
@@ -32,6 +33,7 @@ use crate::{
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1883,6 +1885,10 @@ pub enum ScenarioIssue {
     Event(EventProjectionError),
     RootBoundLiteral(LiteralScopeError),
     RootBoundCalendar(TimingError),
+    ExplicitHook {
+        source: HookSource,
+        issue: ExplicitHookRunIssue,
+    },
     /// Internal pulse plan does not match the next explicitly ordered row.
     UnexpectedPulsePlan,
 }
@@ -2893,6 +2899,48 @@ pub enum RecurringScenarioSelection {
         caller_confirmed: Truth,
         actions: Vec<RootBoundLiteralActionSelection>,
     },
+    ExplicitHook {
+        at: GameHour,
+        caller_confirmed: Truth,
+        current: PulseScope,
+        root: PulseScope,
+        hook: Arc<ExplicitHook>,
+    },
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExplicitHookRowBuildError {
+    Unconfirmed(Truth),
+    Periodic,
+    InvalidScope { root: bool },
+    Bounds,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExplicitHookRunIssue {
+    UnexpectedPlan,
+    Calendar(TimingError),
+    Literal(LiteralScopeError),
+    Scripted(Box<PulseRunIssue>),
+}
+#[derive(Debug)]
+pub enum ExplicitHookPrepareError {
+    AlreadyStarted,
+    AlreadyPrepared,
+    Empty,
+    Expansion {
+        selection: usize,
+        source: HookSource,
+        failure: Box<ExpansionFailure>,
+    },
+    PredicateExpansion {
+        selection: usize,
+        source: HookSource,
+        failure: Box<PredicatePrepareError>,
+    },
+    AggregateLimit {
+        selection: usize,
+        source: HookSource,
+        limit: ExpansionLimit,
+    },
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecurringScenarioBuildError {
@@ -2915,6 +2963,10 @@ pub enum RecurringScenarioBuildError {
         selection: usize,
         issue: GovernanceBuildError,
     },
+    ExplicitHook {
+        selection: usize,
+        issue: ExplicitHookRowBuildError,
+    },
     Plan(PlanError),
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2932,6 +2984,11 @@ pub enum RecurringScenarioReceipt {
     RootBoundLiteral {
         selection: usize,
         receipts: Vec<LiteralScopeReceipt>,
+    },
+    ExplicitHook {
+        selection: usize,
+        source: HookSource,
+        receipt: LiteralScopeReceipt,
     },
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2963,6 +3020,100 @@ enum RecurringRowKind {
     Pulse,
     Event,
     Root,
+    Hook,
+}
+#[derive(Debug)]
+struct RecurringHookRow {
+    current: PulseScope,
+    root: PulseScope,
+    hook: Arc<ExplicitHook>,
+    prepared: Option<PreparedScriptedBlock>,
+}
+
+/// Bounds selected AST bytes/entries, not unrelated source file bytes. Each
+/// selected row is charged even if callers share its immutable Arc.
+fn bounded_hook_ast(entries: &[Entry]) -> Option<(usize, usize)> {
+    let mut stack = vec![entries];
+    let mut count = 0usize;
+    let mut bytes = 0usize;
+    while let Some(list) = stack.pop() {
+        for entry in list {
+            count = count.checked_add(1)?;
+            let value = match entry {
+                Entry::Assign { key, op, value } => {
+                    bytes = bytes.checked_add(key.len())?.checked_add(op.len())?;
+                    value
+                }
+                Entry::Bare(value) => value,
+            };
+            bytes = bytes.checked_add(1)?;
+            match value {
+                Value::Atom(text) => bytes = bytes.checked_add(text.len())?,
+                Value::Block(body) => {
+                    bytes = bytes.checked_add(2)?;
+                    stack.push(body);
+                }
+                Value::Tagged(tag, body) => {
+                    bytes = bytes.checked_add(tag.len())?.checked_add(2)?;
+                    stack.push(body);
+                }
+            }
+            if count > MAX_ROOT_BOUND_ROW_ENTRIES || bytes > MAX_ROOT_BOUND_ROW_BYTES {
+                return None;
+            }
+        }
+    }
+    Some((count, bytes))
+}
+fn project_explicit_hook_row(
+    runner: &mut PulseRunner<'_>,
+    at: GameHour,
+    row: &RecurringHookRow,
+) -> Result<LiteralScopeReceipt, ScenarioIssue> {
+    let error = |issue| ScenarioIssue::ExplicitHook {
+        source: row.hook.source().clone(),
+        issue,
+    };
+    if at < runner.now() || runner.next_due_at().is_some_and(|due| due < at) {
+        return Err(error(ExplicitHookRunIssue::UnexpectedPlan));
+    }
+    let date = runner
+        .calendar
+        .as_ref()
+        .map(|calendar| ClockLabel::from_hour(at, calendar).map(|clock| clock.date))
+        .transpose()
+        .map_err(|e| error(ExplicitHookRunIssue::Calendar(e)))?;
+    let entries = row
+        .prepared
+        .as_ref()
+        .map_or(row.hook.effect_entries(), |p| p.expanded.entries.as_slice());
+    let current = match &row.current {
+        PulseScope::Country(tag) => RuntimeAction::Country(tag, entries),
+        PulseScope::State(id) => RuntimeAction::State(*id, entries),
+    };
+    let root = match &row.root {
+        PulseScope::Country(tag) => LiteralRootBinding::Country(tag),
+        PulseScope::State(id) => LiteralRootBinding::State(*id),
+    };
+    let mut receipts = runner
+        .world
+        .execute_literal_scoped_batch_with_root_at_date(&[RootBoundAction { current, root }], date)
+        .map_err(|failure| {
+            let issue = match &row.prepared {
+                Some(block) => ExplicitHookRunIssue::Scripted(Box::new(scripted_halt(
+                    0,
+                    row.hook.effect_member(),
+                    block,
+                    failure.path,
+                    failure.reason,
+                ))),
+                None => ExplicitHookRunIssue::Literal(failure),
+            };
+            error(issue)
+        })?;
+    runner.now = at;
+    runner.started = true;
+    Ok(receipts.pop().expect("one native block yields one receipt"))
 }
 /// A finite explicitly selected set of lazy pulse series and independent
 /// one-shot confirmed events. The merged queue orders by due hour and full
@@ -2974,6 +3125,8 @@ pub struct RecurringScenarioRunner<'p, 'e> {
     events: &'e EventCatalog,
     event_rows: BTreeMap<(GameHour, usize), RecurringEventRow>,
     root_rows: BTreeMap<(GameHour, usize), Vec<PreparedRootBoundAction>>,
+    hook_rows: BTreeMap<(GameHour, usize), RecurringHookRow>,
+    hook_script_usage: Option<ExpansionUsage>,
     pulse_ordinals: Vec<usize>,
     total: u64,
     completed: u64,
@@ -2994,6 +3147,7 @@ impl<'p, 'e> RecurringScenarioRunner<'p, 'e> {
         let mut pulse_ordinals = Vec::new();
         let mut event_rows = BTreeMap::new();
         let mut root_rows = BTreeMap::new();
+        let mut hook_rows = BTreeMap::new();
         let mut root_bound_bytes = 0;
         let mut root_bound_entries = 0;
         let mut total = 0u64;
@@ -3086,6 +3240,69 @@ impl<'p, 'e> RecurringScenarioRunner<'p, 'e> {
                     root_rows.insert((at, selection), prepared);
                     1
                 }
+                RecurringScenarioSelection::ExplicitHook {
+                    at,
+                    caller_confirmed,
+                    current,
+                    root,
+                    hook,
+                } => {
+                    let error =
+                        |issue| RecurringScenarioBuildError::ExplicitHook { selection, issue };
+                    if caller_confirmed != Truth::True {
+                        return Err(error(ExplicitHookRowBuildError::Unconfirmed(
+                            caller_confirmed,
+                        )));
+                    }
+                    // Reject both the existing periodic classifier and explicit
+                    // scheduling markers in other hook names (e.g. army leader daily).
+                    // This is conservative syntax filtering, not automatic dispatch.
+                    if !matches!(classify(&hook.source().name), Ok(None))
+                        || hook.source().name.split('_').any(|part| {
+                            matches!(
+                                part,
+                                "startup" | "daily" | "weekly" | "monthly" | "yearly" | "pulse"
+                            )
+                        })
+                    {
+                        return Err(error(ExplicitHookRowBuildError::Periodic));
+                    }
+                    if !root_bound_scope_syntax(&current) {
+                        return Err(error(ExplicitHookRowBuildError::InvalidScope {
+                            root: false,
+                        }));
+                    }
+                    if !root_bound_scope_syntax(&root) {
+                        return Err(error(ExplicitHookRowBuildError::InvalidScope {
+                            root: true,
+                        }));
+                    }
+                    let (entries, bytes) = bounded_hook_ast(hook.effect_entries())
+                        .ok_or_else(|| error(ExplicitHookRowBuildError::Bounds))?;
+                    let bytes = bytes
+                        .saturating_add(hook.source().path.as_os_str().len())
+                        .saturating_add(hook.source().name.len());
+                    if bytes > MAX_ROOT_BOUND_ROW_BYTES {
+                        return Err(error(ExplicitHookRowBuildError::Bounds));
+                    }
+                    root_bound_entries = root_bound_entries.saturating_add(entries);
+                    root_bound_bytes = root_bound_bytes.saturating_add(bytes);
+                    if root_bound_entries > MAX_ROOT_BOUND_TOTAL_ENTRIES
+                        || root_bound_bytes > MAX_ROOT_BOUND_TOTAL_BYTES
+                    {
+                        return Err(error(ExplicitHookRowBuildError::Bounds));
+                    }
+                    hook_rows.insert(
+                        (at, selection),
+                        RecurringHookRow {
+                            current,
+                            root,
+                            hook,
+                            prepared: None,
+                        },
+                    );
+                    1
+                }
             };
             total = total
                 .checked_add(count)
@@ -3104,6 +3321,8 @@ impl<'p, 'e> RecurringScenarioRunner<'p, 'e> {
             events,
             event_rows,
             root_rows,
+            hook_rows,
+            hook_script_usage: None,
             pulse_ordinals,
             total,
             completed: 0,
@@ -3283,6 +3502,106 @@ impl<'p, 'e> RecurringScenarioRunner<'p, 'e> {
     pub fn pending_events(&self) -> usize {
         self.event_rows.len()
     }
+    /// Explicitly prepare script bindings for only the selected nonperiodic hook
+    /// rows, separately from pulse preparation. All expansion and predicate
+    /// budgets are aggregated across these immutable row caches.
+    pub fn prepare_explicit_hook_scripts(
+        &mut self,
+        scripted: &ScriptedEffectCatalog,
+        mapping: &BTreeMap<String, PathBuf>,
+        triggers: &ScriptedTriggerCatalog,
+        trigger_mapping: &BTreeMap<String, PathBuf>,
+        limits: ExpansionLimits,
+    ) -> Result<(), ExplicitHookPrepareError> {
+        use ExplicitHookPrepareError::*;
+        if self.runner.started || self.failure.is_some() {
+            return Err(AlreadyStarted);
+        }
+        if self.hook_script_usage.is_some() {
+            return Err(AlreadyPrepared);
+        }
+        if self.hook_rows.is_empty() {
+            return Err(Empty);
+        }
+        let mut usage = ExpansionUsage::default();
+        let mut prepared = BTreeMap::new();
+        for (&(at, selection), row) in &self.hook_rows {
+            let source = row.hook.source();
+            let remaining = if prepared.is_empty() {
+                limits
+            } else {
+                ExpansionLimits {
+                    max_calls: limits.max_calls.saturating_sub(usage.calls).max(1),
+                    max_entries: limits.max_entries.saturating_sub(usage.entries).max(1),
+                    max_text_bytes: limits
+                        .max_text_bytes
+                        .saturating_sub(usage.text_bytes)
+                        .max(1),
+                    ..limits
+                }
+            };
+            let expanded = scripted
+                .expand_with_diagnostics(row.hook.effect_entries(), mapping, remaining)
+                .map_err(|failure| Expansion {
+                    selection,
+                    source: source.clone(),
+                    failure: Box::new(failure),
+                })?;
+            let combined = triggers
+                .expand_effect_limits(expanded, trigger_mapping, remaining)
+                .map_err(|failure| PredicateExpansion {
+                    selection,
+                    source: source.clone(),
+                    failure: Box::new(failure),
+                })?;
+            let used = combined.usage;
+            let next = ExpansionUsage {
+                calls: usage.calls.saturating_add(used.calls),
+                entries: usage.entries.saturating_add(used.entries),
+                text_bytes: usage.text_bytes.saturating_add(used.text_bytes),
+                max_call_depth: usage.max_call_depth.max(used.max_call_depth),
+                max_ast_depth: usage.max_ast_depth.max(used.max_ast_depth),
+            };
+            let exceeded = if next.calls > limits.max_calls {
+                Some(ExpansionLimit::Calls)
+            } else if next.entries > limits.max_entries {
+                Some(ExpansionLimit::Entries)
+            } else if next.text_bytes > limits.max_text_bytes {
+                Some(ExpansionLimit::TextBytes)
+            } else {
+                None
+            };
+            if let Some(limit) = exceeded {
+                return Err(AggregateLimit {
+                    selection,
+                    source: source.clone(),
+                    limit,
+                });
+            }
+            usage = next;
+            prepared.insert(
+                (at, selection),
+                PreparedScriptedBlock {
+                    expanded: combined.expanded,
+                    predicates: Some(combined.predicates),
+                },
+            );
+        }
+        for (key, block) in prepared {
+            self.hook_rows
+                .get_mut(&key)
+                .expect("validated hook row")
+                .prepared = Some(block);
+        }
+        self.hook_script_usage = Some(usage);
+        Ok(())
+    }
+    pub fn explicit_hook_script_usage(&self) -> Option<ExpansionUsage> {
+        self.hook_script_usage
+    }
+    pub fn pending_explicit_hooks(&self) -> usize {
+        self.hook_rows.len()
+    }
     pub fn pending_root_bound_rows(&self) -> usize {
         self.root_rows.len()
     }
@@ -3308,7 +3627,11 @@ impl<'p, 'e> RecurringScenarioRunner<'p, 'e> {
             .root_rows
             .first_key_value()
             .map(|(&(at, selection), _)| (at, selection, RecurringRowKind::Root));
-        [pulse, event, root]
+        let hook = self
+            .hook_rows
+            .first_key_value()
+            .map(|(&(at, selection), _)| (at, selection, RecurringRowKind::Hook));
+        [pulse, event, root, hook]
             .into_iter()
             .flatten()
             .min_by_key(|(at, selection, _)| (*at, *selection))
@@ -3377,6 +3700,21 @@ impl<'p, 'e> RecurringScenarioRunner<'p, 'e> {
                     });
                     if result.is_ok() {
                         self.root_rows.remove(&(at, selection));
+                    }
+                    result
+                }
+                RecurringRowKind::Hook => {
+                    let row = &self.hook_rows[&(at, selection)];
+                    let result =
+                        project_explicit_hook_row(&mut self.runner, at, row).map(|receipt| {
+                            RecurringScenarioReceipt::ExplicitHook {
+                                selection,
+                                source: row.hook.source().clone(),
+                                receipt,
+                            }
+                        });
+                    if result.is_ok() {
+                        self.hook_rows.remove(&(at, selection));
                     }
                     result
                 }

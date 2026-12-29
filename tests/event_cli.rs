@@ -434,6 +434,10 @@ fn event_observations_only_accept_selected_country_and_unambiguous_literals() {
             "observation line 1: state-only observation is not supported",
         ),
         (
+            "country_fuel BBB 100\n",
+            "observation line 1: country observation must target selected country AAA",
+        ),
+        (
             "country_flag AAA eligible yes\n",
             "observation line 1: duplicate known observation",
         ),

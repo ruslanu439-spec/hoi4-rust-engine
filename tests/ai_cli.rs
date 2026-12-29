@@ -110,6 +110,12 @@ fn ai_observer_refuses_unsafe_ambiguous_or_conflicting_inputs() {
         (
             "selected.txt",
             "p",
+            Some("country_fuel_ratio BBB 0.5\n"),
+            "selected country AAA",
+        ),
+        (
+            "selected.txt",
+            "p",
             Some("country_original_tag AAA AAA\ncountry_original_tag AAA BBB\n"),
             "conflicting observation",
         ),

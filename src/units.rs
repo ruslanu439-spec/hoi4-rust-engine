@@ -2041,18 +2041,30 @@ fn count_raw_equipment_candidates(entries: &[Entry], id: &str, inside: bool) -> 
         .sum()
 }
 
+type EquipmentSourceResult<'a> =
+    Result<(EquipmentIdentitySource<'a>, &'a [Entry]), EquipmentIdentityError>;
+
 fn exact_equipment_source<'a>(
     catalog: &'a crate::production::Catalog,
     id: &str,
-) -> Result<(EquipmentIdentitySource<'a>, &'a [Entry]), EquipmentIdentityError> {
-    use crate::production::Kind;
+) -> EquipmentSourceResult<'a> {
+    exact_equipment_source_with_candidates(catalog, id, || {
+        catalog.find(crate::production::Kind::Equipment, id)
+    })
+}
+
+fn exact_equipment_source_with_candidates<'a>(
+    catalog: &'a crate::production::Catalog,
+    id: &str,
+    candidates: impl FnOnce() -> Vec<&'a crate::production::Definition>,
+) -> EquipmentSourceResult<'a> {
     if !equipment_catalog_clean(catalog) {
         return Err(EquipmentIdentityError::IncompleteCatalog);
     }
     if !requirement_token(id) {
         return Err(EquipmentIdentityError::InvalidId { id: id.into() });
     }
-    let candidates = catalog.find(Kind::Equipment, id);
+    let candidates = candidates();
     let raw_count: usize = catalog
         .files
         .iter()
@@ -2142,7 +2154,16 @@ pub fn declared_equipment_archetype<'a>(
     catalog: &'a crate::production::Catalog,
     exact_variant_id: &str,
 ) -> Result<DeclaredEquipmentArchetype<'a>, EquipmentIdentityError> {
-    let (variant, body) = exact_equipment_source(catalog, exact_variant_id)?;
+    declared_equipment_archetype_with(exact_variant_id, &mut |id| {
+        exact_equipment_source(catalog, id)
+    })
+}
+
+fn declared_equipment_archetype_with<'a>(
+    exact_variant_id: &str,
+    source: &mut impl FnMut(&str) -> EquipmentSourceResult<'a>,
+) -> Result<DeclaredEquipmentArchetype<'a>, EquipmentIdentityError> {
+    let (variant, body) = source(exact_variant_id)?;
     if equipment_archetype_flag(variant, body)? == Some(true) {
         return Err(EquipmentIdentityError::NotVariant {
             id: variant.id.into(),
@@ -2167,7 +2188,7 @@ pub fn declared_equipment_archetype<'a>(
             id: variant.id.into(),
         });
     }
-    let (archetype, target_body) = exact_equipment_source(catalog, archetype_id)?;
+    let (archetype, target_body) = source(archetype_id)?;
     if equipment_archetype_flag(archetype, target_body)? != Some(true) {
         return Err(EquipmentIdentityError::TargetNotArchetype {
             id: archetype.id.into(),
@@ -2252,7 +2273,7 @@ pub enum EquipmentNeedMapError {
 /// aggregated by exact inventory key with checked arithmetic. No inventory
 /// was accessed, no item reserved, no variant chosen automatically, and no
 /// game compatibility or effective strength inferred.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct MappedEquipmentRequirements<'a> {
     source: PlacementSource<'a>,
     template_path: &'a [usize],
@@ -2278,21 +2299,95 @@ impl<'a> MappedEquipmentRequirements<'a> {
     }
 }
 
-fn exact_item_evidence<'a>(
-    catalog: &'a crate::production::Catalog,
+fn exact_item_evidence_with<'a>(
     id: &str,
+    source: &mut impl FnMut(&str) -> EquipmentSourceResult<'a>,
 ) -> Result<EquipmentNeedEvidence<'a>, EquipmentIdentityError> {
-    let (item, body) = exact_equipment_source(catalog, id)?;
+    let (item, body) = source(id)?;
     let flag = equipment_archetype_flag(item, body)?;
     if flag == Some(true) {
         return Err(EquipmentIdentityError::NotVariant { id: item.id.into() });
     }
     let relation = match equipment_identity_field(item, body, "archetype")? {
-        Some(_) => Some(declared_equipment_archetype(catalog, id)?),
+        Some(_) => Some(declared_equipment_archetype_with(id, source)?),
         None if flag == Some(false) => None,
         None => return Err(EquipmentIdentityError::NotVerifiedConcrete { id: item.id.into() }),
     };
     Ok(EquipmentNeedEvidence::ExactItem { item, relation })
+}
+
+const MAX_CACHED_EQUIPMENT_SOURCES: usize = 4096;
+const MAX_CACHED_EQUIPMENT_ID_BYTES: usize = 256;
+
+/// Caller-owned immutable catalog view for repeated exact equipment mapping.
+/// Only verified raw definition-source results (including unresolved errors)
+/// are retained. Each map still rechecks all caller rows, relations and
+/// quantities. No inventory or automatic equipment selection is consulted.
+pub struct EquipmentNeedMapper<'a> {
+    catalog: &'a crate::production::Catalog,
+    lookup: crate::production::CatalogLookup<'a>,
+    sources: BTreeMap<String, EquipmentSourceResult<'a>>,
+}
+
+impl<'a> EquipmentNeedMapper<'a> {
+    pub fn new(catalog: &'a crate::production::Catalog) -> Self {
+        Self {
+            catalog,
+            lookup: catalog.lookup_index(),
+            sources: BTreeMap::new(),
+        }
+    }
+
+    fn source(&mut self, id: &str) -> EquipmentSourceResult<'a> {
+        // Preserve the original catalog-before-ID validation order, even
+        // with a warmed mapper. Invalid ID and incomplete-input queries are
+        // not retained. A full cache or oversized key safely falls back to
+        // exact lookup (the underlying literal validation is unchanged).
+        let clean = equipment_catalog_clean(self.catalog);
+        let retainable = id.len() <= MAX_CACHED_EQUIPMENT_ID_BYTES && requirement_token(id);
+        if clean
+            && retainable
+            && let Some(result) = self.sources.get(id)
+        {
+            return result.clone();
+        }
+        let result = exact_equipment_source_with_candidates(self.catalog, id, || {
+            self.lookup.find(crate::production::Kind::Equipment, id)
+        });
+        if clean && retainable && self.sources.len() < MAX_CACHED_EQUIPMENT_SOURCES {
+            self.sources.insert(id.to_owned(), result.clone());
+        }
+        result
+    }
+
+    /// Distinct retained valid source IDs, including missing/ambiguous
+    /// results; never greater than the fixed cache bound.
+    pub fn cached_source_count(&self) -> usize {
+        self.sources.len()
+    }
+
+    /// Inspect the same literal direct edge, using immutable source evidence.
+    pub fn declared_archetype(
+        &mut self,
+        id: &str,
+    ) -> Result<DeclaredEquipmentArchetype<'a>, EquipmentIdentityError> {
+        declared_equipment_archetype_with(id, &mut |id| self.source(id))
+    }
+
+    pub fn map<'template>(
+        &mut self,
+        requirements: &DivisionTemplateRequirements<'template>,
+        selections: &[EquipmentNeedSelection<'_>],
+    ) -> Result<MappedEquipmentRequirements<'a>, EquipmentNeedMapError>
+    where
+        'template: 'a,
+    {
+        requirements.map_exact_equipment_needs_with_resolver(
+            equipment_catalog_clean(self.catalog),
+            selections,
+            |id| self.source(id),
+        )
+    }
 }
 
 impl<'a> DivisionTemplateRequirements<'a> {
@@ -2310,11 +2405,29 @@ impl<'a> DivisionTemplateRequirements<'a> {
     where
         'a: 'b,
     {
+        // One-shot caller keeps the original direct scan, without constructing
+        // an index or cache. Only the opt-in borrowed mapper uses them.
+        self.map_exact_equipment_needs_with_resolver(
+            equipment_catalog_clean(catalog),
+            selections,
+            |id| exact_equipment_source(catalog, id),
+        )
+    }
+
+    fn map_exact_equipment_needs_with_resolver<'b>(
+        &self,
+        clean_catalog: bool,
+        selections: &[EquipmentNeedSelection<'_>],
+        mut source: impl FnMut(&str) -> EquipmentSourceResult<'b>,
+    ) -> Result<MappedEquipmentRequirements<'b>, EquipmentNeedMapError>
+    where
+        'a: 'b,
+    {
         let needs = self
             .declared_need
             .as_ref()
             .ok_or(EquipmentNeedMapError::MissingDeclaredNeed)?;
-        if !equipment_catalog_clean(catalog) {
+        if !clean_catalog {
             return Err(EquipmentNeedMapError::Catalog(
                 EquipmentIdentityError::IncompleteCatalog,
             ));
@@ -2342,11 +2455,12 @@ impl<'a> DivisionTemplateRequirements<'a> {
                 });
             }
             let evidence = if selection.need_key == selection.equipment_id {
-                exact_item_evidence(catalog, selection.equipment_id)
+                exact_item_evidence_with(selection.equipment_id, &mut source)
                     .map_err(|issue| EquipmentNeedMapError::Relation { row, issue })?
             } else {
-                let relation = declared_equipment_archetype(catalog, selection.equipment_id)
-                    .map_err(|issue| EquipmentNeedMapError::Relation { row, issue })?;
+                let relation =
+                    declared_equipment_archetype_with(selection.equipment_id, &mut source)
+                        .map_err(|issue| EquipmentNeedMapError::Relation { row, issue })?;
                 if relation.archetype.id != selection.need_key {
                     return Err(EquipmentNeedMapError::WrongArchetype {
                         row,

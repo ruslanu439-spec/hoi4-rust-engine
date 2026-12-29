@@ -317,7 +317,8 @@ fn original_ger_recurrence_and_independent_finnish_event_use_explicit_observatio
             RecurringScenarioReceipt::Event { selection, receipt } => {
                 outcomes.push((selection, receipt.due, receipt.applied))
             }
-            RecurringScenarioReceipt::RootBoundLiteral { .. } => {
+            RecurringScenarioReceipt::RootBoundLiteral { .. }
+            | RecurringScenarioReceipt::ExplicitHook { .. } => {
                 panic!("unexpected root-bound row")
             }
         }

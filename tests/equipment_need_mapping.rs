@@ -354,3 +354,216 @@ fn original_arg_caller_split_exact_infantry_variants_with_direct_archetype_evide
         assert!(relation.variant.source_path.ends_with("infantry.txt"));
     }
 }
+
+fn assert_mapping_evidence_pointers(
+    actual: &MappedEquipmentRequirements<'_>,
+    expected: &MappedEquipmentRequirements<'_>,
+) {
+    fn identity(a: EquipmentIdentitySource<'_>, b: EquipmentIdentitySource<'_>) {
+        assert!(std::ptr::eq(a.id, b.id));
+        assert!(std::ptr::eq(a.source_path, b.source_path));
+        assert_eq!(a.ast_path, b.ast_path);
+    }
+    fn relation(a: DeclaredEquipmentArchetype<'_>, b: DeclaredEquipmentArchetype<'_>) {
+        identity(a.variant, b.variant);
+        identity(a.archetype, b.archetype);
+    }
+    assert!(std::ptr::eq(
+        actual.template_path(),
+        expected.template_path()
+    ));
+    for (a, b) in actual.rows().iter().zip(expected.rows()) {
+        match (a.evidence, b.evidence) {
+            (
+                EquipmentNeedEvidence::DirectArchetype(a),
+                EquipmentNeedEvidence::DirectArchetype(b),
+            ) => relation(a, b),
+            (
+                EquipmentNeedEvidence::ExactItem {
+                    item: a,
+                    relation: ar,
+                },
+                EquipmentNeedEvidence::ExactItem {
+                    item: b,
+                    relation: br,
+                },
+            ) => {
+                identity(a, b);
+                match (ar, br) {
+                    (Some(a), Some(b)) => relation(a, b),
+                    (None, None) => {}
+                    _ => panic!("relation differs"),
+                }
+            }
+            _ => panic!("evidence differs"),
+        }
+    }
+}
+
+#[test]
+fn borrowed_mapper_reuses_exact_source_results_but_revalidates_every_quantity_and_row() {
+    let (countries, units) = fixture("need={base=9 concrete=2}");
+    let placements = select(&countries, &units).project_division_placements([1]);
+    let req = units
+        .template_requirement_projector()
+        .project(&placements.placements()[0])
+        .unwrap();
+    let cat = catalog();
+    let mut mapper = EquipmentNeedMapper::new(&cat);
+    assert_eq!(mapper.cached_source_count(), 0);
+    let rows = [
+        row("base", "v0", 4),
+        row("base", "v1", 5),
+        row("concrete", "concrete", 2),
+    ];
+    let first = mapper.map(&req, &rows).unwrap();
+    let direct = req.map_exact_equipment_needs(&cat, &rows).unwrap();
+    assert_eq!(first, direct);
+    assert_mapping_evidence_pointers(&first, &direct);
+    assert_eq!(mapper.cached_source_count(), 4);
+    let changed = [
+        row("base", "v0", 2),
+        row("base", "v1", 7),
+        row("concrete", "concrete", 2),
+    ];
+    let second = mapper.map(&req, &changed).unwrap();
+    assert_eq!(
+        second,
+        req.map_exact_equipment_needs(&cat, &changed).unwrap()
+    );
+    assert_ne!(first, second);
+    assert_eq!(mapper.cached_source_count(), 4);
+    for rows in [
+        vec![row("base", "v0", 9), row("base", "v0", 1)],
+        vec![row("base", "v0", 0)],
+        vec![row("unknown", "missing_new", 1)],
+        vec![row("base", "v0", 8), row("concrete", "concrete", 2)],
+        vec![row("base", "wrong", 9)],
+        vec![row("base", "missing", 9)],
+        vec![row("base", "var:id", 9)],
+    ] {
+        assert_eq!(
+            mapper.map(&req, &rows),
+            req.map_exact_equipment_needs(&cat, &rows)
+        );
+    }
+    // Wrong variant and its other archetype, plus one missing ID, retained.
+    // Invalid IDs and row-prevalidation failures never grow the map.
+    assert_eq!(mapper.cached_source_count(), 7);
+    assert_eq!(mapper.map(&req, &rows).unwrap(), first);
+    assert_eq!(mapper.cached_source_count(), 7);
+}
+
+#[test]
+fn cached_raw_ambiguity_missing_and_incomplete_precedence_are_identical_and_bounded() {
+    let cat = Catalog::from_text(
+        Kind::Equipment,
+        "fixture.txt",
+        r#"
+        equipments={base={is_archetype=yes}
+        raw_shadow={archetype=base} raw_shadow=yes
+        guarded={archetype=base} if={limit={always=yes} guarded={archetype=base}}
+        conditional_only={archetype=base if={limit={always=yes} archetype=other}}
+        valid={archetype=base}
+        concrete={is_archetype=no}
+        }
+    "#,
+    );
+    let mut mapper = EquipmentNeedMapper::new(&cat);
+    for _ in 0..2 {
+        for id in [
+            "raw_shadow",
+            "guarded",
+            "conditional_only",
+            "valid",
+            "missing",
+            "concrete",
+            "@dynamic",
+        ] {
+            assert_eq!(
+                mapper.declared_archetype(id),
+                declared_equipment_archetype(&cat, id)
+            );
+        }
+    }
+    assert_eq!(mapper.cached_source_count(), 7);
+    let long_id = "x".repeat(257);
+    assert_eq!(
+        mapper.declared_archetype(&long_id),
+        declared_equipment_archetype(&cat, &long_id)
+    );
+    assert_eq!(mapper.cached_source_count(), 7);
+    // Explicit malformed invalid IDs are not retained. Valid missing IDs
+    // exercise the bounded negative cache and uncached fallback.
+    for i in 0..4100 {
+        let id = format!("missing_{i}");
+        assert_eq!(
+            mapper.declared_archetype(&id),
+            declared_equipment_archetype(&cat, &id)
+        );
+    }
+    assert_eq!(mapper.cached_source_count(), 4096);
+    assert_eq!(
+        mapper.declared_archetype("missing_after_capacity"),
+        declared_equipment_archetype(&cat, "missing_after_capacity")
+    );
+    assert_eq!(mapper.cached_source_count(), 4096);
+    let (countries, units) = fixture("need={base=9}");
+    let placements = select(&countries, &units).project_division_placements([1]);
+    let req = units
+        .project_template_requirements(&placements.placements()[0])
+        .unwrap();
+    let mut incomplete = catalog();
+    incomplete.non_utf8 = 1;
+    let mut incomplete_mapper = EquipmentNeedMapper::new(&incomplete);
+    let rows = [row("unknown", "@dynamic", 0)];
+    assert_eq!(
+        incomplete_mapper.map(&req, &rows),
+        req.map_exact_equipment_needs(&incomplete, &rows)
+    );
+    assert_eq!(incomplete_mapper.cached_source_count(), 0);
+    let (unknown_countries, unknown_units) = fixture("");
+    let unknown_placements =
+        select(&unknown_countries, &unknown_units).project_division_placements([1]);
+    let unknown = unknown_units
+        .project_template_requirements(&unknown_placements.placements()[0])
+        .unwrap();
+    assert_eq!(
+        incomplete_mapper.map(&unknown, &rows).unwrap_err(),
+        EquipmentNeedMapError::MissingDeclaredNeed
+    );
+}
+
+#[test]
+#[ignore = "requires original local HOI4 (HOI4_DIR)"]
+fn repeated_original_arg_mappings_match_direct_path_and_borrowed_provenance() {
+    let root = PathBuf::from(std::env::var_os("HOI4_DIR").expect("set HOI4_DIR"));
+    let countries = CountryDataset::load(&root, Date(1936, 1, 1)).unwrap();
+    let units = UnitsDataset::load(&root).unwrap();
+    let OobResolution::Projected(oob) =
+        units.project_country_oob(&countries, "ARG", OobCommand::Oob, "ARG_1936")
+    else {
+        panic!("ARG missing")
+    };
+    let map = WorldMap::load(&root).unwrap();
+    let placements = oob.project_division_placements_on_map(&map);
+    let mut requirements = units.template_requirement_projector();
+    let cat = Catalog::load(&root).unwrap();
+    let mut mapper = EquipmentNeedMapper::new(&cat);
+    for placement in placements.placements() {
+        let req = requirements.project(placement).unwrap();
+        let need = req.declared_need.as_ref().unwrap()["infantry_equipment"];
+        let split = need / 2;
+        let rows = [
+            row("infantry_equipment", "infantry_equipment_0", split),
+            row("infantry_equipment", "infantry_equipment_1", need - split),
+        ];
+        let expected = req.map_exact_equipment_needs(&cat, &rows).unwrap();
+        let actual = mapper.map(&req, &rows).unwrap();
+        assert_eq!(actual, expected);
+        assert_mapping_evidence_pointers(&actual, &expected);
+        assert_eq!(actual.source(), placement.source());
+    }
+    assert_eq!(placements.placements().len(), 8);
+    assert_eq!(mapper.cached_source_count(), 3);
+}

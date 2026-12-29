@@ -16,6 +16,46 @@ use crate::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+/// A caller-confirmed exact recipient/type/producer bucket, separate from
+/// abstract production credits, aggregate equipment counts or custom variants.
+/// Entries cannot be inserted without the validated observation API.
+#[derive(Debug, Clone, Default)]
+pub struct EquipmentStockBuckets(BTreeMap<(String, String, String), u64>);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EquipmentStockObservationError {
+    WrongOrUnknownScope,
+    InvalidIdentity,
+    UnconfirmedBucket,
+    UnverifiedEquipment,
+    DuplicateBucket,
+}
+
+fn equipment_stock_tag(tag: &str) -> bool {
+    tag.len() == 3
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        && tag.bytes().any(|b| b.is_ascii_uppercase())
+}
+
+fn equipment_stock_type(id: &str) -> bool {
+    literal_symbol(id)
+        && ![
+            "ROOT",
+            "FROM",
+            "PREV",
+            "THIS",
+            "OWNER",
+            "CONTROLLER",
+            "CAPITAL",
+            "OCCUPIED",
+            "OVERLORD",
+        ]
+        .iter()
+        .any(|scope| id.eq_ignore_ascii_case(scope))
+}
+
 /// Facts for the same scope throughout a single execution call. A missing map
 /// entry is unknown, not zero or false; stored negative flags are known absent.
 #[derive(Debug, Clone, Default)]
@@ -32,9 +72,75 @@ pub struct RuntimeFacts {
     /// hooks or other side effects on the modeled facts. An unverified idea
     /// halts execution; stock ideas can contain arbitrary scripted hooks.
     pub verified_ideas: BTreeSet<String>,
+    /// Opaque explicitly witnessed equipment stock quantities; intentionally not a production book.
+    pub equipment_stock_buckets: EquipmentStockBuckets,
 }
 
 impl RuntimeFacts {
+    /// Register one known count only after the caller confirms the exact
+    /// recipient/concrete equipment type/producer bucket exists and is the
+    /// selected stock target; no custom design, archetype or wildcard matching.
+    /// This does not confirm country registry membership (the world wrapper
+    /// performs that independent check), availability or actual game stock.
+    pub fn observe_confirmed_equipment_stock_bucket(
+        &mut self,
+        catalog: &crate::production::Catalog,
+        equipment: &str,
+        producer: &str,
+        quantity: u64,
+        caller_confirmed_exact_bucket: bool,
+    ) -> Result<(), EquipmentStockObservationError> {
+        use EquipmentStockObservationError::*;
+        if self.triggers.scope != Scope::Country {
+            return Err(WrongOrUnknownScope);
+        }
+        let recipient = self
+            .triggers
+            .country
+            .tag
+            .as_deref()
+            .filter(|tag| equipment_stock_tag(tag))
+            .ok_or(InvalidIdentity)?;
+        if !equipment_stock_tag(producer) || !equipment_stock_type(equipment) {
+            return Err(InvalidIdentity);
+        }
+        if !caller_confirmed_exact_bucket {
+            return Err(UnconfirmedBucket);
+        }
+        crate::units::declared_equipment_archetype(catalog, equipment)
+            .map_err(|_| UnverifiedEquipment)?;
+        let key = (
+            recipient.to_owned(),
+            equipment.to_owned(),
+            producer.to_owned(),
+        );
+        if self.equipment_stock_buckets.0.contains_key(&key) {
+            return Err(DuplicateBucket);
+        }
+        self.equipment_stock_buckets.0.insert(key, quantity);
+        Ok(())
+    }
+
+    /// Exact current country/type/producer count. Missing means unknown.
+    pub fn equipment_stock_bucket(&self, equipment: &str, producer: &str) -> Option<u64> {
+        if self.triggers.scope != Scope::Country {
+            return None;
+        }
+        let recipient = self
+            .triggers
+            .country
+            .tag
+            .as_deref()
+            .filter(|tag| equipment_stock_tag(tag))?;
+        self.equipment_stock_buckets
+            .0
+            .get(&(
+                recipient.to_owned(),
+                equipment.to_owned(),
+                producer.to_owned(),
+            ))
+            .copied()
+    }
     /// Evaluate against current scope facts, canonical state flags and local variables.
     /// Without a world observation map, global flags are unknown.
     pub fn evaluate(&self, entries: &[Entry]) -> Truth {
@@ -76,6 +182,7 @@ pub enum HaltReason {
     WrongOrUnknownScope,
     MissingPoliticalPower,
     MissingManpower,
+    MissingEquipmentStockObservation,
     MissingCountryRatio,
     MissingVariableValue,
     UnsupportedNumericValue,
@@ -797,6 +904,7 @@ pub(crate) fn reserved_projection_effect_name(key: &str) -> bool {
             | "remove_claim_by"
             | "add_political_power"
             | "add_manpower"
+            | "add_equipment_to_stockpile"
             | "set_fuel_ratio"
             | "add_stability"
             | "add_war_support"
@@ -955,6 +1063,10 @@ fn primitive(
         "add_manpower" => {
             require_scope(scope, Scope::Country)?;
             add_country_manpower(value, &mut facts.triggers.country.manpower)
+        }
+        "add_equipment_to_stockpile" => {
+            require_scope(scope, Scope::Country)?;
+            add_equipment_stock(value, facts)
         }
         "set_fuel_ratio" => {
             require_scope(scope, Scope::Country)?;
@@ -1159,6 +1271,68 @@ fn add_country_manpower(value: &Value, known: &mut Option<u64>) -> Result<(), Ha
         .checked_add_signed(delta)
         .ok_or(HaltReason::UnsupportedNumericValue)?;
     *known = Some(after);
+    Ok(())
+}
+/// Exact stock command into an independently confirmed producer-specific
+/// bucket. Creator omission, custom variants, archetype and dynamic selection
+/// remain unsupported. No stock from the producing country is debited.
+fn add_equipment_stock(value: &Value, facts: &mut RuntimeFacts) -> Result<(), HaltReason> {
+    let Value::Block(entries) = value else {
+        return Err(HaltReason::InvalidShape);
+    };
+    let (mut equipment, mut producer, mut amount) = (None, None, None);
+    for entry in entries {
+        let (field, "=", value) = assign(entry).ok_or(HaltReason::InvalidShape)? else {
+            return Err(HaltReason::InvalidShape);
+        };
+        let target = match field {
+            "type" => &mut equipment,
+            "producer" => &mut producer,
+            "amount" => &mut amount,
+            _ => return Err(HaltReason::InvalidShape),
+        };
+        if target.replace(atom(value)?).is_some() {
+            return Err(HaltReason::InvalidShape);
+        }
+    }
+    let equipment = equipment
+        .filter(|id| equipment_stock_type(id))
+        .ok_or(HaltReason::InvalidShape)?;
+    let producer = producer
+        .filter(|tag| equipment_stock_tag(tag))
+        .ok_or(HaltReason::InvalidShape)?;
+    let text = amount.ok_or(HaltReason::InvalidShape)?;
+    let digits = text
+        .strip_prefix('-')
+        .or_else(|| text.strip_prefix('+'))
+        .unwrap_or(text);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(HaltReason::UnsupportedNumericValue);
+    }
+    let delta = text
+        .parse::<i64>()
+        .map_err(|_| HaltReason::UnsupportedNumericValue)?;
+    let recipient = facts
+        .triggers
+        .country
+        .tag
+        .as_deref()
+        .filter(|tag| equipment_stock_tag(tag))
+        .ok_or(HaltReason::MissingEquipmentStockObservation)?;
+    let key = (
+        recipient.to_owned(),
+        equipment.to_owned(),
+        producer.to_owned(),
+    );
+    let before = facts
+        .equipment_stock_buckets
+        .0
+        .get_mut(&key)
+        .ok_or(HaltReason::MissingEquipmentStockObservation)?;
+    let after = before
+        .checked_add_signed(delta)
+        .ok_or(HaltReason::UnsupportedNumericValue)?;
+    *before = after;
     Ok(())
 }
 fn add_country_political_power(value: &Value, known: &mut Option<f64>) -> Result<(), HaltReason> {

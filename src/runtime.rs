@@ -3,8 +3,8 @@ use crate::{
     country::{CountryDataset, CountrySnapshot},
     diplomacy::{ObservedRelationKind, decode_directional_entry},
     effects::{
-        ExecutionReport, HaltReason, RuntimeFacts, conditional_ladder,
-        execute_with_global_flag_draft,
+        EquipmentStockObservationError, ExecutionReport, HaltReason, RuntimeFacts,
+        conditional_ladder, execute_with_global_flag_draft,
     },
     facts::{country_facts, state_facts},
     history::{Date, Snapshot, StateSnapshot},
@@ -29,6 +29,13 @@ pub struct RuntimeWorld {
     pub country_diagnostics: Vec<String>,
     pub unimplemented_country_commands: usize,
     pub unimplemented_state_commands: usize,
+}
+/// World-bound equipment bucket observations require both the recipient and
+/// producer to be exact canonical existing country identities.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorldEquipmentStockObservationError {
+    MissingOrInvalidCountry { tag: String },
+    Observation(EquipmentStockObservationError),
 }
 /// One caller-selected, explicitly eligible effect block. No scope selection,
 /// target routing, autonomous event generation or transfer semantics are inferred.
@@ -569,6 +576,37 @@ impl RuntimeWorld {
                 ..Default::default()
             },
         );
+    }
+    /// Explicitly confirm a known literal type/producer quantity in the
+    /// recipient's observed stock bucket. This is not the aggregate
+    /// ProductionBook, specific model selection, producer stock debit or
+    /// proof that any historical effect occurred. Validate both identities
+    /// before delegating the exact catalog witness and sealed observation.
+    pub fn observe_confirmed_equipment_stock_bucket(
+        &mut self,
+        catalog: &crate::production::Catalog,
+        recipient: &str,
+        equipment: &str,
+        producer: &str,
+        quantity: u64,
+        caller_confirmed_exact_bucket: bool,
+    ) -> Result<(), WorldEquipmentStockObservationError> {
+        use WorldEquipmentStockObservationError::*;
+        for tag in [recipient, producer] {
+            self.validate_literal_scope(RuntimeAction::Country(tag, &[]), None)
+                .map_err(|_| MissingOrInvalidCountry { tag: tag.into() })?;
+        }
+        self.countries
+            .get_mut(recipient)
+            .expect("validated recipient")
+            .observe_confirmed_equipment_stock_bucket(
+                catalog,
+                equipment,
+                producer,
+                quantity,
+                caller_confirmed_exact_bucket,
+            )
+            .map_err(Observation)
     }
     pub fn insert_state(&mut self, s: &StateSnapshot) {
         self.states.insert(

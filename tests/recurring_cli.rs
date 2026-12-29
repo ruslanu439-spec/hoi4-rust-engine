@@ -624,3 +624,111 @@ fn recurring_root_literal_is_independent_tied_row_and_sticky_on_halt() {
         "Caller observation country_flag AAA prefix: supplied=false; resulting=Some(false)"
     ));
 }
+
+#[test]
+fn fuel_observations_and_read_only_reports_preserve_independent_facts() {
+    let f = Fixture::new();
+    f.write("common/on_actions/a.txt","on_actions={on_daily_AAA={effect={if={limit={fuel_ratio>0.6} set_country_flag=ratio_seen}}} on_daily_AAA={effect={if={limit={has_fuel>0} set_country_flag=amount_seen}}}}");
+    let headers = "country_fuel AAA 100.125\ncountry_fuel_ratio AAA 0.2\nreport_country_fuel AAA\nreport_country_fuel_ratio AAA\n";
+    let committed=f.run(&format!("{headers}root_literal country:AAA country:AAA 0 confirmed set_fuel_ratio=0.625\npulse_series 0 AAA 0 0 0\n"));
+    assert!(
+        committed.status.success(),
+        "stdout={} stderr={}",
+        out(&committed),
+        err(&committed)
+    );
+    let text = out(&committed);
+    assert!(text.contains("Reported country fuel AAA: before=Some(100.125); after=None"));
+    assert!(text.contains("Reported country fuel ratio AAA: before=Some(0.2); after=Some(0.625)"));
+    assert!(text.contains("Caller observation country_fuel AAA: supplied=100.125; resulting=None"));
+    let failed=f.run(&format!("{headers}root_literal country:AAA country:AAA 0 confirmed set_fuel_ratio=0.625 unknown_effect=yes\n"));
+    assert!(!failed.status.success());
+    assert!(
+        out(&failed)
+            .contains("Reported country fuel AAA: before=Some(100.125); after=Some(100.125)")
+    );
+    assert!(
+        out(&failed).contains("Reported country fuel ratio AAA: before=Some(0.2); after=Some(0.2)")
+    );
+    let unknown=f.run(&format!("{headers}root_literal country:AAA country:AAA 0 confirmed set_fuel_ratio=0.625\npulse_series 1 AAA 1 0 1\n"));
+    assert!(!unknown.status.success());
+    assert!(err(&unknown).contains("UnknownCondition"));
+    assert!(out(&unknown).contains("Committed recurring occurrences: 1"));
+    assert!(out(&unknown).contains("Reported country fuel AAA: before=Some(100.125); after=None"));
+}
+#[test]
+fn fuel_observations_are_strict_and_report_cap_is_shared() {
+    let f = Fixture::new();
+    for (headers, diag) in [
+        (
+            "country_fuel_ratio AAA 1.001\n",
+            "country_fuel_ratio must be in the range 0..1",
+        ),
+        ("country_fuel AAA -1\n", "nonnegative bounded fuel"),
+        ("country_fuel AAA 4294967296\n", "nonnegative bounded fuel"),
+        ("country_fuel AAA 1.0001\n", "nonnegative bounded fuel"),
+        ("country_fuel AAA 1e3\n", "nonnegative bounded fuel"),
+        (
+            "country_fuel_ratio AAA 0.1\ncountry_fuel_ratio AAA 0.100\n",
+            "duplicate observation",
+        ),
+        (
+            "country_fuel AAA 10\ncountry_fuel AAA 20\n",
+            "conflicting observation",
+        ),
+        (
+            "report_country_fuel AAA\nreport_country_fuel AAA\n",
+            "duplicate",
+        ),
+    ] {
+        let r = f.run(&format!("{headers}pulse_series 0 AAA 0 0 0\n"));
+        assert!(!r.status.success(), "accepted {headers}");
+        assert!(err(&r).contains(diag), "expected {diag}, got {}", err(&r));
+    }
+    let mut cap = "report_country_fuel AAA\nreport_country_fuel_ratio AAA\n".to_owned();
+    for i in 0..127 {
+        cap.push_str(&format!("report_country_variable AAA v{i}\n"));
+    }
+    cap.push_str("pulse_series 0 AAA 0 0 0\n");
+    let r = f.run(&cap);
+    assert!(!r.status.success());
+    assert!(err(&r).contains("report count exceeds 128"));
+    let max = f.run(
+        "country_fuel AAA 4294967295.999\nreport_country_fuel AAA\npulse_series 0 AAA 0 0 0\n",
+    );
+    assert!(max.status.success(), "{}", err(&max));
+}
+#[test]
+#[ignore = "original GER/JAP history loaded; synthetic caller-written ROOT effects, no original history dispatch or capacity calculation"]
+fn loaded_ger_jap_caller_fuel_ratios_and_amount_invalidation() {
+    let root = PathBuf::from(std::env::var_os("HOI4_DIR").expect("set HOI4_DIR"));
+    let f = Fixture::new();
+    let headers = "country_fuel GER 123.5\ncountry_fuel_ratio GER 0.2\ncountry_fuel JAP 789\ncountry_fuel_ratio JAP 0.5\nreport_country_fuel GER\nreport_country_fuel_ratio GER\nreport_country_fuel JAP\nreport_country_fuel_ratio JAP\n";
+    let run = |last: &str| {
+        f.write("plan.txt",&format!("{headers}root_literal country:GER country:GER 24 confirmed set_fuel_ratio=0.625\n{last}\n"));
+        Command::new(env!("CARGO_BIN_EXE_hoi4-data-engine"))
+            .arg(&root)
+            .arg("--recurring-scenario-calendar")
+            .arg(f.0.join("plan.txt"))
+            .args(["1936.1.1", "gregorian"])
+            .output()
+            .unwrap()
+    };
+    let r = run("root_literal country:JAP country:JAP 24 confirmed ROOT={set_fuel_ratio=0.75}");
+    assert!(r.status.success(), "stdout={} stderr={}", out(&r), err(&r));
+    let text = out(&r);
+    println!("{text}");
+    assert!(text.contains("Reported country fuel GER: before=Some(123.5); after=None"));
+    assert!(text.contains("Reported country fuel ratio GER: before=Some(0.2); after=Some(0.625)"));
+    assert!(text.contains("Reported country fuel JAP: before=Some(789.0); after=None"));
+    assert!(text.contains("Reported country fuel ratio JAP: before=Some(0.5); after=Some(0.75)"));
+    let failed = run(
+        "root_literal country:JAP country:JAP 24 confirmed ROOT={set_fuel_ratio=0.75} unknown_effect=yes",
+    );
+    assert!(!failed.status.success());
+    let info = out(&failed);
+    assert!(info.contains("Committed recurring occurrences: 1"));
+    assert!(info.contains("Reported country fuel GER: before=Some(123.5); after=None"));
+    assert!(info.contains("Reported country fuel JAP: before=Some(789.0); after=Some(789.0)"));
+    assert!(info.contains("Reported country fuel ratio JAP: before=Some(0.5); after=Some(0.5)"));
+}

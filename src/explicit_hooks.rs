@@ -37,7 +37,7 @@ pub enum HookReadError {
     StaleSource,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct ExplicitHook {
     source: HookSource,
     effect: Vec<Entry>,

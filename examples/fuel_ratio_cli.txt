@@ -1,0 +1,12 @@
+# Explicit synthetic observations and caller-written rows, NOT original history dispatch.
+# Absolute amount becomes unknown after a ratio assignment; capacity is never inferred.
+country_fuel GER 123.5
+country_fuel_ratio GER 0.2
+country_fuel JAP 789
+country_fuel_ratio JAP 0.5
+report_country_fuel GER
+report_country_fuel_ratio GER
+report_country_fuel JAP
+report_country_fuel_ratio JAP
+root_literal country:GER country:GER 24 confirmed set_fuel_ratio=0.625
+root_literal country:JAP country:JAP 24 confirmed ROOT={set_fuel_ratio=0.75}
