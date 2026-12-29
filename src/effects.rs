@@ -62,6 +62,7 @@ impl RuntimeFacts {
             &self.triggers,
             &self.state_flags,
             &self.variables,
+            self.country_political_power,
             global_flags,
         )
     }
@@ -746,12 +747,23 @@ fn set_country_ratio(value: &Value, known: &mut Option<f64>) -> Result<(), HaltR
 const STOCK_PP_LOWER_SCALED: i64 = -500 * SCALE;
 const STOCK_PP_UPPER_SCALED: i64 = 2000 * SCALE;
 
+/// Checked canonical observed points, shared by political-power effects
+/// and exact stock trigger comparisons. Do not duplicate the observation
+/// in TriggerFacts or derive it from history/production.
+pub(crate) fn known_political_power_scaled(value: f64) -> Result<i64, HaltReason> {
+    let scaled = known_scaled(value)?;
+    if !(STOCK_PP_LOWER_SCALED..=STOCK_PP_UPPER_SCALED).contains(&scaled) {
+        return Err(HaltReason::UnsupportedNumericValue);
+    }
+    Ok(scaled)
+}
+
 fn add_country_political_power(value: &Value, known: &mut Option<f64>) -> Result<(), HaltReason> {
     let delta = literal(atom(value)?)?;
-    let before = known_scaled(known.ok_or(HaltReason::MissingPoliticalPower)?)?;
+    let before = known_political_power_scaled(known.ok_or(HaltReason::MissingPoliticalPower)?)?;
     let bounds = STOCK_PP_LOWER_SCALED..=STOCK_PP_UPPER_SCALED;
     let result = before + delta;
-    if !(bounds.contains(&before) && bounds.contains(&result)) {
+    if !bounds.contains(&result) {
         return Err(HaltReason::UnsupportedNumericValue);
     }
     *known = Some(result as f64 / SCALE as f64);

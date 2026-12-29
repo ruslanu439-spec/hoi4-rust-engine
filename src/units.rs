@@ -2282,3 +2282,201 @@ impl<'a> DivisionTemplateRequirements<'a> {
         })
     }
 }
+
+/// One resolved declaration, caller-planned route and explicit mapped needs.
+/// The same verified template mapping may be used for distinct declarations;
+/// each selected declaration reserves exactly one declared template quantity.
+#[derive(Debug)]
+pub struct ReservedUnitMovementSelection<'a, 'm> {
+    pub motion: UnitMovementSelection<'a>,
+    pub mapped: &'m MappedEquipmentRequirements<'a>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReservedUnitMovementError {
+    MappingSourceMismatch {
+        selection: usize,
+    },
+    TemplateProjection {
+        selection: usize,
+        error: TemplateProjectionError,
+    },
+    MappedRequirementsMismatch {
+        selection: usize,
+    },
+    StartBeforeReservation {
+        selection: usize,
+        start_hour: u64,
+        reservation_hour: u64,
+    },
+    Plan(UnitMovementPlanError),
+    Allocation {
+        selection: usize,
+        error: crate::production::NeedAllocationError,
+    },
+}
+
+/// A successful explicit budget reservation linked to the selected raw unit
+/// declaration and its template. This is a scenario arithmetic receipt, not
+/// evidence of a spawned or activated game division.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnitRosterReservation<'a> {
+    pub selection: usize,
+    pub source: PlacementSource<'a>,
+    pub declaration_path: &'a [usize],
+    pub template_path: &'a [usize],
+    pub reserved_hour: u64,
+    pub reservation: crate::production::NeedReservation,
+}
+
+/// Prevalidated declared-origin movement roster for which all caller-supplied
+/// mapped needs were reserved atomically from explicit observed ledgers.
+/// Reservations happen at the current production book hour, even for later
+/// route starts; subsequent movement is independent static projection only.
+/// No spawning, ownership, effective unit strength, automatic consumption,
+/// stock release, production tick or combat is implemented.
+#[derive(Debug)]
+pub struct ReservedUnitMovementRoster<'a> {
+    roster: UnitMovementRoster<'a>,
+    reservations: Vec<UnitRosterReservation<'a>>,
+    reservation_hour: u64,
+}
+
+fn same_mapped_declared_requirements(
+    mapped: &MappedEquipmentRequirements<'_>,
+    requirements: &DivisionTemplateRequirements<'_>,
+) -> bool {
+    if mapped.declared_manpower() != requirements.declared_manpower {
+        return false;
+    }
+    let Some(expected) = requirements.declared_need.as_ref() else {
+        return false;
+    };
+    // Reconstruct the original declared-category quantities from the immutable
+    // verified mapping rows. The exact variant map alone is insufficient to
+    // prove the mapping still covers this template's observed requirements.
+    let mut selected = BTreeMap::<&str, u64>::new();
+    for row in mapped.rows() {
+        if row.quantity == 0 || !expected.contains_key(&row.need_key) {
+            return false;
+        }
+        let total = selected.entry(row.need_key.as_str()).or_default();
+        let Some(sum) = total.checked_add(row.quantity) else {
+            return false;
+        };
+        *total = sum;
+    }
+    expected
+        .iter()
+        .all(|(key, &amount)| selected.get(key.as_str()).copied().unwrap_or(0) == amount)
+}
+
+impl<'a> ReservedUnitMovementRoster<'a> {
+    /// Validate exact source/template identity, re-observe the declared needs
+    /// from the same source dataset, and validate the entire static route plan
+    /// before reserving anything. Route starts cannot precede the current
+    /// production book hour. Reserve one template per distinct selected
+    /// declaration on private ledger drafts in caller order; if any route or
+    /// allocation fails, neither external ledger changes and no roster is
+    /// returned. Source uniqueness applies inside this explicit roster.
+    pub fn reserve_and_plan(
+        units: &'a UnitsDataset,
+        graph: &crate::navigation::NavigationGraph,
+        selections: Vec<ReservedUnitMovementSelection<'a, '_>>,
+        production: &mut crate::production::ProductionBook,
+        manpower: &mut crate::production::ObservedManpowerBook,
+    ) -> Result<Self, ReservedUnitMovementError> {
+        let reservation_hour = production.last_hour();
+        let mut motions = Vec::with_capacity(selections.len());
+        let mut mappings = Vec::with_capacity(selections.len());
+        for (selection, selected) in selections.into_iter().enumerate() {
+            let placement = &selected.motion.placement;
+            // The path values carry stable provenance. The borrowed path
+            // identity additionally prevents attaching a mapping from a
+            // different loaded template at an accidentally identical path.
+            if selected.mapped.source() != placement.source()
+                || !std::ptr::eq(
+                    selected.mapped.template_path(),
+                    placement.template().path.as_slice(),
+                )
+            {
+                return Err(ReservedUnitMovementError::MappingSourceMismatch { selection });
+            }
+            if selected.motion.start_hour < reservation_hour {
+                return Err(ReservedUnitMovementError::StartBeforeReservation {
+                    selection,
+                    start_hour: selected.motion.start_hour,
+                    reservation_hour,
+                });
+            }
+            let requirements = units
+                .project_template_requirements(placement)
+                .map_err(|error| ReservedUnitMovementError::TemplateProjection {
+                    selection,
+                    error,
+                })?;
+            if !same_mapped_declared_requirements(selected.mapped, &requirements) {
+                return Err(ReservedUnitMovementError::MappedRequirementsMismatch { selection });
+            }
+            motions.push(selected.motion);
+            mappings.push(selected.mapped);
+        }
+
+        let mut roster =
+            UnitMovementRoster::new(graph, motions).map_err(ReservedUnitMovementError::Plan)?;
+        // Every route starts at or after reservation_hour and durations are
+        // positive. Therefore no arrival is skipped by this initial horizon.
+        roster.clock = reservation_hour;
+        let mut production_draft = production.clone();
+        let mut manpower_draft = manpower.clone();
+        let mut reservations = Vec::with_capacity(mappings.len());
+        for (selection, mapped) in mappings.into_iter().enumerate() {
+            let placement = roster
+                .selection(selection)
+                .expect("validated selected roster")
+                .placement();
+            let reservation = production_draft
+                .reserve_mapped_template_needs(
+                    &mut manpower_draft,
+                    placement.source().selected_country_tag,
+                    mapped,
+                    1,
+                )
+                .map_err(|error| ReservedUnitMovementError::Allocation { selection, error })?;
+            reservations.push(UnitRosterReservation {
+                selection,
+                source: placement.source(),
+                declaration_path: placement.declaration().path.as_slice(),
+                template_path: placement.template().path.as_slice(),
+                reserved_hour: reservation_hour,
+                reservation,
+            });
+        }
+        // Every validation and debit succeeded against the drafts. Publish
+        // both ledgers together; no fallible operation follows this commit.
+        *production = production_draft;
+        *manpower = manpower_draft;
+        Ok(Self {
+            roster,
+            reservations,
+            reservation_hour,
+        })
+    }
+
+    pub fn reservation_hour(&self) -> u64 {
+        self.reservation_hour
+    }
+    pub fn reservations(&self) -> &[UnitRosterReservation<'a>] {
+        &self.reservations
+    }
+    pub fn roster(&self) -> &UnitMovementRoster<'a> {
+        &self.roster
+    }
+    pub fn advance_budgeted(
+        &mut self,
+        horizon: u64,
+        max_arrivals: usize,
+    ) -> Result<UnitMovementBatch<'a>, crate::navigation::MovementError> {
+        self.roster.advance_budgeted(horizon, max_arrivals)
+    }
+}

@@ -1496,6 +1496,15 @@ impl ProductionBook {
         end_hour: u64,
         allocations: &[LineCredit<'_>],
     ) -> Result<BookSliceReceipt, ProductionBookError> {
+        let prepared = self.prepare_slice(end_hour, allocations)?;
+        Ok(self.commit_slice(prepared))
+    }
+
+    fn prepare_slice(
+        &self,
+        end_hour: u64,
+        allocations: &[LineCredit<'_>],
+    ) -> Result<PreparedProductionSlice, ProductionBookError> {
         use ProductionBookError::*;
         if end_hour <= self.hour {
             return Err(NonMonotonicHour {
@@ -1568,9 +1577,23 @@ impl ProductionBook {
                 },
             );
         }
-        // All operations after this validation point commit only already
-        // computed values to entries whose existence was verified above.
-        let start_hour = self.hour;
+        Ok(PreparedProductionSlice {
+            draft_states,
+            receipt: BookSliceReceipt {
+                start_hour: self.hour,
+                end_hour,
+                lines: line_receipts,
+                stock: stock_receipts,
+            },
+        })
+    }
+
+    /// Only called with a draft prepared from this same unmodified book.
+    fn commit_slice(&mut self, prepared: PreparedProductionSlice) -> BookSliceReceipt {
+        let PreparedProductionSlice {
+            draft_states,
+            receipt,
+        } = prepared;
         for (name, state) in draft_states {
             self.lines
                 .get_mut(&name)
@@ -1578,16 +1601,11 @@ impl ProductionBook {
                 .progress
                 .state = state;
         }
-        for (key, receipt) in &stock_receipts {
-            *self.stock.get_mut(key).expect("validated count") = receipt.after;
+        for (key, count) in &receipt.stock {
+            *self.stock.get_mut(key).expect("validated count") = count.after;
         }
-        self.hour = end_hour;
-        Ok(BookSliceReceipt {
-            start_hour,
-            end_hour,
-            lines: line_receipts,
-            stock: stock_receipts,
-        })
+        self.hour = receipt.end_hour;
+        receipt
     }
 }
 
@@ -1932,6 +1950,15 @@ impl ConstructionBook {
         end_hour: u64,
         allocations: &[LineCredit<'_>],
     ) -> Result<ConstructionSliceReceipt, ConstructionError> {
+        let prepared = self.prepare_slice(end_hour, allocations)?;
+        Ok(self.commit_slice(prepared))
+    }
+
+    fn prepare_slice(
+        &self,
+        end_hour: u64,
+        allocations: &[LineCredit<'_>],
+    ) -> Result<PreparedConstructionSlice, ConstructionError> {
         use ConstructionError::*;
         if end_hour <= self.hour {
             return Err(NonMonotonicHour {
@@ -2025,7 +2052,22 @@ impl ConstructionBook {
                 },
             );
         }
-        let start_hour = self.hour;
+        Ok(PreparedConstructionSlice {
+            drafts,
+            receipt: ConstructionSliceReceipt {
+                start_hour: self.hour,
+                end_hour,
+                budget_before_milli,
+                budget_used_milli,
+                remaining_budget_milli,
+                lines: line_receipts,
+            },
+        })
+    }
+
+    /// Only called with a draft prepared from this same unmodified book.
+    fn commit_slice(&mut self, prepared: PreparedConstructionSlice) -> ConstructionSliceReceipt {
+        let PreparedConstructionSlice { drafts, receipt } = prepared;
         for (name, state, key, count) in drafts {
             self.lines
                 .get_mut(&name)
@@ -2036,16 +2078,9 @@ impl ConstructionBook {
                 .get_mut(&key)
                 .expect("validated construction count") = count;
         }
-        self.available_budget_milli = remaining_budget_milli;
-        self.hour = end_hour;
-        Ok(ConstructionSliceReceipt {
-            start_hour,
-            end_hour,
-            budget_before_milli,
-            budget_used_milli,
-            remaining_budget_milli,
-            lines: line_receipts,
-        })
+        self.available_budget_milli = receipt.remaining_budget_milli;
+        self.hour = receipt.end_hour;
+        receipt
     }
 }
 
@@ -2362,5 +2397,215 @@ impl ProductionBook {
     ) -> Result<NeedReservation, NeedAllocationError> {
         let assessment = self.assess_mapped_template_needs(manpower, country, mapped, quantity)?;
         self.reserve_assessed_needs(manpower, assessment)
+    }
+}
+
+// Private validated slice drafts are never exposed to callers. Both standalone
+// and synchronized entry points prepare against immutable books and commit
+// only when no intervening mutation is possible.
+struct PreparedProductionSlice {
+    draft_states: Vec<(String, CreditState)>,
+    receipt: BookSliceReceipt,
+}
+
+struct PreparedConstructionSlice {
+    drafts: Vec<(String, CreditState, ConstructionKey, u64)>,
+    receipt: ConstructionSliceReceipt,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ObservedEconomyError {
+    ClockMismatch {
+        production_hour: u64,
+        construction_hour: u64,
+    },
+    EquipmentBudgetOverflow,
+    InsufficientEquipmentBudget {
+        available_milli: u64,
+        requested_milli: u64,
+    },
+    Production(ProductionBookError),
+    Construction(ConstructionError),
+}
+
+impl std::fmt::Display for ObservedEconomyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+impl std::error::Error for ObservedEconomyError {}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ObservedEconomySliceReceipt {
+    pub start_hour: u64,
+    pub end_hour: u64,
+    pub equipment_budget_before_milli: u64,
+    pub equipment_budget_used_milli: u64,
+    pub remaining_equipment_budget_milli: u64,
+    pub production: BookSliceReceipt,
+    pub construction: ConstructionSliceReceipt,
+}
+
+/// Synchronized explicit scenario ledger. The equipment credit budget is a
+/// separate caller observation from the contained construction budget. Both
+/// books advance through the same caller-selected later hour or neither changes.
+/// No credit is generated from elapsed time, factory counts, energy, resources
+/// or game rules. The contained counts and manpower are scenario observations,
+/// not game state. Explicit requirement reservations are separate transactions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObservedEconomyBook {
+    production: ProductionBook,
+    construction: ConstructionBook,
+    manpower: ObservedManpowerBook,
+    available_equipment_budget_milli: u64,
+}
+
+impl ObservedEconomyBook {
+    pub fn new(
+        production: ProductionBook,
+        construction: ConstructionBook,
+        manpower: ObservedManpowerBook,
+        observed_equipment_budget_milli: u64,
+    ) -> Result<Self, ObservedEconomyError> {
+        if production.last_hour() != construction.last_hour() {
+            return Err(ObservedEconomyError::ClockMismatch {
+                production_hour: production.last_hour(),
+                construction_hour: construction.last_hour(),
+            });
+        }
+        Ok(Self {
+            production,
+            construction,
+            manpower,
+            available_equipment_budget_milli: observed_equipment_budget_milli,
+        })
+    }
+
+    pub fn last_hour(&self) -> u64 {
+        self.production.last_hour()
+    }
+    pub fn remaining_equipment_budget_milli(&self) -> u64 {
+        self.available_equipment_budget_milli
+    }
+    pub fn production(&self) -> &ProductionBook {
+        &self.production
+    }
+    pub fn construction(&self) -> &ConstructionBook {
+        &self.construction
+    }
+    pub fn manpower(&self) -> &ObservedManpowerBook {
+        &self.manpower
+    }
+
+    /// Transaction over both books and the explicit equipment budget. All
+    /// allocations and computed draft values for both books are validated
+    /// before committing either. No whole-book clone is required; only the
+    /// per-line states/receipts and touched counts are drafted.
+    pub fn apply_credit_slice(
+        &mut self,
+        end_hour: u64,
+        production_allocations: &[LineCredit<'_>],
+        construction_allocations: &[LineCredit<'_>],
+    ) -> Result<ObservedEconomySliceReceipt, ObservedEconomyError> {
+        let equipment_budget_before_milli = self.available_equipment_budget_milli;
+        let equipment_budget_used_milli = production_allocations
+            .iter()
+            .try_fold(0u64, |total, allocation| {
+                total.checked_add(allocation.credit_milli)
+            })
+            .ok_or(ObservedEconomyError::EquipmentBudgetOverflow)?;
+        let remaining_equipment_budget_milli = equipment_budget_before_milli
+            .checked_sub(equipment_budget_used_milli)
+            .ok_or(ObservedEconomyError::InsufficientEquipmentBudget {
+                available_milli: equipment_budget_before_milli,
+                requested_milli: equipment_budget_used_milli,
+            })?;
+
+        let production_draft = self
+            .production
+            .prepare_slice(end_hour, production_allocations)
+            .map_err(ObservedEconomyError::Production)?;
+        let construction_draft = self
+            .construction
+            .prepare_slice(end_hour, construction_allocations)
+            .map_err(ObservedEconomyError::Construction)?;
+        let start_hour = self.last_hour();
+        let production = self.production.commit_slice(production_draft);
+        let construction = self.construction.commit_slice(construction_draft);
+        self.available_equipment_budget_milli = remaining_equipment_budget_milli;
+        Ok(ObservedEconomySliceReceipt {
+            start_hour,
+            end_hour,
+            equipment_budget_before_milli,
+            equipment_budget_used_milli,
+            remaining_equipment_budget_milli,
+            production,
+            construction,
+        })
+    }
+
+    pub fn assess_template_needs(
+        &self,
+        country: &str,
+        projection: &crate::units::DivisionTemplateRequirements<'_>,
+        quantity: u64,
+    ) -> Result<NeedAssessment, NeedAllocationError> {
+        self.production
+            .assess_template_needs(&self.manpower, country, projection, quantity)
+    }
+
+    /// Explicit reservation at the current scenario hour, not part of the
+    /// credit advance and not a game reinforcement or deployment.
+    pub fn reserve_template_needs(
+        &mut self,
+        country: &str,
+        projection: &crate::units::DivisionTemplateRequirements<'_>,
+        quantity: u64,
+    ) -> Result<NeedReservation, NeedAllocationError> {
+        self.production
+            .reserve_template_needs(&mut self.manpower, country, projection, quantity)
+    }
+
+    pub fn assess_mapped_template_needs(
+        &self,
+        country: &str,
+        mapped: &crate::units::MappedEquipmentRequirements<'_>,
+        quantity: u64,
+    ) -> Result<NeedAssessment, NeedAllocationError> {
+        self.production
+            .assess_mapped_template_needs(&self.manpower, country, mapped, quantity)
+    }
+
+    pub fn reserve_mapped_template_needs(
+        &mut self,
+        country: &str,
+        mapped: &crate::units::MappedEquipmentRequirements<'_>,
+        quantity: u64,
+    ) -> Result<NeedReservation, NeedAllocationError> {
+        self.production
+            .reserve_mapped_template_needs(&mut self.manpower, country, mapped, quantity)
+    }
+}
+
+impl ObservedEconomyBook {
+    /// Reserve explicitly mapped requirements and plan the selected declaration
+    /// movements using this scenario's stock and manpower ledgers. The existing
+    /// roster transaction validates the entire selection before publishing any
+    /// debits. This does not advance the economy, alter construction, or make
+    /// the independently advanced planned movement an actual game unit.
+    pub fn reserve_and_plan_movement<'a>(
+        &mut self,
+        units: &'a crate::units::UnitsDataset,
+        graph: &crate::navigation::NavigationGraph,
+        selections: Vec<crate::units::ReservedUnitMovementSelection<'a, '_>>,
+    ) -> Result<crate::units::ReservedUnitMovementRoster<'a>, crate::units::ReservedUnitMovementError>
+    {
+        crate::units::ReservedUnitMovementRoster::reserve_and_plan(
+            units,
+            graph,
+            selections,
+            &mut self.production,
+            &mut self.manpower,
+        )
     }
 }

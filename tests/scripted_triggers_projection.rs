@@ -99,6 +99,21 @@ fn exact_file_selection_and_parameter_no_inversion_or_reserved_override() {
         catalog.add_text(Path::new(A), "sample={}").unwrap_err(),
         IndexError::DuplicateSource
     );
+    let reserved = Path::new("common/scripted_triggers/reserved.txt");
+    catalog
+        .add_text(
+            reserved,
+            "has_political_power={always=no} has_country_leader={always=no}",
+        )
+        .unwrap();
+    for name in ["has_political_power", "has_country_leader"] {
+        assert_eq!(
+            catalog
+                .resolve(reserved, &one(&format!("{name}=yes")))
+                .unwrap_err(),
+            ResolveError::ReservedName
+        );
+    }
     let broken = Path::new("common/scripted_triggers/broken.txt");
     assert!(matches!(
         catalog.add_text(broken, "broken={"),

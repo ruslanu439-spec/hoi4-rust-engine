@@ -748,3 +748,154 @@ fn scripted_effect_plan_directives_reject_paths_duplicates_and_late_bindings() {
         assert!(!stdout(&result).contains("Committed pulses:"));
     }
 }
+
+#[test]
+fn scripted_trigger_only_and_combined_bindings_preserve_tri_state_projection() {
+    let f = Fixture::new();
+    f.write(
+        "common/on_actions/00.txt",
+        "on_actions={on_daily_AAA={effect={if={limit={eligible=yes} add_to_variable={x=1}}}}}",
+    );
+    f.write(
+        "common/scripted_triggers/t.txt",
+        "eligible={has_country_flag=allowed} other={always=yes}",
+    );
+    f.write(
+        "common/scripted_triggers/alternate source.txt",
+        "eligible={always=no}",
+    );
+    let legacy = f.run("country_flag AAA allowed yes\n0 AAA 0 0 0\n", "gregorian");
+    assert!(!legacy.status.success());
+    assert!(
+        stderr(&legacy).contains("UnknownCondition"),
+        "{}",
+        stderr(&legacy)
+    );
+    let true_gate = f.run(
+        "scripted_trigger eligible t.txt\ncountry_flag AAA allowed yes\n0 AAA 0 0 0\n",
+        "gregorian",
+    );
+    assert!(true_gate.status.success(), "{}", stderr(&true_gate));
+    let out = stdout(&true_gate);
+    assert!(
+        out.contains("scripted-trigger binding eligible -> common/scripted_triggers")
+            && out.contains("t.txt [root 0]"),
+        "{out}"
+    );
+    assert!(out.contains("Explicit caller scripted-effect bindings: 0; scripted-trigger bindings: 1; combined prepared usage"),"{out}");
+    assert!(
+        out.contains("Committed pulses: 1; primitive effects: 1; hour: 0"),
+        "{out}"
+    );
+    let false_gate = f.run(
+        "scripted_trigger eligible t.txt\ncountry_flag AAA allowed no\n0 AAA 0 0 0\n",
+        "gregorian",
+    );
+    assert!(false_gate.status.success(), "{}", stderr(&false_gate));
+    assert!(stdout(&false_gate).contains("Committed pulses: 1; primitive effects: 0"));
+    let unknown = f.run(
+        "scripted_trigger eligible t.txt\n0 AAA 0 0 0\n",
+        "gregorian",
+    );
+    assert!(!unknown.status.success());
+    assert!(
+        stderr(&unknown).contains("UnknownCondition"),
+        "{}",
+        stderr(&unknown)
+    );
+    let unselected = f.run("scripted_trigger other t.txt\n0 AAA 0 0 0\n", "gregorian");
+    assert!(!unselected.status.success());
+    assert!(
+        stderr(&unselected).contains("preflight failed before execution")
+            && stderr(&unselected).contains("UnselectedCall"),
+        "{}",
+        stderr(&unselected)
+    );
+    assert!(!stdout(&unselected).contains("Committed pulses:"));
+    let alternate=f.run("scripted_trigger eligible \"alternate source.txt\"\ncountry_flag AAA allowed yes\n0 AAA 0 0 0\n","gregorian");
+    assert!(alternate.status.success(), "{}", stderr(&alternate));
+    assert!(stdout(&alternate).contains("alternate source.txt [root 0]"));
+    assert!(stdout(&alternate).contains("Committed pulses: 1; primitive effects: 0"));
+    // Both independently selected namespaces share the prepared-plan budget.
+    f.write(
+        "common/on_actions/00.txt",
+        "on_actions={on_daily_AAA={effect={outer=yes}}}",
+    );
+    f.write(
+        "common/scripted_effects/e.txt",
+        "outer={if={limit={eligible=yes} add_to_variable={x=1}}}",
+    );
+    let both=f.run("scripted_effect outer e.txt\nscripted_trigger eligible t.txt\ncountry_flag AAA allowed yes\n0 AAA 0 24 24\n","gregorian");
+    assert!(both.status.success(), "{}", stderr(&both));
+    let out = stdout(&both);
+    assert!(out.contains("Explicit caller scripted-effect bindings: 1; scripted-trigger bindings: 1; combined prepared usage"),"{out}");
+    assert!(
+        out.contains("Committed pulses: 2; primitive effects: 2; hour: 24"),
+        "{out}"
+    );
+}
+
+#[test]
+fn scripted_trigger_directives_are_exact_and_combined_binding_limit_is_enforced() {
+    let f = Fixture::new();
+    f.write(
+        "common/scripted_triggers/t.txt",
+        "eligible={always=yes} param={has_country_flag=$FLAG$} always={has_country_flag=bogus}",
+    );
+    for (prefix, expected) in [
+        (
+            "scripted_trigger eligible ../t.txt\n",
+            "plan line 1: expected an exact .txt scripted-trigger basename",
+        ),
+        (
+            "scripted_trigger eligible C:\\t.txt\n",
+            "plan line 1: expected an exact .txt scripted-trigger basename",
+        ),
+        (
+            "scripted_trigger invalid-name t.txt\n",
+            "plan line 1: invalid scripted-trigger literal identifier",
+        ),
+        (
+            "scripted_trigger eligible t.txt\nscripted_trigger eligible t.txt\n",
+            "plan line 2: duplicate scripted-trigger binding",
+        ),
+        (
+            "global_flag x yes\nscripted_trigger eligible t.txt\n",
+            "plan line 2: scripted_trigger mappings must precede observations and selections",
+        ),
+        (
+            "0 AAA 0 0 0\nscripted_trigger eligible t.txt\n",
+            "plan line 2: scripted_trigger mappings must precede observations and selections",
+        ),
+        (
+            "scripted_trigger eligible t.txt\nrouting literal\n",
+            "plan line 2: routing directive must precede",
+        ),
+        ("scripted_trigger eligible missing.txt\n", "MissingSource"),
+        ("scripted_trigger missing t.txt\n", "MissingDefinition"),
+        ("scripted_trigger param t.txt\n", "ParameterizedDefinition"),
+        ("scripted_trigger always t.txt\n", "ReservedName"),
+    ] {
+        let output = f.run(&format!("{prefix}0 AAA 0 0 0\n"), "gregorian");
+        assert!(!output.status.success(), "accepted {prefix}");
+        assert!(
+            stderr(&output).contains(expected),
+            "expected {expected}, got {}",
+            stderr(&output)
+        );
+        assert!(!stdout(&output).contains("Committed pulses:"));
+    }
+    let mut many = String::from("scripted_effect outer e.txt\n");
+    for i in 0..1024 {
+        many.push_str(&format!("scripted_trigger name_{i} t.txt\n"));
+    }
+    many.push_str("0 AAA 0 0 0\n");
+    let output = f.run(&many, "gregorian");
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("plan line 1025: combined scripted mapping count exceeds 1024"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!stdout(&output).contains("Committed pulses:"));
+}

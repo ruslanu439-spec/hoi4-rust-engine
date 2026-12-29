@@ -118,6 +118,12 @@ pub struct CountryFacts {
     pub flags: BTreeMap<String, bool>,
     pub ideas: BTreeMap<String, bool>,
     pub technologies: BTreeMap<String, bool>,
+    /// Explicit literal-character membership for the ruling-leader query.
+    /// Missing observations are unknown; do not infer from government.
+    pub ruling_leaders_by_character: BTreeMap<String, bool>,
+    /// Independent literal-character membership for ruling_only=no.
+    /// Do not infer from recruited characters or ruling-leader observations.
+    pub leaders_by_character: BTreeMap<String, bool>,
     /// Explicit untargeted dynamic-modifier membership of this country.
     /// Missing identifiers are unknown, not inactive or absent.
     pub dynamic_modifiers: BTreeMap<String, bool>,
@@ -185,6 +191,72 @@ pub(crate) fn literal_symbol(name: &str) -> bool {
 // Both documented literal query forms refer to observed untargeted
 // membership in exactly the active scope. The optional target/scope field
 // selects a different instance and is deliberately not interpreted.
+fn literal_observed_identifier(name: &str) -> bool {
+    literal_symbol(name)
+        && ![
+            "THIS",
+            "ROOT",
+            "PREV",
+            "FROM",
+            "OWNER",
+            "CONTROLLER",
+            "OCCUPIED",
+            "CAPITAL",
+            "RANDOM",
+            "GLOBAL",
+            "VAR",
+            "EVENT_TARGET",
+        ]
+        .iter()
+        .any(|reserved| name.eq_ignore_ascii_case(reserved))
+}
+
+/// Only literal character identity, plus the documented ruling-only
+/// selector (default yes). Name/ID/target/other criteria are not modeled.
+fn country_leader_presence(facts: &TriggerFacts, op: &str, value: &Value) -> Truth {
+    if facts.scope != Scope::Country || op != "=" {
+        return Truth::Unknown;
+    }
+    let Value::Block(entries) = value else {
+        return Truth::Unknown;
+    };
+    let (mut character, mut ruling_only) = (None, None);
+    for entry in entries {
+        let Entry::Assign {
+            key,
+            op,
+            value: Value::Atom(arg),
+        } = entry
+        else {
+            return Truth::Unknown;
+        };
+        if op != "=" {
+            return Truth::Unknown;
+        }
+        match key.as_str() {
+            "character" if literal_observed_identifier(arg) && character.replace(arg).is_none() => {
+                ()
+            }
+            "ruling_only"
+                if matches!(arg.as_str(), "yes" | "no")
+                    && ruling_only.replace(arg == "yes").is_none() =>
+            {
+                ()
+            }
+            _ => return Truth::Unknown,
+        }
+    }
+    let Some(character) = character else {
+        return Truth::Unknown;
+    };
+    let observations = if ruling_only.unwrap_or(true) {
+        &facts.country.ruling_leaders_by_character
+    } else {
+        &facts.country.leaders_by_character
+    };
+    membership(observations, character)
+}
+
 fn dynamic_modifier_presence(facts: &TriggerFacts, op: &str, value: &Value) -> Truth {
     if op != "=" {
         return Truth::Unknown;
@@ -203,24 +275,7 @@ fn dynamic_modifier_presence(facts: &TriggerFacts, op: &str, value: &Value) -> T
         },
         Value::Tagged(_, _) => return Truth::Unknown,
     };
-    if !literal_symbol(name)
-        || [
-            "THIS",
-            "ROOT",
-            "PREV",
-            "FROM",
-            "OWNER",
-            "CONTROLLER",
-            "OCCUPIED",
-            "CAPITAL",
-            "RANDOM",
-            "GLOBAL",
-            "VAR",
-            "EVENT_TARGET",
-        ]
-        .iter()
-        .any(|reserved| name.eq_ignore_ascii_case(reserved))
-    {
+    if !literal_observed_identifier(name) {
         return Truth::Unknown;
     }
     match facts.scope {
@@ -274,6 +329,28 @@ fn fuel_amount(actual: Option<f64>, op: &str, expected: &str) -> Truth {
         return Truth::Unknown;
     };
     let expected = f64::from(expected);
+    match op {
+        "<" => Truth::from(actual < expected),
+        ">" => Truth::from(actual > expected),
+        _ => Truth::Unknown,
+    }
+}
+
+// Original country predicates use strict comparisons against signed
+// integer point literals. Read the same checked, exact stock observation
+// used by political-power effects; do not infer income, default zero, or
+// dynamic target values.
+fn political_power(actual: Option<f64>, op: &str, expected: &str) -> Truth {
+    let digits = expected.strip_prefix('-').unwrap_or(expected);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Truth::Unknown;
+    }
+    let (Some(actual), Ok(expected)) = (
+        actual.and_then(|value| crate::effects::known_political_power_scaled(value).ok()),
+        crate::effects::literal(expected),
+    ) else {
+        return Truth::Unknown;
+    };
     match op {
         "<" => Truth::from(actual < expected),
         ">" => Truth::from(actual > expected),
@@ -508,6 +585,7 @@ impl GlobalFlagView<'_> {
 struct RuntimeObservations<'a> {
     state_flags: Option<&'a BTreeMap<String, bool>>,
     variables: Option<&'a BTreeMap<String, f64>>,
+    country_political_power: Option<f64>,
     global_flags: GlobalFlagView<'a>,
 }
 
@@ -517,30 +595,12 @@ pub fn evaluate(entries: &[Entry], facts: &TriggerFacts) -> Truth {
 }
 /// Evaluate with explicit local and optional world-global observations.
 /// World-global observations are borrowed; local maps belong to the active scope.
-pub(crate) fn evaluate_with_runtime_observations(
-    entries: &[Entry],
-    facts: &TriggerFacts,
-    state_flags: &BTreeMap<String, bool>,
-    variables: &BTreeMap<String, f64>,
-    global_flags: Option<&BTreeMap<String, bool>>,
-) -> Truth {
-    evaluate_with_runtime_flag_view(
-        entries,
-        facts,
-        state_flags,
-        variables,
-        GlobalFlagView {
-            base: global_flags,
-            staged: None,
-        },
-    )
-}
-
 pub(crate) fn evaluate_with_runtime_flag_view(
     entries: &[Entry],
     facts: &TriggerFacts,
     state_flags: &BTreeMap<String, bool>,
     variables: &BTreeMap<String, f64>,
+    country_political_power: Option<f64>,
     global_flags: GlobalFlagView<'_>,
 ) -> Truth {
     evaluate_and(
@@ -549,6 +609,7 @@ pub(crate) fn evaluate_with_runtime_flag_view(
         RuntimeObservations {
             state_flags: Some(state_flags),
             variables: Some(variables),
+            country_political_power,
             global_flags,
         },
         0,
@@ -600,6 +661,9 @@ fn eval_entry(
     let Entry::Assign { key, op, value } = entry else {
         return Truth::Unknown;
     };
+    if key == "has_country_leader" {
+        return country_leader_presence(facts, op, value);
+    }
     if key == "has_dynamic_modifier" {
         return dynamic_modifier_presence(facts, op, value);
     }
@@ -625,6 +689,9 @@ fn eval_entry(
     }
     if facts.scope == Scope::Country {
         match key.as_str() {
+            "has_political_power" => {
+                return political_power(observations.country_political_power, op, arg);
+            }
             "has_stability" => return ratio(facts.country.stability, op, arg),
             "has_war_support" => return ratio(facts.country.war_support, op, arg),
             "has_manpower" => return unsigned_count(facts.country.manpower, op, arg),

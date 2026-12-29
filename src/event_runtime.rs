@@ -9,11 +9,11 @@ use crate::{
     focus_rules::FocusProgress,
     runtime::RuntimeWorld,
     scheduler::{
-        CheckpointError, DelaySpec, EventQueue, GameHour, QueueCheckpoint, QueuedEvent,
+        CheckpointError, DateLabel, DelaySpec, EventQueue, GameHour, QueueCheckpoint, QueuedEvent,
         RandomDraws, TimingError,
     },
     script::{Entry, Value},
-    triggers::{Scope, TriggerFacts, Truth, evaluate_with_runtime_observations},
+    triggers::{GlobalFlagView, Scope, TriggerFacts, Truth, evaluate_with_runtime_flag_view},
 };
 use std::collections::BTreeMap;
 
@@ -47,6 +47,50 @@ pub enum Issue {
     InvalidOption,
     OptionGate(Truth),
     EffectsPending,
+}
+
+/// One caller-observed, exact indexed invocation, with an explicit zero-based
+/// option (None is valid only for a verified optionless event).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExplicitEventOccurrence {
+    pub call_index: usize,
+    pub scope: EventScope,
+    pub scheduled_at: GameHour,
+    pub caller_reached: Truth,
+    pub draws: Option<RandomDraws>,
+    pub option: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventProjectionReceipt {
+    pub call_index: usize,
+    pub call_source: SourceRef,
+    pub event_id: String,
+    pub event_source: SourceRef,
+    pub scope: EventScope,
+    pub due: GameHour,
+    pub option: Option<usize>,
+    pub applied: usize,
+    pub selected_branches: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EventProjectionError {
+    Issue(Issue),
+    WrongDue {
+        due: GameHour,
+        now: GameHour,
+    },
+    Calendar(TimingError),
+    PulseHalted,
+    ConflictingDateObservation,
+    /// Path is relative to the phase effect list (metadata excluded, as in
+    /// the existing EventRuntime report). None of this projection committed.
+    Halt {
+        phase: Phase,
+        reason: HaltReason,
+        path: Vec<usize>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -351,21 +395,15 @@ impl<'a> EventRuntime<'a> {
             .catalog
             .body(&event.source)
             .ok_or(Issue::InvalidDefinition)?;
-        let mut triggers = body
-            .iter()
-            .filter(|entry| matches!(entry, Entry::Assign { key, .. } if key == "trigger"));
-        let Some(trigger) = triggers.next() else {
-            return Ok(Truth::True);
-        };
-        if triggers.next().is_some() {
-            return Ok(Truth::Unknown);
-        }
-        match assignment(trigger) {
-            Some(("trigger", Value::Block(entries))) => {
-                Ok(focus_gate(entries, facts, &world.global_flags, progress))
-            }
-            _ => Ok(Truth::Unknown),
-        }
+        Ok(event_gate(
+            body,
+            facts,
+            GlobalFlagView {
+                base: Some(&world.global_flags),
+                staged: None,
+            },
+            progress,
+        ))
     }
 
     /// Schedule the exact indexed call, not a free-standing event ID. The
@@ -675,6 +713,131 @@ impl<'a> EventRuntime<'a> {
     }
 }
 
+/// Project precisely one already observed call at the supplied due hour.
+/// No queue is created or consumed and no other occurrence is dispatched.
+/// Only the active scope and global writes are staged; any failure discards
+/// both phases. Existing queue-driven EventRuntime keeps its prefix semantics.
+pub(crate) fn project_explicit_occurrence(
+    catalog: &Catalog,
+    world: &mut RuntimeWorld,
+    now: GameHour,
+    date: Option<DateLabel>,
+    request: ExplicitEventOccurrence,
+    progress: &FocusProgress,
+) -> Result<EventProjectionReceipt, EventProjectionError> {
+    let issue = EventProjectionError::Issue;
+    if request.caller_reached != Truth::True {
+        return Err(issue(Issue::CallerNotVerified(request.caller_reached)));
+    }
+    let runtime = EventRuntime::new(catalog);
+    let (info, plan) = runtime
+        .prepare(request.call_index, &request.scope, request.draws)
+        .map_err(issue)?;
+    let due = request
+        .scheduled_at
+        .checked_add(info.delay_hours)
+        .map_err(|e| issue(Issue::Timing(e)))?;
+    if due != now {
+        return Err(EventProjectionError::WrongDue { due, now });
+    }
+    let option = match request.option {
+        Some(ordinal) => Some(
+            plan.options
+                .get(ordinal)
+                .ok_or(issue(Issue::InvalidOption))?,
+        ),
+        None if plan.options.is_empty() => None,
+        None => return Err(issue(Issue::InvalidOption)),
+    };
+    let definition = definition(catalog, &info.event_id).map_err(issue)?;
+    let body = catalog
+        .body(&definition.source)
+        .ok_or(issue(Issue::InvalidDefinition))?;
+    let mut draft = runtime_facts(world, &request.scope).map_err(issue)?.clone();
+    if let EventScope::State { id, .. } = &request.scope {
+        if draft.triggers.state.id != Some(*id) {
+            return Err(issue(Issue::ScopeMismatch));
+        }
+    }
+    if let Some(date) = date {
+        if draft.triggers.observed_date.is_some() {
+            return Err(EventProjectionError::ConflictingDateObservation);
+        }
+        draft.triggers.observed_date = Some(date);
+    }
+    let globals = &world.global_flags;
+    let mut staged = BTreeMap::new();
+    let gate = event_gate(
+        body,
+        &draft,
+        GlobalFlagView {
+            base: Some(globals),
+            staged: None,
+        },
+        progress,
+    );
+    if gate != Truth::True {
+        return Err(issue(Issue::EventGate(gate)));
+    }
+    let immediate =
+        effects::execute_with_global_flag_draft(plan.immediate, &mut draft, globals, &mut staged);
+    if let Some(halt) = immediate.halt {
+        return Err(EventProjectionError::Halt {
+            phase: Phase::Immediate,
+            reason: halt.reason,
+            path: halt.path,
+        });
+    }
+    let mut applied = immediate.applied;
+    let mut selected_branches = immediate.selected_branches;
+    if let (Some(ordinal), Some(option)) = (request.option, option) {
+        let gate = focus_gate_with_view(
+            option.trigger,
+            &draft,
+            GlobalFlagView {
+                base: Some(globals),
+                staged: Some(&staged),
+            },
+            progress,
+        );
+        if gate != Truth::True {
+            return Err(issue(Issue::OptionGate(gate)));
+        }
+        let report = effects::execute_with_global_flag_draft(
+            option.effects,
+            &mut draft,
+            globals,
+            &mut staged,
+        );
+        if let Some(halt) = report.halt {
+            return Err(EventProjectionError::Halt {
+                phase: Phase::Option(ordinal),
+                reason: halt.reason,
+                path: halt.path,
+            });
+        }
+        applied += report.applied;
+        selected_branches += report.selected_branches;
+    }
+    if date.is_some() {
+        draft.triggers.observed_date = None;
+    }
+    let (facts, globals) = runtime_facts_mut(world, &request.scope).map_err(issue)?;
+    *facts = draft;
+    globals.extend(staged);
+    Ok(EventProjectionReceipt {
+        call_index: request.call_index,
+        call_source: catalog.event_calls[request.call_index].source.clone(),
+        event_id: info.event_id,
+        event_source: definition.source.clone(),
+        scope: request.scope,
+        due,
+        option: request.option,
+        applied,
+        selected_branches,
+    })
+}
+
 fn source_witness<'a>(catalog: &'a Catalog, source: &'a SourceRef) -> Option<SourceWitness<'a>> {
     Some(SourceWitness {
         path: catalog.files.get(source.file)?.path.as_path(),
@@ -702,9 +865,56 @@ fn focus_gate(
     globals: &BTreeMap<String, bool>,
     progress: &FocusProgress,
 ) -> Truth {
+    focus_gate_with_view(
+        entries,
+        runtime,
+        GlobalFlagView {
+            base: Some(globals),
+            staged: None,
+        },
+        progress,
+    )
+}
+
+fn event_gate(
+    body: &[Entry],
+    runtime: &RuntimeFacts,
+    globals: GlobalFlagView<'_>,
+    progress: &FocusProgress,
+) -> Truth {
+    let mut triggers = body
+        .iter()
+        .filter(|entry| matches!(entry,Entry::Assign{key,..} if key=="trigger"));
+    let Some(trigger) = triggers.next() else {
+        return Truth::True;
+    };
+    if triggers.next().is_some() {
+        return Truth::Unknown;
+    }
+    match assignment(trigger) {
+        Some(("trigger", Value::Block(entries))) => {
+            focus_gate_with_view(entries, runtime, globals, progress)
+        }
+        _ => Truth::Unknown,
+    }
+}
+
+fn focus_gate_with_view(
+    entries: &[Entry],
+    runtime: &RuntimeFacts,
+    globals: GlobalFlagView<'_>,
+    progress: &FocusProgress,
+) -> Truth {
     let facts = &runtime.triggers;
     if facts.scope != Scope::Country {
-        return runtime.evaluate_with_global_flags(entries, globals);
+        return evaluate_with_runtime_flag_view(
+            entries,
+            facts,
+            &runtime.state_flags,
+            &runtime.variables,
+            runtime.country_political_power,
+            globals,
+        );
     }
     let mut overlay: Option<TriggerFacts> = None;
     let mut blocks = vec![entries];
@@ -738,12 +948,13 @@ fn focus_gate(
             }
         }
     }
-    evaluate_with_runtime_observations(
+    evaluate_with_runtime_flag_view(
         entries,
         overlay.as_ref().unwrap_or(facts),
         &runtime.state_flags,
         &runtime.variables,
-        Some(globals),
+        runtime.country_political_power,
+        globals,
     )
 }
 

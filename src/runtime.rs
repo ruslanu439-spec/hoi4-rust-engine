@@ -191,6 +191,7 @@ impl LiteralScopeDraft<'_> {
             &facts.triggers,
             &facts.state_flags,
             &facts.variables,
+            facts.country_political_power,
             GlobalFlagView {
                 base: Some(&self.base.global_flags),
                 staged: Some(&self.staged_globals),

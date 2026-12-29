@@ -154,6 +154,8 @@ fn reserved_name(key: &str) -> bool {
             | "has_state_flag"
             | "has_state_category"
             | "has_dynamic_modifier"
+            | "has_country_leader"
+            | "has_political_power"
     )
 }
 

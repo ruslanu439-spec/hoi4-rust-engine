@@ -2,6 +2,9 @@
 //! scope are explicit caller observations, not reconstructed engine behavior.
 use crate::{
     effects::{self, HaltReason, RuntimeFacts},
+    event_runtime::{self, EventProjectionError, EventProjectionReceipt, ExplicitEventOccurrence},
+    events::Catalog as EventCatalog,
+    focus_rules::FocusProgress,
     runtime::{RuntimeAction, RuntimeBatchError, RuntimeWorld},
     scheduler::{CivilCalendar, ClockLabel, DateLabel, GameHour, TimingError},
     script::{self, Entry, Value},
@@ -1073,6 +1076,37 @@ impl<'a> PulseRunner<'a> {
                 .map(|receipt| receipt.selected_branches)
                 .sum(),
         ))
+    }
+
+    /// Commit a caller-observed event atomically at the current pulse clock.
+    /// Neither clock nor pulse queue advances; the caller chooses all relative
+    /// ordering. A rejected event is retryable and never publishes a prefix.
+    /// A sticky pulse halt still prevents every subsequent projection.
+    pub fn project_explicit_event(
+        &mut self,
+        catalog: &EventCatalog,
+        request: ExplicitEventOccurrence,
+        progress: &FocusProgress,
+    ) -> Result<EventProjectionReceipt, EventProjectionError> {
+        if self.failure.is_some() {
+            return Err(EventProjectionError::PulseHalted);
+        }
+        let date = self
+            .calendar
+            .as_ref()
+            .map(|calendar| ClockLabel::from_hour(self.now, calendar).map(|clock| clock.date))
+            .transpose()
+            .map_err(EventProjectionError::Calendar)?;
+        let receipt = event_runtime::project_explicit_occurrence(
+            catalog,
+            &mut self.world,
+            self.now,
+            date,
+            request,
+            progress,
+        )?;
+        self.started = true;
+        Ok(receipt)
     }
 
     pub fn world(&self) -> &RuntimeWorld {

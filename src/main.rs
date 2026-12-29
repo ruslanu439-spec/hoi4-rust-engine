@@ -1,6 +1,6 @@
 use hoi4_data_engine::{WorldMap, script::audit_original_scripts, topology::Topology};
 use std::{path::PathBuf, process::ExitCode, time::Instant};
-const PULSE_PLAN_USAGE: &str = "Usage: hoi4-data-engine <installation> --pulse-plan-calendar <plan.txt> <epoch YYYY.M.D> <gregorian|noleap>\nPlan lines: <declaration_index> <TAG> <first_hour> <interval_hours> <last_hour>. Optional first directive: routing literal (explicit top-level country/state wrappers; default local-only; nested/dynamic scopes unsupported). Optional explicit scripted_effect NAME FILENAME mappings before observations/selections (exact direct .txt basename in common/scripted_effects; quote a basename containing spaces, no implicit name resolution). Optional caller observations BEFORE selections: global_flag NAME yes|no; country_flag TAG NAME yes|no; country_surrender TAG DECIMAL (0..1); country_variable TAG NAME DECIMAL (signed, abs<=999999.999). Decimal values use an integer part and at most 3 fractional digits; do not infer missing observations or override known history. Zero interval requires equal first/last (one shot); blank and # comment lines allowed. Explicit caller order for ties; no original dispatch inferred. Limits: 1 MiB plan, 1024 scripted-effect mappings, 4096 observations, 4096 selections, 1000000 occurrences; receipt batches <= 4096.";
+const PULSE_PLAN_USAGE: &str = "Usage: hoi4-data-engine <installation> --pulse-plan-calendar <plan.txt> <epoch YYYY.M.D> <gregorian|noleap>\nPlan lines: <declaration_index> <TAG> <first_hour> <interval_hours> <last_hour>. Optional first directive: routing literal (explicit top-level country/state wrappers; default local-only; nested/dynamic scopes unsupported). Optional explicit scripted_effect NAME FILENAME and scripted_trigger NAME FILENAME mappings before observations/selections (exact direct .txt basename in common/scripted_effects or common/scripted_triggers; quote a basename containing spaces, no implicit name resolution). Optional caller observations BEFORE selections: global_flag NAME yes|no; country_flag TAG NAME yes|no; country_surrender TAG DECIMAL (0..1); country_variable TAG NAME DECIMAL (signed, abs<=999999.999). Decimal values use an integer part and at most 3 fractional digits; do not infer missing observations or override known history. Zero interval requires equal first/last (one shot); blank and # comment lines allowed. Explicit caller order for ties; no original dispatch inferred. Limits: 1 MiB plan, 1024 combined scripted-effect/trigger mappings, 4096 observations, 4096 selections, 1000000 occurrences; receipt batches <= 4096.";
 const EVENT_CLI_USAGE: &str = "Usage: hoi4-data-engine <installation> --event-list <offset> <limit 1..256> | --event-inspect <call-index> <TAG> <history-epoch YYYY.M.D> | --event-run <call-index> <TAG> <history-epoch YYYY.M.D> <start-hour> <through-hour> confirmed [option-ordinal] [--observations FILE]\nOptional observations-only file: global_flag NAME yes|no, country_flag TAG NAME yes|no, country_surrender TAG DECIMAL, country_variable TAG NAME DECIMAL; country facts must target TAG; max 1 MiB/4096 observations.\nThe literal confirmed token declares that the caller reached the exact indexed invocation in this country scope. Explicit hours only, no random draws, automatic dispatch, or automatic option choice. Epoch loads history; no runtime calendar or date observation inferred. Options are zero-based and require an observed true gate.";
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
@@ -1113,32 +1113,39 @@ struct PulsePlanInput {
     observations: Vec<PulseObservationRow>,
     literal_routing: bool,
     scripted_bindings: Vec<PulseScriptedBinding>,
+    scripted_trigger_bindings: Vec<PulseScriptedBinding>,
 }
 fn parse_pulse_scripted_binding(
     line: &str,
     line_number: usize,
+    directive: &str,
 ) -> Result<PulseScriptedBinding, String> {
     let fail = |message: &str| format!("plan line {line_number}: {message}");
+    let (label, directory) = match directive {
+        "scripted_effect" => ("scripted-effect", "common/scripted_effects"),
+        "scripted_trigger" => ("scripted-trigger", "common/scripted_triggers"),
+        _ => return Err(fail("invalid scripted binding directive")),
+    };
     let tail = line
-        .strip_prefix("scripted_effect")
+        .strip_prefix(directive)
         .unwrap_or_default()
         .trim_start();
     let (name, raw) = tail
         .split_once(char::is_whitespace)
-        .ok_or_else(|| fail("expected scripted_effect NAME FILENAME"))?;
+        .ok_or_else(|| fail(&format!("expected {directive} NAME FILENAME")))?;
     let mut identifier = name.bytes();
     if !identifier
         .next()
         .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
         || !identifier.all(|b| b.is_ascii_alphanumeric() || b == b'_')
     {
-        return Err(fail("invalid scripted-effect literal identifier"));
+        return Err(fail(&format!("invalid {label} literal identifier")));
     }
     let raw = raw.trim();
     let filename = if raw.starts_with('"') {
         raw.strip_prefix('"')
             .and_then(|s| s.strip_suffix('"'))
-            .ok_or_else(|| fail("invalid quoted scripted-effect filename"))?
+            .ok_or_else(|| fail(&format!("invalid quoted {label} filename")))?
     } else {
         if raw.chars().any(char::is_whitespace) {
             return Err(fail(
@@ -1160,14 +1167,14 @@ fn parse_pulse_scripted_binding(
             .is_some_and(|e| e.eq_ignore_ascii_case("txt"))
         || path.file_stem().is_none_or(|s| s.is_empty())
     {
-        return Err(fail(
-            "expected an exact .txt scripted-effect basename (no path or traversal)",
-        ));
+        return Err(fail(&format!(
+            "expected an exact .txt {label} basename (no path or traversal)"
+        )));
     }
     Ok(PulseScriptedBinding {
         line: line_number,
         name: name.to_owned(),
-        source: PathBuf::from("common/scripted_effects").join(filename),
+        source: PathBuf::from(directory).join(filename),
     })
 }
 
@@ -1328,7 +1335,9 @@ fn read_pulse_plan(
     let mut observations: Vec<PulseObservationRow> = Vec::new();
     let mut literal_routing = false;
     let mut scripted_bindings = Vec::<PulseScriptedBinding>::new();
+    let mut scripted_trigger_bindings = Vec::<PulseScriptedBinding>::new();
     let mut binding_lines = std::collections::BTreeMap::<String, usize>::new();
+    let mut trigger_binding_lines = std::collections::BTreeMap::<String, usize>::new();
     let mut seen = std::collections::BTreeMap::<(u8, String, String), usize>::new();
     let mut total = 0u64;
     for (index, raw) in source.trim_start_matches('\u{feff}').lines().enumerate() {
@@ -1343,9 +1352,13 @@ fn read_pulse_plan(
             if literal_routing {
                 return Err(fail("duplicate routing directive"));
             }
-            if !observations.is_empty() || !rows.is_empty() || !scripted_bindings.is_empty() {
+            if !observations.is_empty()
+                || !rows.is_empty()
+                || !scripted_bindings.is_empty()
+                || !scripted_trigger_bindings.is_empty()
+            {
                 return Err(fail(
-                    "routing directive must precede observations and selections (and scripted_effect mappings)",
+                    "routing directive must precede observations and selections (and scripted_effect/scripted_trigger mappings)",
                 ));
             }
             if fields.as_slice() != ["routing", "literal"] {
@@ -1354,22 +1367,43 @@ fn read_pulse_plan(
             literal_routing = true;
             continue;
         }
-        if fields.first() == Some(&"scripted_effect") {
+        if let Some(&directive @ ("scripted_effect" | "scripted_trigger")) = fields.first() {
             if !rows.is_empty() || !observations.is_empty() {
-                return Err(fail(
-                    "scripted_effect mappings must precede observations and selections",
-                ));
-            }
-            if scripted_bindings.len() >= 1024 {
-                return Err(fail("scripted-effect mapping count exceeds 1024"));
-            }
-            let binding = parse_pulse_scripted_binding(line, line_number)?;
-            if let Some(previous) = binding_lines.insert(binding.name.clone(), line_number) {
                 return Err(fail(&format!(
-                    "duplicate scripted-effect binding (previous plan line {previous})"
+                    "{directive} mappings must precede observations and selections"
                 )));
             }
-            scripted_bindings.push(binding);
+            if scripted_bindings.len() + scripted_trigger_bindings.len() >= 1024 {
+                let label =
+                    if scripted_trigger_bindings.is_empty() && directive == "scripted_effect" {
+                        "scripted-effect"
+                    } else if scripted_bindings.is_empty() && directive == "scripted_trigger" {
+                        "scripted-trigger"
+                    } else {
+                        "combined scripted"
+                    };
+                return Err(fail(&format!("{label} mapping count exceeds 1024")));
+            }
+            let binding = parse_pulse_scripted_binding(line, line_number, directive)?;
+            let (bindings, lines, label) = if directive == "scripted_effect" {
+                (
+                    &mut scripted_bindings,
+                    &mut binding_lines,
+                    "scripted-effect",
+                )
+            } else {
+                (
+                    &mut scripted_trigger_bindings,
+                    &mut trigger_binding_lines,
+                    "scripted-trigger",
+                )
+            };
+            if let Some(previous) = lines.insert(binding.name.clone(), line_number) {
+                return Err(fail(&format!(
+                    "duplicate {label} binding (previous plan line {previous})"
+                )));
+            }
+            bindings.push(binding);
             continue;
         }
         if let Some(value) = parse_pulse_observation(&fields) {
@@ -1474,6 +1508,7 @@ fn read_pulse_plan(
         observations,
         literal_routing,
         scripted_bindings,
+        scripted_trigger_bindings,
     })
 }
 
@@ -1621,6 +1656,7 @@ fn run_pulse_plan_cli(root: &std::path::Path, flags: &[std::ffi::OsString]) -> R
         observations,
         literal_routing,
         scripted_bindings,
+        scripted_trigger_bindings,
     } = read_pulse_plan(std::path::Path::new(&flags[1]), &calendar)?;
     let catalog = load_pulse_catalog(root)?;
     // Validate each explicit selection before any execution, with line-specific diagnostics.
@@ -1654,13 +1690,18 @@ fn run_pulse_plan_cli(root: &std::path::Path, flags: &[std::ffi::OsString]) -> R
             "Explicit caller routing: literal top-level country/state wrappers; dynamic/nested scopes are unsupported. No automatic game routing inferred."
         );
     }
-    if !scripted_bindings.is_empty() {
+    if !scripted_bindings.is_empty() || !scripted_trigger_bindings.is_empty() {
         use hoi4_data_engine::{
             script::{Entry, Value},
             scripted_effects::{ExpansionLimits, ScriptedEffectCatalog},
+            scripted_triggers::ScriptedTriggerCatalog,
         };
-        let scripted = ScriptedEffectCatalog::load_original(root)
-            .map_err(|e| format!("scripted-effect source index failed: {e}"))?;
+        let scripted = if scripted_bindings.is_empty() {
+            ScriptedEffectCatalog::default()
+        } else {
+            ScriptedEffectCatalog::load_original(root)
+                .map_err(|e| format!("scripted-effect source index failed: {e}"))?
+        };
         let mut mapping = std::collections::BTreeMap::new();
         for binding in &scripted_bindings {
             let call = Entry::Assign {
@@ -1685,14 +1726,60 @@ fn run_pulse_plan_cli(root: &std::path::Path, flags: &[std::ffi::OsString]) -> R
             );
             mapping.insert(binding.name.clone(), binding.source.clone());
         }
-        runner
-            .prepare_scripted_effects(&scripted, &mapping, ExpansionLimits::default())
-            .map_err(|e| format!("scripted-effect preflight failed before execution: {e:?}"))?;
-        println!(
-            "Explicit caller scripted-effect bindings: {}; prepared usage {:?}. No implicit file/name resolution or parameter substitution.",
-            mapping.len(),
-            runner.scripted_effect_usage()
-        );
+        if scripted_trigger_bindings.is_empty() {
+            runner
+                .prepare_scripted_effects(&scripted, &mapping, ExpansionLimits::default())
+                .map_err(|e| format!("scripted-effect preflight failed before execution: {e:?}"))?;
+            println!(
+                "Explicit caller scripted-effect bindings: {}; prepared usage {:?}. No implicit file/name resolution or parameter substitution.",
+                mapping.len(),
+                runner.scripted_effect_usage()
+            );
+        } else {
+            let triggers = ScriptedTriggerCatalog::load_original(root)
+                .map_err(|e| format!("scripted-trigger source index failed: {e}"))?;
+            let mut trigger_mapping = std::collections::BTreeMap::new();
+            for binding in &scripted_trigger_bindings {
+                let call = Entry::Assign {
+                    key: binding.name.clone(),
+                    op: "=".into(),
+                    value: Value::Atom("yes".into()),
+                };
+                let resolved = triggers.resolve(&binding.source, &call).map_err(|e| {
+                    format!(
+                        "plan line {}: scripted-trigger {} in {}: {e:?}",
+                        binding.line,
+                        binding.name,
+                        binding.source.display()
+                    )
+                })?;
+                println!(
+                    "Plan line {} scripted-trigger binding {} -> {} [root {}]",
+                    binding.line,
+                    binding.name,
+                    binding.source.display(),
+                    resolved.definition.root_index
+                );
+                trigger_mapping.insert(binding.name.clone(), binding.source.clone());
+            }
+            runner
+                .prepare_scripted_effects_and_triggers(
+                    &scripted,
+                    &mapping,
+                    &triggers,
+                    &trigger_mapping,
+                    ExpansionLimits::default(),
+                )
+                .map_err(|e| {
+                    format!("scripted-effect/trigger preflight failed before execution: {e:?}")
+                })?;
+            println!(
+                "Explicit caller scripted-effect bindings: {}; scripted-trigger bindings: {}; combined prepared usage {:?}. No implicit file/name resolution or parameter substitution.",
+                mapping.len(),
+                trigger_mapping.len(),
+                runner.scripted_effect_usage()
+            );
+        }
     }
     let mut stats = vec![PulsePlanStats::default(); rows.len()];
     loop {
