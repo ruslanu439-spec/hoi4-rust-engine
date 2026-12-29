@@ -1,0 +1,2 @@
+# Deliberately supplied exact integer witness, not RNG.
+draw 0 0 INS_random_seed 1 100 42

@@ -752,7 +752,8 @@ fn primitive(
         }
 
         "set_country_flag" | "clr_country_flag" | "set_state_flag" | "clr_state_flag" => {
-            let flags = if matches!(key, "set_country_flag" | "clr_country_flag") {
+            let country_flag = matches!(key, "set_country_flag" | "clr_country_flag");
+            let flags = if country_flag {
                 require_scope(scope, Scope::Country)?;
                 &mut facts.triggers.country.flags
             } else {
@@ -764,6 +765,11 @@ fn primitive(
                 return Err(HaltReason::InvalidShape);
             }
             flags.insert(name.to_owned(), key.starts_with("set_"));
+            if country_flag {
+                // Even an idempotent write gives no verified age after this
+                // command. Do not manufacture a zero-age observation.
+                facts.triggers.country.flag_ages.remove(name);
+            }
             Ok(())
         }
         "set_state_category" => {

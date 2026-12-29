@@ -10,7 +10,10 @@ use crate::{
     history::{Date, Snapshot, StateSnapshot},
     scheduler::DateLabel,
     script::{Entry, Value},
-    triggers::{GlobalFlagView, Scope, Truth, evaluate_with_runtime_flag_view},
+    triggers::{
+        GlobalFlagView, Scope, TriggerFacts, Truth, evaluate_with_runtime_flag_view,
+        predicate_tooltip_metadata, predicate_tooltip_name, predicate_tooltip_valid,
+    },
 };
 use std::{
     collections::BTreeMap,
@@ -184,13 +187,143 @@ impl LiteralScopeDraft<'_> {
         Ok(())
     }
 
+    /// Read the canonical staged facts, or borrow the untouched base scope.
+    /// Predicate-only targets never enter the set of changed scopes.
+    fn guard_facts(&self, action: RuntimeAction<'_>) -> Option<&RuntimeFacts> {
+        self.base
+            .validate_literal_scope(action, self.occurrence_date)
+            .ok()?;
+        match action {
+            RuntimeAction::Country(tag, _) => self
+                .countries
+                .get(tag)
+                .or_else(|| self.base.countries.get(tag)),
+            RuntimeAction::State(id, _) => {
+                self.states.get(&id).or_else(|| self.base.states.get(&id))
+            }
+        }
+    }
+
     fn guard(&self, action: RuntimeAction<'_>, entries: &[Entry]) -> Truth {
-        let facts = match action {
-            RuntimeAction::Country(tag, _) => &self.countries[tag],
-            RuntimeAction::State(id, _) => &self.states[&id],
+        self.guard_fold(action, entries.iter(), true, 0, 0)
+    }
+
+    /// Retain the local evaluator's three-valued short-circuit logic, with
+    /// separate bounds on total predicate and literal-scope recursion.
+    fn guard_fold<'a>(
+        &self,
+        action: RuntimeAction<'_>,
+        entries: impl Iterator<Item = &'a Entry>,
+        conjunction: bool,
+        depth: usize,
+        scope_depth: usize,
+    ) -> Truth {
+        let mut result = if conjunction {
+            Truth::True
+        } else {
+            Truth::False
         };
+        for entry in entries {
+            let truth = self.guard_entry(action, entry, depth, scope_depth);
+            result = if conjunction {
+                result.and(truth)
+            } else {
+                result.or(truth)
+            };
+            if (conjunction && result == Truth::False) || (!conjunction && result == Truth::True) {
+                break;
+            }
+        }
+        result
+    }
+
+    fn guard_entry(
+        &self,
+        action: RuntimeAction<'_>,
+        entry: &Entry,
+        depth: usize,
+        scope_depth: usize,
+    ) -> Truth {
+        // Match the legacy trigger evaluator's depth limit, with the more
+        // restrictive literal-scope transition limit already used for effects.
+        if depth >= 256 {
+            return Truth::Unknown;
+        }
+        let Entry::Assign { key, op, value } = entry else {
+            return Truth::Unknown;
+        };
+        if let Value::Block(body) = value {
+            if op != "=" {
+                return Truth::Unknown;
+            }
+            match key.as_str() {
+                "AND" | "and" => {
+                    return self.guard_fold(action, body.iter(), true, depth + 1, scope_depth);
+                }
+                "OR" | "or" => {
+                    return self.guard_fold(action, body.iter(), false, depth + 1, scope_depth);
+                }
+                // NOT is NOR over children. Uppercase NOR is Norway's
+                // literal country tag, not another boolean operator.
+                "NOT" | "not" => {
+                    return self
+                        .guard_fold(action, body.iter(), false, depth + 1, scope_depth)
+                        .negate();
+                }
+                _ if predicate_tooltip_name(key) => {
+                    if !predicate_tooltip_valid(body) {
+                        return Truth::Unknown;
+                    }
+                    return self.guard_fold(
+                        action,
+                        body.iter()
+                            .filter(|e| predicate_tooltip_metadata(e).is_none()),
+                        true,
+                        depth + 1,
+                        scope_depth,
+                    );
+                }
+                _ => {}
+            }
+            if let Some(target) = literal_scope_entry(entry) {
+                let Ok(target) = target else {
+                    return Truth::Unknown;
+                };
+                if scope_depth >= MAX_LITERAL_SCOPE_DEPTH || self.guard_facts(target).is_none() {
+                    return Truth::Unknown;
+                }
+                return self.guard_fold(
+                    target,
+                    body_of(target).iter(),
+                    true,
+                    depth + 1,
+                    scope_depth + 1,
+                );
+            }
+        }
+        let Some(facts) = self.guard_facts(action) else {
+            return Truth::Unknown;
+        };
+        if key == "date" && matches!(value, Value::Atom(_)) {
+            if let Some(date) = self.occurrence_date {
+                // Date comparison is an isolated atom in the existing
+                // evaluator and does not consult scope-local maps. Give it
+                // only the caller-selected occurrence date, without cloning
+                // a read-only target or leaking that ephemeral observation.
+                return crate::triggers::evaluate_entry(
+                    entry,
+                    &TriggerFacts {
+                        observed_date: Some(date),
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        // All other leaves/structured predicates retain the established
+        // scope-local and staged world-global evaluator. In particular,
+        // dynamic ROOT/FROM/PREV/THIS and iterator wrappers remain Unknown.
         evaluate_with_runtime_flag_view(
-            entries,
+            std::slice::from_ref(entry),
             &facts.triggers,
             &facts.state_flags,
             &facts.variables,
@@ -201,7 +334,6 @@ impl LiteralScopeDraft<'_> {
             },
         )
     }
-
     /// Relation effects are the only newly admitted cross-country primitive.
     /// Validate the counterpart identity without cloning it just for a read;
     /// ensure the country whose canonical map changes on this same draft.

@@ -4,6 +4,7 @@ const PULSE_PLAN_USAGE: &str = "Usage: hoi4-data-engine <installation> --pulse-p
 const EVENT_CLI_USAGE: &str = "Usage: hoi4-data-engine <installation> --event-list <offset> <limit 1..256> | --event-inspect <call-index> <TAG> <history-epoch YYYY.M.D> | --event-run <call-index> <TAG> <history-epoch YYYY.M.D> <start-hour> <through-hour> confirmed [option-ordinal] [--observations FILE]\nOptional observations-only file: global_flag NAME yes|no, country_flag TAG NAME yes|no, country_surrender TAG DECIMAL, country_variable TAG NAME DECIMAL, country_idea TAG NAME yes|no, country_political_power TAG DECIMAL, country_completed_focus TAG NAME yes|no, country_original_tag TAG ORIGINAL_TAG, country_technology TAG NAME yes|no, dlc \"NAME\" yes|no (uniform caller observation, max 64); country facts must target TAG; max 1 MiB/4096 observations.\nThe literal confirmed token declares that the caller reached the exact indexed invocation in this country scope. Explicit hours only, no random draws, automatic dispatch, or automatic option choice. Epoch loads history; no runtime calendar or date observation inferred. Options are zero-based and require an observed true gate.";
 const SCENARIO_CLI_USAGE: &str = "Usage: hoi4-data-engine <installation> --scenario-calendar <plan.txt> <epoch YYYY.M.D> <gregorian|noleap>\nFinite ordered rows: pulse DECLARATION TAG HOUR; event CALL TAG SCHEDULED_HOUR DUE_HOUR confirmed OPTION; focus_complete ID TAG HOUR confirmed; research_complete ID TAG HOUR time_confirmed slot_confirmed tree_confirmed root_selected|root_unbound. Focus confirmation means normal selected tree/time/cost paid, not bypassed; research confirmations are explicit elapsed time, eligible slot and chosen tree, not simulated. Known incomplete facts required. OPTION is explicit zero-based ordinal or none for no-option event. Due hours nondecreasing, equal-hour file order. Same observation and optional routing/scripted-binding headers as pulse plans (bindings/routing affect pulses only). Limits: 1 MiB, 4096 rows, 4096 observations including <=64 DLC, 1024 combined bindings. No random draws, inferred dispatch, or auto choices. Failed row rolls back; prior successful rows retained in memory.";
 const AI_OBSERVE_USAGE: &str = "Usage: hoi4-data-engine <installation> --ai-observe <plan|strategy|focus> <exact filename.txt> <id> <TAG> <history epoch YYYY.M.D> [--observations FILE]\nObservations file: common event-observation directives for selected TAG, plus country_original_tag TAG ORIGINAL_TAG, historical_focus yes|no and game_rule RULE OPTION. Explicit caller facts only; no settings or original identity inferred. Exact UTF-8 source <=16 MiB; max 1 MiB observation file/4096 directives/128 rules/64 DLC, up to 64 ordered focus rows shown with omitted count. Read-only; no assignment, ranking or selection.";
+const PULSE_DRAW_USAGE: &str = "Usage: hoi4-data-engine <installation> --pulse-preview-draw INDEX TAG EPOCH DRAWS.txt [--observations FILE]\nDraw rows: draw BLOCK ENTRY VARIABLE MIN MAX VALUE (zero-based effect block/entry; exact signed integer witness, min inclusive/max exclusive). Max 1 MiB/64 draw witnesses. Optional existing selected-country observation file excludes global_flag: this preview is local-only, no world globals. History epoch only; no clock advancement. All selected declaration blocks must complete. Read-only projected named or changed local variables only; no RNG, automatic dispatch or world mutation.";
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
     let Some(arg) = args.next() else {
@@ -14,9 +15,25 @@ fn main() -> ExitCode {
         eprintln!("{EVENT_CLI_USAGE}");
         eprintln!("{SCENARIO_CLI_USAGE}");
         eprintln!("{AI_OBSERVE_USAGE}");
+        eprintln!("{PULSE_DRAW_USAGE}");
         return ExitCode::from(2);
     };
     let flags: Vec<_> = args.collect();
+    if flags.iter().any(|a| a == "--pulse-preview-draw") {
+        if flags.first().is_none_or(|a| a != "--pulse-preview-draw")
+            || !(flags.len() == 5 || (flags.len() == 7 && flags[5] == "--observations"))
+        {
+            eprintln!("{PULSE_DRAW_USAGE}");
+            return ExitCode::from(2);
+        }
+        match run_pulse_preview_draw_cli(std::path::Path::new(&arg), &flags) {
+            Ok(()) => return ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("Pulse draw preview failed: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     if flags.iter().any(|a| a == "--ai-observe") {
         if flags.first().is_none_or(|a| a != "--ai-observe")
             || !(flags.len() == 6 || (flags.len() == 8 && flags[6] == "--observations"))
@@ -2456,6 +2473,200 @@ fn run_scenario_cli(root: &std::path::Path, flags: &[std::ffi::OsString]) -> Res
             return Ok(());
         }
     }
+}
+fn read_explicit_draws(
+    path: &std::path::Path,
+) -> Result<Vec<hoi4_data_engine::effects::ExplicitIntegerVariableDraw>, String> {
+    use hoi4_data_engine::effects::ExplicitIntegerVariableDraw;
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .take(PULSE_PLAN_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > PULSE_PLAN_MAX_BYTES {
+        return Err("draw file exceeds 1 MiB byte limit".into());
+    }
+    let source =
+        std::str::from_utf8(&bytes).map_err(|e| format!("invalid UTF-8 draw file: {e}"))?;
+    let mut draws = Vec::new();
+    let mut seen = std::collections::BTreeMap::new();
+    for (index, raw) in source.trim_start_matches('\u{feff}').lines().enumerate() {
+        let line_number = index + 1;
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let fail = |message: &str| format!("draw line {line_number}: {message}");
+        if draws.len() >= 64 {
+            return Err(fail("draw witness count exceeds 64"));
+        }
+        let fields: Vec<_> = line.split_whitespace().collect();
+        let ["draw", block, entry, variable, min, max, value] = fields.as_slice() else {
+            return Err(fail("expected draw BLOCK ENTRY VARIABLE MIN MAX VALUE"));
+        };
+        let ordinal = |token: &str| -> Result<usize, String> {
+            if token.is_empty() || !token.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(fail("expected unsigned decimal block/entry index"));
+            }
+            token
+                .parse()
+                .map_err(|_| fail("overflowing block/entry index"))
+        };
+        let integer = |token: &str| -> Result<i64, String> {
+            let digits = token
+                .strip_prefix('-')
+                .or_else(|| token.strip_prefix('+'))
+                .unwrap_or(token);
+            if digits.is_empty() || digits.len() > 6 || !digits.bytes().all(|b| b.is_ascii_digit())
+            {
+                return Err(fail("expected bounded signed integer (up to six digits)"));
+            }
+            token
+                .parse::<i64>()
+                .map_err(|_| fail("invalid bounded signed integer"))
+        };
+        let block = ordinal(block)?;
+        let entry = ordinal(entry)?;
+        if !pulse_observation_symbol(variable) || variable.len() > 128 {
+            return Err(fail("invalid literal draw variable"));
+        }
+        if let Some(previous) = seen.insert((block, entry), line_number) {
+            return Err(fail(&format!(
+                "duplicate coordinate (previous draw line {previous})"
+            )));
+        }
+        draws.push(ExplicitIntegerVariableDraw {
+            block,
+            entry,
+            variable: (*variable).to_owned(),
+            min: integer(min)?,
+            max: integer(max)?,
+            value: integer(value)?,
+        });
+    }
+    Ok(draws)
+}
+fn run_pulse_preview_draw_cli(
+    root: &std::path::Path,
+    flags: &[std::ffi::OsString],
+) -> Result<(), String> {
+    use hoi4_data_engine::{on_actions::PulseScope, runtime::RuntimeWorld};
+    let declaration: usize = event_number(&flags[1], "declaration index")?;
+    let tag = flags[2].to_str().ok_or("invalid country tag")?;
+    if !pulse_plan_tag(tag) {
+        return Err("expected a three-character uppercase country tag".into());
+    }
+    let epoch = event_epoch(&flags[3])?;
+    let draws = read_explicit_draws(std::path::Path::new(&flags[4]))?;
+    let observations = if flags.len() == 7 {
+        read_country_observations(std::path::Path::new(&flags[6]), tag, false)?.0
+    } else {
+        Vec::new()
+    };
+    if let Some(row) = observations
+        .iter()
+        .find(|r| matches!(&r.value, PulseObservation::GlobalFlag { .. }))
+    {
+        return Err(format!(
+            "observation line {}: local-only draw preview does not accept global_flag",
+            row.line
+        ));
+    }
+    let catalog = load_pulse_catalog(root)?;
+    let source = catalog
+        .declarations()
+        .get(declaration)
+        .ok_or("unknown pulse declaration index")?;
+    let mut world = RuntimeWorld::load(root, epoch)?;
+    apply_pulse_observations(&mut world, &observations, "observation")?;
+    let facts = world
+        .countries
+        .get(tag)
+        .ok_or_else(|| format!("unknown country {tag}"))?;
+    let scope = PulseScope::Country(tag.to_owned());
+    let preview = catalog
+        .preview_with_explicit_integer_draws(declaration, &scope, facts, &draws)
+        .map_err(|e| {
+            format!(
+                "declaration {declaration} source {} [{}:{}]: {e:?}",
+                source.source.path.display(),
+                source.source.wrapper,
+                source.source.member
+            )
+        })?;
+    println!(
+        "Explicit pulse declaration {declaration} {:?} scope {tag}; source {} [{}:{}]; history epoch {}.{}.{}. No runtime date/clock inferred.",
+        source.hook,
+        source.source.path.display(),
+        source.source.wrapper,
+        source.source.member,
+        epoch.0,
+        epoch.1,
+        epoch.2
+    );
+    println!(
+        "Explicit caller observations: {}; draw witnesses: {}.",
+        observations.len(),
+        preview.draws.len()
+    );
+    for draw in &preview.draws {
+        let member = source
+            .effect_members
+            .get(draw.block)
+            .ok_or("invalid preview draw receipt block")?;
+        println!(
+            "Draw block {} entry {} (source effect member {}): {} bounds {}..{} supplied={}",
+            draw.block, draw.entry, member, draw.variable, draw.min, draw.max, draw.value
+        );
+    }
+    let mut names = std::collections::BTreeSet::new();
+    for draw in &preview.draws {
+        names.insert(draw.variable.as_str());
+    }
+    for row in &observations {
+        if let PulseObservation::CountryVariable { name, .. } = &row.value {
+            names.insert(name.as_str());
+        }
+    }
+    // Include changed local variables as named source results, not unrelated
+    // initialized facts. A caller cannot be forced to re-supply an already
+    // known history variable in order to inspect its projected change.
+    for (name, value) in &preview.projected.variables {
+        if facts.variables.get(name) != Some(value) {
+            names.insert(name.as_str());
+        }
+    }
+    for name in facts.variables.keys() {
+        if !preview.projected.variables.contains_key(name) {
+            names.insert(name.as_str());
+        }
+    }
+    const LIMIT: usize = 128;
+    println!(
+        "Named or changed projected variables: {}; shown: {}; omitted: {}",
+        names.len(),
+        names.len().min(LIMIT),
+        names.len().saturating_sub(LIMIT)
+    );
+    for name in names.into_iter().take(LIMIT) {
+        println!(
+            "Projected variable {name}: before={:?}; after={:?}",
+            facts.variables.get(name),
+            preview.projected.variables.get(name)
+        );
+    }
+    println!(
+        "Previewed primitive effects: {}; selected branches: {}; verified caller draws: {}.",
+        preview.applied,
+        preview.selected_branches,
+        preview.draws.len()
+    );
+    println!(
+        "Read-only local projection. No RNG, original game dispatch, time progression or world mutation."
+    );
+    Ok(())
 }
 fn run_ai_observe_cli(root: &std::path::Path, flags: &[std::ffi::OsString]) -> Result<(), String> {
     use hoi4_data_engine::{

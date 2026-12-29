@@ -1,0 +1,3 @@
+# Synthetic explicit caller-selected facts; preserve the initialized original local variable. No campaign save.
+country_completed_focus INS INS_the_three_year_plan yes
+country_flag INS INS_three_year_plan_capped no

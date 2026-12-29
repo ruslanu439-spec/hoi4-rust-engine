@@ -2166,3 +2166,336 @@ impl<'p, 'e, 't> GovernanceScenarioRunner<'p, 'e, 't> {
         })
     }
 }
+
+/// Total finite caller-scheduled occurrences allowed in one recurring scenario.
+/// The queue retains only the next occurrence for each pulse series.
+pub const MAX_RECURRING_SCENARIO_OCCURRENCES: u64 = 1_000_000;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecurringScenarioSelection {
+    Pulse(Selection),
+    Event {
+        at: GameHour,
+        request: ExplicitEventOccurrence,
+        progress: FocusProgress,
+    },
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecurringScenarioBuildError {
+    TooManySelections,
+    TooManyOccurrences,
+    Pulse {
+        selection: usize,
+        issue: PlanError,
+    },
+    Event {
+        selection: usize,
+        issue: EventIssue,
+    },
+    WrongDue {
+        selection: usize,
+        expected: GameHour,
+        actual: GameHour,
+    },
+    Plan(PlanError),
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecurringScenarioReceipt {
+    /// selection is the full caller list ordinal; the nested pulse receipt's
+    /// occurrence.selection remains the original pulse-plan-only ordinal.
+    Pulse {
+        selection: usize,
+        receipt: PulseReceipt,
+    },
+    Event {
+        selection: usize,
+        receipt: EventProjectionReceipt,
+    },
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecurringScenarioFailure {
+    pub selection: usize,
+    pub at: GameHour,
+    pub issue: ScenarioIssue,
+}
+#[derive(Debug, PartialEq, Eq)]
+pub struct RecurringScenarioAdvance {
+    pub receipts: Vec<RecurringScenarioReceipt>,
+    pub complete: bool,
+}
+#[derive(Debug, PartialEq, Eq)]
+pub enum RecurringScenarioRunError {
+    ZeroBudget,
+    Halted {
+        failure: RecurringScenarioFailure,
+        receipts: Vec<RecurringScenarioReceipt>,
+    },
+}
+#[derive(Debug)]
+struct RecurringEventRow {
+    request: ExplicitEventOccurrence,
+    progress: FocusProgress,
+}
+/// A finite explicitly selected set of lazy pulse series and independent
+/// one-shot confirmed events. The merged queue orders by due hour and full
+/// caller selection ordinal, even at recurrence ties. No original automatic
+/// scheduling, event recurrence, or causal dispatch is inferred.
+#[derive(Debug)]
+pub struct RecurringScenarioRunner<'p, 'e> {
+    runner: PulseRunner<'p>,
+    events: &'e EventCatalog,
+    event_rows: BTreeMap<(GameHour, usize), RecurringEventRow>,
+    pulse_ordinals: Vec<usize>,
+    total: u64,
+    completed: u64,
+    failure: Option<RecurringScenarioFailure>,
+}
+impl<'p, 'e> RecurringScenarioRunner<'p, 'e> {
+    pub fn new(
+        world: RuntimeWorld,
+        pulses: &'p PulseCatalog,
+        events: &'e EventCatalog,
+        selections: Vec<RecurringScenarioSelection>,
+        calendar: Option<CivilCalendar>,
+    ) -> Result<Self, RecurringScenarioBuildError> {
+        if selections.len() > MAX_SCENARIO_STEPS {
+            return Err(RecurringScenarioBuildError::TooManySelections);
+        }
+        let mut pulse_selections = Vec::new();
+        let mut pulse_ordinals = Vec::new();
+        let mut event_rows = BTreeMap::new();
+        let mut total = 0u64;
+        let event_runtime = EventRuntime::new(events);
+        for (selection, step) in selections.into_iter().enumerate() {
+            let count = match step {
+                RecurringScenarioSelection::Pulse(p) => {
+                    let error = |issue| RecurringScenarioBuildError::Pulse { selection, issue };
+                    let d = pulses
+                        .checked_declaration(p.declaration, &p.scope)
+                        .map_err(error)?;
+                    let count = match p.schedule {
+                        Schedule::Once(_) => 1,
+                        Schedule::Repeat {
+                            first,
+                            interval_hours,
+                            last,
+                        } => {
+                            if !matches!(d.hook.period, Period::Daily | Period::Weekly) {
+                                return Err(error(PlanError::UnverifiedRecurrence));
+                            }
+                            if interval_hours == 0 || first > last {
+                                return Err(error(PlanError::InvalidSchedule));
+                            }
+                            ((last.0 - first.0) / interval_hours)
+                                .checked_add(1)
+                                .ok_or(RecurringScenarioBuildError::TooManyOccurrences)?
+                        }
+                    };
+                    pulse_selections.push(p);
+                    pulse_ordinals.push(selection);
+                    count
+                }
+                RecurringScenarioSelection::Event {
+                    at,
+                    request,
+                    progress,
+                } => {
+                    let error = |issue| RecurringScenarioBuildError::Event { selection, issue };
+                    if request.caller_reached != Truth::True {
+                        return Err(error(EventIssue::CallerNotVerified(request.caller_reached)));
+                    }
+                    let info = match request.draws {
+                        Some(draws) => event_runtime.inspect_call_with_draws(
+                            request.call_index,
+                            &request.scope,
+                            draws,
+                        ),
+                        None => event_runtime.inspect_call(request.call_index, &request.scope),
+                    }
+                    .map_err(error)?;
+                    if !match request.option {
+                        Some(option) => option < info.option_count,
+                        None => info.option_count == 0,
+                    } {
+                        return Err(error(EventIssue::InvalidOption));
+                    }
+                    let actual = request
+                        .scheduled_at
+                        .checked_add(info.delay_hours)
+                        .map_err(|e| error(EventIssue::Timing(e)))?;
+                    if actual != at {
+                        return Err(RecurringScenarioBuildError::WrongDue {
+                            selection,
+                            expected: at,
+                            actual,
+                        });
+                    }
+                    event_rows.insert((at, selection), RecurringEventRow { request, progress });
+                    1
+                }
+            };
+            total = total
+                .checked_add(count)
+                .filter(|&n| n <= MAX_RECURRING_SCENARIO_OCCURRENCES)
+                .ok_or(RecurringScenarioBuildError::TooManyOccurrences)?;
+        }
+        let runner = match calendar {
+            Some(calendar) => {
+                PulseRunner::new_with_calendar(world, pulses, pulse_selections, calendar)
+            }
+            None => PulseRunner::new(world, pulses, pulse_selections),
+        }
+        .map_err(RecurringScenarioBuildError::Plan)?;
+        Ok(Self {
+            runner,
+            events,
+            event_rows,
+            pulse_ordinals,
+            total,
+            completed: 0,
+            failure: None,
+        })
+    }
+    pub fn with_literal_scope_blocks(mut self) -> Self {
+        self.runner = self.runner.with_literal_scope_blocks();
+        self
+    }
+    pub fn prepare_scripted_effects(
+        &mut self,
+        scripted: &ScriptedEffectCatalog,
+        mapping: &BTreeMap<String, PathBuf>,
+        limits: ExpansionLimits,
+    ) -> Result<(), ScriptedPulsePrepareError> {
+        self.runner
+            .prepare_scripted_effects(scripted, mapping, limits)
+    }
+    pub fn prepare_scripted_effects_and_triggers(
+        &mut self,
+        scripted: &ScriptedEffectCatalog,
+        mapping: &BTreeMap<String, PathBuf>,
+        triggers: &ScriptedTriggerCatalog,
+        trigger_mapping: &BTreeMap<String, PathBuf>,
+        limits: ExpansionLimits,
+    ) -> Result<(), ScriptedPulsePrepareError> {
+        self.runner.prepare_scripted_effects_and_triggers(
+            scripted,
+            mapping,
+            triggers,
+            trigger_mapping,
+            limits,
+        )
+    }
+    pub fn scripted_effect_usage(&self) -> Option<ExpansionUsage> {
+        self.runner.scripted_effect_usage()
+    }
+    pub fn world(&self) -> &RuntimeWorld {
+        self.runner.world()
+    }
+    pub fn into_world(self) -> RuntimeWorld {
+        self.runner.into_world()
+    }
+    pub fn now(&self) -> GameHour {
+        self.runner.now()
+    }
+    pub fn total_occurrences(&self) -> u64 {
+        self.total
+    }
+    pub fn completed_occurrences(&self) -> u64 {
+        self.completed
+    }
+    pub fn pending_pulse_series(&self) -> usize {
+        self.runner.pending_series()
+    }
+    pub fn pending_events(&self) -> usize {
+        self.event_rows.len()
+    }
+    pub fn failure(&self) -> Option<&RecurringScenarioFailure> {
+        self.failure.as_ref()
+    }
+    /// A sticky failure prevents dispatch, even if unprocessed rows remain.
+    pub fn next_due_at(&self) -> Option<GameHour> {
+        self.next_row().map(|(at, _, _)| at)
+    }
+    fn next_row(&self) -> Option<(GameHour, usize, bool)> {
+        let pulse = self
+            .runner
+            .plan
+            .pending
+            .first_key_value()
+            .map(|(&(at, ordinal), _)| (at, self.pulse_ordinals[ordinal], true));
+        let event = self
+            .event_rows
+            .first_key_value()
+            .map(|(&(at, selection), _)| (at, selection, false));
+        match (pulse, event) {
+            (Some(p), Some(e)) => Some(p.min(e)),
+            (p, None) => p,
+            (None, e) => e,
+        }
+    }
+    pub fn advance_budgeted(
+        &mut self,
+        max_occurrences: usize,
+    ) -> Result<RecurringScenarioAdvance, RecurringScenarioRunError> {
+        if let Some(failure) = &self.failure {
+            return Err(RecurringScenarioRunError::Halted {
+                failure: failure.clone(),
+                receipts: Vec::new(),
+            });
+        }
+        if max_occurrences == 0 {
+            return Err(RecurringScenarioRunError::ZeroBudget);
+        }
+        let mut receipts = Vec::new();
+        while receipts.len() < max_occurrences {
+            let Some((at, selection, pulse)) = self.next_row() else {
+                break;
+            };
+            let outcome = if pulse {
+                match self.runner.advance_budgeted(at, 1) {
+                    Ok(mut batch) if batch.receipts.len() == 1 => {
+                        Ok(RecurringScenarioReceipt::Pulse {
+                            selection,
+                            receipt: batch.receipts.pop().unwrap(),
+                        })
+                    }
+                    Err(PulseRunError::Halted { failure, .. }) => {
+                        Err(ScenarioIssue::Pulse(failure))
+                    }
+                    _ => Err(ScenarioIssue::UnexpectedPulsePlan),
+                }
+            } else {
+                // The merged head proves no earlier pending pulse can be
+                // skipped. A same-hour pulse may follow this explicit event.
+                let row = &self.event_rows[&(at, selection)];
+                let result = self
+                    .runner
+                    .project_explicit_event_at(self.events, at, row.request.clone(), &row.progress)
+                    .map(|receipt| RecurringScenarioReceipt::Event { selection, receipt })
+                    .map_err(ScenarioIssue::Event);
+                if result.is_ok() {
+                    self.event_rows.remove(&(at, selection));
+                }
+                result
+            };
+            match outcome {
+                Ok(receipt) => {
+                    receipts.push(receipt);
+                    self.completed += 1;
+                }
+                Err(issue) => {
+                    let failure = RecurringScenarioFailure {
+                        selection,
+                        at,
+                        issue,
+                    };
+                    self.failure = Some(failure.clone());
+                    return Err(RecurringScenarioRunError::Halted { failure, receipts });
+                }
+            }
+        }
+        Ok(RecurringScenarioAdvance {
+            receipts,
+            complete: self.completed == self.total,
+        })
+    }
+}

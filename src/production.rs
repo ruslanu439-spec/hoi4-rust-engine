@@ -3420,3 +3420,265 @@ impl ProductionBook {
         self.lines.get(name)?.research_declaration.as_ref()
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ProductionFactoryKind {
+    Military,
+    Naval,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct FactoryPoolKey {
+    pub country: String,
+    pub kind: ProductionFactoryKind,
+}
+
+/// A snapshot of an explicitly observed country factory count and a separate
+/// caller-supplied usable subset. The latter is never derived from buildings,
+/// ownership, occupation or the observed count itself. Missing counts cannot
+/// create a pool, even if the caller wants to allocate zero.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObservedFactoryPool {
+    key: FactoryPoolKey,
+    observed_count: u32,
+    usable_count: u32,
+}
+
+impl ObservedFactoryPool {
+    pub fn from_country_facts(
+        country: &str,
+        facts: &crate::triggers::TriggerFacts,
+        kind: ProductionFactoryKind,
+        caller_observed_usable: u32,
+    ) -> Result<Self, FactoryAllocationError> {
+        use crate::triggers::Scope;
+        use FactoryAllocationError::*;
+        if !valid_need_country(country) {
+            return Err(InvalidCountry {
+                country: country.to_owned(),
+            });
+        }
+        if facts.scope != Scope::Country || facts.country.tag.as_deref() != Some(country) {
+            return Err(CountryScopeMismatch {
+                requested: country.to_owned(),
+                observed: facts.country.tag.clone(),
+                scope: facts.scope,
+            });
+        }
+        let key = FactoryPoolKey {
+            country: country.to_owned(),
+            kind,
+        };
+        let observed_count = match kind {
+            ProductionFactoryKind::Military => facts.country.military_factories,
+            ProductionFactoryKind::Naval => facts.country.naval_factories,
+        }
+        .ok_or_else(|| UnknownObservedCount { key: key.clone() })?;
+        if caller_observed_usable > observed_count {
+            return Err(UsableExceedsObserved {
+                key,
+                observed: observed_count,
+                usable: caller_observed_usable,
+            });
+        }
+        Ok(Self {
+            key,
+            observed_count,
+            usable_count: caller_observed_usable,
+        })
+    }
+
+    pub fn key(&self) -> &FactoryPoolKey {
+        &self.key
+    }
+    pub fn observed_count(&self) -> u32 {
+        self.observed_count
+    }
+    pub fn usable_count(&self) -> u32 {
+        self.usable_count
+    }
+}
+
+/// The category and count are explicitly selected by the caller; equipment
+/// identity is not used to infer a category or a real assignment rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LineFactoryAllocation<'a> {
+    pub line: &'a str,
+    pub kind: ProductionFactoryKind,
+    pub assigned: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FactoryPoolUsage {
+    pub observed_count: u32,
+    pub usable_count: u32,
+    pub assigned_count: u32,
+    pub unassigned_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LineFactoryUsage {
+    pub pool: FactoryPoolKey,
+    pub assigned: u32,
+    pub credit_milli: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct FactoryCreditSliceReceipt {
+    pub pools: BTreeMap<FactoryPoolKey, FactoryPoolUsage>,
+    pub lines: BTreeMap<String, LineFactoryUsage>,
+    pub production: BookSliceReceipt,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FactoryAllocationError {
+    InvalidCountry {
+        country: String,
+    },
+    CountryScopeMismatch {
+        requested: String,
+        observed: Option<String>,
+        scope: crate::triggers::Scope,
+    },
+    UnknownObservedCount {
+        key: FactoryPoolKey,
+    },
+    UsableExceedsObserved {
+        key: FactoryPoolKey,
+        observed: u32,
+        usable: u32,
+    },
+    DuplicatePool {
+        key: FactoryPoolKey,
+    },
+    UnknownLine {
+        line: String,
+    },
+    DuplicateAllocation {
+        line: String,
+    },
+    MissingAllocation {
+        line: String,
+    },
+    MissingPool {
+        key: FactoryPoolKey,
+    },
+    AssignedOverflow {
+        key: FactoryPoolKey,
+    },
+    AssignedExceedsUsable {
+        key: FactoryPoolKey,
+        assigned: u32,
+        usable: u32,
+    },
+    PositiveCreditWithoutFactories {
+        line: String,
+    },
+    Production(ProductionBookError),
+}
+
+impl std::fmt::Display for FactoryAllocationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+impl std::error::Error for FactoryAllocationError {}
+
+impl ProductionBook {
+    /// Check explicit simultaneous factory assignments for one caller-selected
+    /// credit slice. Pool country comes from the existing exact line key,
+    /// category comes solely from the allocation. Every active line requires a
+    /// unique allocation and corresponding observed pool (also for zero), and
+    /// every pool's assigned sum must fit its independently supplied usable
+    /// subset. Positive caller credit requires a positive assignment.
+    ///
+    /// The count does not calculate or limit the amount of positive credit;
+    /// observed zero credit on positive assignment is valid. No rates, factory
+    /// efficiency, output, working-capacity inference or game category
+    /// selection are modeled. Pools are supplied explicitly for this slice,
+    /// are neither consumed nor carried automatically. All checks happen before
+    /// committing the existing production draft; no whole-book clone.
+    pub fn apply_observed_factory_credit_slice(
+        &mut self,
+        end_hour: u64,
+        observed_pools: &[ObservedFactoryPool],
+        allocations: &[LineFactoryAllocation<'_>],
+        credits: &[LineCredit<'_>],
+    ) -> Result<FactoryCreditSliceReceipt, FactoryAllocationError> {
+        use FactoryAllocationError::*;
+        let mut pools = BTreeMap::new();
+        for observed in observed_pools {
+            let usage = FactoryPoolUsage {
+                observed_count: observed.observed_count,
+                usable_count: observed.usable_count,
+                assigned_count: 0,
+                unassigned_count: observed.usable_count,
+            };
+            if pools.insert(observed.key.clone(), usage).is_some() {
+                return Err(DuplicatePool {
+                    key: observed.key.clone(),
+                });
+            }
+        }
+        let mut lines = BTreeMap::new();
+        for &allocation in allocations {
+            let line = self.lines.get(allocation.line).ok_or_else(|| UnknownLine {
+                line: allocation.line.to_owned(),
+            })?;
+            if lines.contains_key(allocation.line) {
+                return Err(DuplicateAllocation {
+                    line: allocation.line.to_owned(),
+                });
+            }
+            let key = FactoryPoolKey {
+                country: line.key.country.clone(),
+                kind: allocation.kind,
+            };
+            let usage = pools
+                .get_mut(&key)
+                .ok_or_else(|| MissingPool { key: key.clone() })?;
+            let new_assigned = usage
+                .assigned_count
+                .checked_add(allocation.assigned)
+                .ok_or_else(|| AssignedOverflow { key: key.clone() })?;
+            if new_assigned > usage.usable_count {
+                return Err(AssignedExceedsUsable {
+                    key,
+                    assigned: new_assigned,
+                    usable: usage.usable_count,
+                });
+            }
+            usage.assigned_count = new_assigned;
+            usage.unassigned_count = usage.usable_count - new_assigned;
+            lines.insert(
+                allocation.line.to_owned(),
+                LineFactoryUsage {
+                    pool: key,
+                    assigned: allocation.assigned,
+                    credit_milli: 0,
+                },
+            );
+        }
+        for name in self.lines.keys() {
+            if !lines.contains_key(name) {
+                return Err(MissingAllocation { line: name.clone() });
+            }
+        }
+        // Existing immutable draft validates exact credit rows, time,
+        // arithmetic, known counts and all stock overflow before any commit.
+        let prepared = self.prepare_slice(end_hour, credits).map_err(Production)?;
+        for (name, receipt) in &prepared.receipt.lines {
+            let usage = lines.get_mut(name).expect("validated line allocation");
+            if usage.assigned == 0 && receipt.credit_milli > 0 {
+                return Err(PositiveCreditWithoutFactories { line: name.clone() });
+            }
+            usage.credit_milli = receipt.credit_milli;
+        }
+        let production = self.commit_slice(prepared);
+        Ok(FactoryCreditSliceReceipt {
+            pools,
+            lines,
+            production,
+        })
+    }
+}

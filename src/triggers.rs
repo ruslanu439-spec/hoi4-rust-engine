@@ -49,6 +49,14 @@ pub enum Scope {
     Unknown,
 }
 
+/// Caller-observed count of days since a country flag was set, valid only
+/// at this exact explicit date. No calendar arithmetic or expiry is inferred.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CountryFlagAgeObservation {
+    pub as_of: DateLabel,
+    pub days_since_set: u32,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct CountryFacts {
     pub tag: Option<String>,
@@ -116,6 +124,9 @@ pub struct CountryFacts {
     pub stability: Option<f64>,
     pub war_support: Option<f64>,
     pub flags: BTreeMap<String, bool>,
+    /// Independent dated ages, usable only alongside known-present country
+    /// flags. Literal writes invalidate the named observation, not reset it.
+    pub flag_ages: BTreeMap<String, CountryFlagAgeObservation>,
     pub ideas: BTreeMap<String, bool>,
     pub technologies: BTreeMap<String, bool>,
     /// Explicit literal-character membership for the ruling-leader query.
@@ -315,6 +326,49 @@ fn unsigned_count<T: std::str::FromStr + PartialOrd>(
         ">" => Truth::from(actual > expected),
         _ => Truth::Unknown,
     }
+}
+/// Documented stock has_country_flag block subset: a literal flag ID and
+/// one strict days-since-set comparison. Explicit age is not flag presence,
+/// and a date label alone cannot yield elapsed days.
+fn country_flag_age(entries: &[Entry], facts: &TriggerFacts) -> Truth {
+    if facts.scope != Scope::Country || entries.len() != 2 {
+        return Truth::Unknown;
+    }
+    let mut flag = None;
+    let mut comparison = None;
+    for entry in entries {
+        match entry {
+            Entry::Assign {
+                key,
+                op,
+                value: Value::Atom(arg),
+            } if key == "flag" && op == "=" && literal_symbol(arg) && flag.is_none() => {
+                flag = Some(arg.as_str());
+            }
+            Entry::Assign {
+                key,
+                op,
+                value: Value::Atom(arg),
+            } if key == "days" && matches!(op.as_str(), ">" | "<") && comparison.is_none() => {
+                comparison = Some((op.as_str(), arg.as_str()));
+            }
+            _ => return Truth::Unknown,
+        }
+    }
+    let (Some(flag), Some((op, expected))) = (flag, comparison) else {
+        return Truth::Unknown;
+    };
+    if facts.country.flags.get(flag) != Some(&true) {
+        return Truth::Unknown;
+    }
+    let (Some(age), Some(observed_date)) = (facts.country.flag_ages.get(flag), facts.observed_date)
+    else {
+        return Truth::Unknown;
+    };
+    if age.as_of != observed_date || !date_components_valid(observed_date) {
+        return Truth::Unknown;
+    }
+    unsigned_count(Some(age.days_since_set), op, expected)
 }
 /// Integral thresholds proven by original fuel predicates. Observed stockpile
 /// amounts may be fractional; unsupported thresholds are deferred.
@@ -749,6 +803,7 @@ fn eval_entry(
         }
         return match key.as_str() {
             "check_variable" => check_variable(entries, facts.scope, observations),
+            "has_country_flag" => country_flag_age(entries, facts),
             "AND" | "and" => evaluate_and(entries, facts, observations, depth + 1),
             "custom_override_tooltip" | "custom_trigger_tooltip" => {
                 evaluate_predicate_tooltip(entries, facts, observations, depth + 1)

@@ -259,3 +259,19 @@ The researched line example requires actual direct declared `infantry_equipment_
 The finite scenario CLI also accepts `focus_complete ID TAG HOUR confirmed` and `research_complete ID TAG HOUR time_confirmed slot_confirmed tree_confirmed root_selected|root_unbound`, with strict explicit `country_technology TAG NAME yes|no` observations. The verified loaded-world HUN example executes one focus reward and one explicit research membership update at hour24. The exact MEX pulse 11 with explicitly selected `has_aat` and synthetic positive DLC observation completes one no-op. No original tree selection, timing, installed entitlements or automatic dispatch is inferred.
 
 Literal scope transactions now support checked guarantee/access transitions and later selected guards see staged changes, while malformed/unsupported/contradictory batches roll back local, relation and global state. GovernanceScenarioRunner also accepts separately caller-confirmed literal diplomatic rows. Predicate `custom_override_tooltip` and `custom_trigger_tooltip` evaluate actual conjunction children with strictly checked literal presentation metadata; metadata is not executed and no tooltip is rendered or new scope inferred. Original League/Balkan predicate fixtures verify isolated positive, negative and Unknown results.
+
+### Selected original daily hooks and lazy recurring scenarios
+
+```powershell
+cargo run --release --locked --offline --example headless_sov_pulse -- '<installation>'
+cargo run --release --locked --offline -- '<installation>' --pulse-preview-draw 55 INS 1936.1.1 examples/ins_explicit_draws.txt --observations examples/ins_explicit_observations.txt
+cargo run --release --locked --offline --example headless_recurring -- '<installation>'
+```
+
+The complete selected original daily SOV rule is prepared against seven explicitly selected original scripted triggers and a deliberately synthetic matching date/flag-age observation. The verified medium-paranoia input applies two primitives (bucket 10 to 60, medium days 2 to 3; high days unchanged). The verified age 15 boundary applies zero effects, missing age produces Unknown and a sticky rollback, and the independent random branch is not selected. Exact days-since flag observations require known true membership and matching explicit date; writes invalidate them without automatic aging or expiry.
+
+The INS CLI explicitly supplies a witnessed integer draw and preserves the actual loaded local variable from the selected history epoch: initialized -0.1 to projected -0.09, seed 42, two effects. Conflicting replacement with 0.25 is rejected; the separate isolated Rust example with deliberately synthetic 0.25 still projects 0.26. Neither generates RNG or changes the actual world.
+
+The recurring API merges caller-selected lazy pulse series and individually confirmed events by exact explicit occurrence hour and caller selection ordinal, with a checked finite occurrence limit and bounded advancement. The direct original GER example independently selects the original Finnish event at hour24 before the equal-hour GER pulse, yielding effects 0/2/1/0 at hours0/24/24/48. No actual historical causal link or recurrence rule is inferred.
+
+Opted-in literal-scope guards now read verified literal country/positive state targets and staged/base observations, preserving three-valued AND/OR/NOT and rejecting missing/dynamic/invalid scopes without world copies or leaked dates. The observed factory-pool projection validates caller-assigned capacities against independently observed usable counts; explicit credit remains a separate input, with no inferred rate, efficiency or working factory count.
