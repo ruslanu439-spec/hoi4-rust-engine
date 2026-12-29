@@ -1,0 +1,691 @@
+//! Original unit and order-of-battle declarations. Never selects a DLC or executes effects.
+//! Each declaration is indexed into the complete original-file AST; repeated keys and
+//! unimplemented fields remain accessible. History OOB files are alternatives, not a
+//! single active order of battle (set_oob/set_air_oob/set_naval_oob select them in game).
+use crate::script::{Entry, Value, parse};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+};
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DeclarationKind {
+    DivisionTemplate,
+    ColonialTemplate,
+    Division,
+    Fleet,
+    TaskForce,
+    Ship,
+    AirBase,
+    AirEquipment,
+    SubUnitDefinition,
+    InstantEffect,
+}
+#[derive(Debug, PartialEq, Eq)]
+pub struct TemplateSlot {
+    pub token: String,
+    pub x: Option<i32>,
+    pub y: Option<i32>,
+}
+#[derive(Debug, PartialEq, Eq)]
+pub struct Declaration {
+    pub kind: DeclarationKind,
+    /// Original assignment key; meaningful for subunit and air-equipment types too.
+    pub key: String,
+    pub name: Option<String>,
+    pub template_name: Option<String>,
+    pub definition: Option<String>,
+    pub location: Option<u32>,
+    pub naval_base: Option<u32>,
+    pub owner: Option<String>,
+    pub subject: Option<String>,
+    pub amount: Option<u32>,
+    /// The record occurs syntactically inside if/else_if/else, not evaluated.
+    pub conditional: bool,
+    /// Indices from root to the declaration's assignment; never sorts repeated keys.
+    pub path: Vec<usize>,
+    pub regiments: Vec<TemplateSlot>,
+    pub support: Vec<TemplateSlot>,
+}
+#[derive(Debug)]
+pub struct UnitFile {
+    pub source: PathBuf,
+    pub raw: Vec<Entry>,
+    pub declarations: Vec<Declaration>,
+}
+impl UnitFile {
+    pub fn entry_at(&self, path: &[usize]) -> Option<&Entry> {
+        let (&first, rest) = path.split_first()?;
+        let mut current = self.raw.get(first)?;
+        for &idx in rest {
+            current = entry_body(current)?.get(idx)?;
+        }
+        Some(current)
+    }
+    pub fn count(&self, kind: DeclarationKind) -> usize {
+        self.declarations.iter().filter(|d| d.kind == kind).count()
+    }
+}
+#[derive(Debug)]
+pub struct UnitDiagnostic {
+    pub source: PathBuf,
+    pub error: String,
+}
+#[derive(Debug, Default)]
+pub struct UnitsDataset {
+    pub history_attempted: usize,
+    pub definitions_attempted: usize,
+    /// Original OOB token (filename minus .txt) -> file, with all variants intact.
+    pub history: BTreeMap<String, UnitFile>,
+    /// Files beneath common/units, restricted to the top-level sub_units definitions.
+    pub definition_files: BTreeMap<String, UnitFile>,
+    pub diagnostics: Vec<UnitDiagnostic>,
+}
+impl UnitsDataset {
+    pub fn load(root: &Path) -> Result<Self, String> {
+        let history_dir = root.join("history/units");
+        let common_dir = root.join("common/units");
+        let mut result = Self::default();
+        for (dir, definitions) in [(&history_dir, false), (&common_dir, true)] {
+            let mut paths = Vec::new();
+            // HOI4 1.20.2.1 OOBs and sub_units declarations are top-level .txt files.
+            // Other common/units subdirectories are different systems, not sub_units.
+            for entry in fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+                let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
+                let p = entry.path();
+                if entry
+                    .file_type()
+                    .map_err(|e| format!("{}: {e}", p.display()))?
+                    .is_file()
+                    && p.extension().is_some_and(|s| s.eq_ignore_ascii_case("txt"))
+                {
+                    paths.push(p);
+                }
+            }
+            paths.sort();
+            for p in paths {
+                if definitions {
+                    result.definitions_attempted += 1
+                } else {
+                    result.history_attempted += 1
+                }
+                let parsed = fs::read_to_string(&p)
+                    .map_err(|e| format!("read/UTF-8 error: {e}"))
+                    .and_then(|text| {
+                        if definitions {
+                            parse_definitions_file(p.clone(), &text)
+                        } else {
+                            parse_history_file(p.clone(), &text)
+                        }
+                    });
+                let Some(key) = p.file_stem().and_then(|s| s.to_str()).map(str::to_owned) else {
+                    result.diagnostics.push(UnitDiagnostic {
+                        source: p,
+                        error: "invalid UTF-8 file name".into(),
+                    });
+                    continue;
+                };
+                match parsed {
+                    Ok(file) => {
+                        let target = if definitions {
+                            &mut result.definition_files
+                        } else {
+                            &mut result.history
+                        };
+                        if target.contains_key(&key) {
+                            result.diagnostics.push(UnitDiagnostic {
+                                source: p,
+                                error: format!("duplicate file token {key}"),
+                            });
+                        } else {
+                            target.insert(key, file);
+                        }
+                    }
+                    Err(error) => result.diagnostics.push(UnitDiagnostic { source: p, error }),
+                }
+            }
+        }
+        Ok(result)
+    }
+    pub fn get_oob(&self, key: &str) -> Option<&UnitFile> {
+        self.history.get(key)
+    }
+    /// Returns every matching original definition, retaining duplicates for inspection.
+    pub fn find_subunit<'a>(&'a self, key: &str) -> Vec<(&'a UnitFile, &'a Declaration)> {
+        self.definition_files
+            .values()
+            .flat_map(|f| {
+                f.declarations
+                    .iter()
+                    .filter(|d| d.kind == DeclarationKind::SubUnitDefinition && d.key == key)
+                    .map(move |d| (f, d))
+            })
+            .collect()
+    }
+    pub fn history_count(&self, kind: DeclarationKind) -> usize {
+        self.history.values().map(|f| f.count(kind)).sum()
+    }
+    pub fn definitions_count(&self) -> usize {
+        self.definition_files
+            .values()
+            .map(|f| f.count(DeclarationKind::SubUnitDefinition))
+            .sum()
+    }
+}
+
+fn entry_body(e: &Entry) -> Option<&[Entry]> {
+    let v = match e {
+        Entry::Assign { value, .. } | Entry::Bare(value) => value,
+    };
+    match v {
+        Value::Block(b) | Value::Tagged(_, b) => Some(b),
+        _ => None,
+    }
+}
+fn assignment_block(e: &Entry) -> Option<(&str, &[Entry])> {
+    match e {
+        Entry::Assign {
+            key,
+            op,
+            value: Value::Block(body),
+        } if op == "=" => Some((key, body)),
+        _ => None,
+    }
+}
+/// A scalar projection omits ambiguous repeated assignments; the original AST retains all.
+fn unique_atom<'a>(entries: &'a [Entry], wanted: &str) -> Option<&'a str> {
+    let mut found = None;
+    for e in entries {
+        if let Entry::Assign { key, op, value } = e {
+            if key == wanted && op == "=" {
+                if found.is_some() {
+                    return None;
+                }
+                let Value::Atom(a) = value else { return None };
+                found = Some(a.as_str());
+            }
+        }
+    }
+    found
+}
+fn has_assignment(body: &[Entry], wanted: &str) -> bool {
+    body.iter()
+        .any(|e| matches!(e,Entry::Assign{key,op,..} if key==wanted&&op=="="))
+}
+fn template_slots(body: &[Entry], name: &str) -> Vec<TemplateSlot> {
+    let mut slots = Vec::new();
+    for e in body {
+        if let Some((key, entries)) = assignment_block(e) {
+            if key == name {
+                for e in entries {
+                    if let Some((token, b)) = assignment_block(e) {
+                        slots.push(TemplateSlot {
+                            token: token.to_owned(),
+                            x: unique_atom(b, "x").and_then(|v| v.parse().ok()),
+                            y: unique_atom(b, "y").and_then(|v| v.parse().ok()),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    slots
+}
+fn declaration(
+    kind: DeclarationKind,
+    key: &str,
+    b: &[Entry],
+    path: &[usize],
+    conditional: bool,
+    air_base: Option<u32>,
+) -> Declaration {
+    let template = kind == DeclarationKind::DivisionTemplate;
+    let name = unique_atom(b, "name")
+        .or_else(|| {
+            if kind == DeclarationKind::Division {
+                unique_atom(b, "division_name")
+            } else {
+                None
+            }
+        })
+        .map(str::to_owned);
+    Declaration {
+        kind,
+        key: key.to_owned(),
+        name,
+        template_name: unique_atom(b, "division_template").map(str::to_owned),
+        definition: unique_atom(b, "definition").map(str::to_owned),
+        location: air_base.or_else(|| unique_atom(b, "location").and_then(|v| v.parse().ok())),
+        naval_base: unique_atom(b, "naval_base").and_then(|v| v.parse().ok()),
+        owner: unique_atom(b, "owner").map(str::to_owned),
+        subject: unique_atom(b, "subject").map(str::to_owned),
+        amount: unique_atom(b, "amount").and_then(|v| v.parse().ok()),
+        conditional,
+        path: path.to_vec(),
+        regiments: if template {
+            template_slots(b, "regiments")
+        } else {
+            vec![]
+        },
+        support: if template {
+            template_slots(b, "support")
+        } else {
+            vec![]
+        },
+    }
+}
+#[derive(Clone, Copy)]
+enum Context {
+    Root,
+    Units,
+    Fleet,
+    TaskForce,
+    Colonial,
+    AirWings,
+    AirBase(u32),
+    DefinitionRoot,
+    SubUnits,
+}
+fn walk(
+    entries: &[Entry],
+    context: Context,
+    parent: &mut Vec<usize>,
+    conditional: bool,
+    out: &mut Vec<Declaration>,
+) {
+    use Context::*;
+    use DeclarationKind as K;
+    for (i, e) in entries.iter().enumerate() {
+        let Some((key, b)) = assignment_block(e) else {
+            continue;
+        };
+        parent.push(i);
+        if matches!(key.to_ascii_lowercase().as_str(), "if" | "else_if" | "else") {
+            // Recursing only within these known declaration contexts. limit and
+            // arbitrary effect blocks are never interpreted as unit declarations.
+            walk(b, context, parent, true, out);
+            parent.pop();
+            continue;
+        }
+        let mut nested = None;
+        let mut kind = None;
+        let mut air_base = None;
+        match (context, key) {
+            (Root, "division_template") | (Colonial, "division_template") => {
+                kind = Some(K::DivisionTemplate)
+            }
+            (Root, "create_colonial_division_template") => {
+                kind = Some(K::ColonialTemplate);
+                nested = Some(Colonial);
+            }
+            (Root, "units") => nested = Some(Units),
+            (Root, "air_wings") | (Units, "air_wings") => nested = Some(AirWings),
+            (Root, "instant_effect") => kind = Some(K::InstantEffect),
+            (Units, "division") => kind = Some(K::Division),
+            (Units, "fleet") => {
+                kind = Some(K::Fleet);
+                nested = Some(Fleet);
+            }
+            (Fleet, "task_force") | (Units, "task_force") => {
+                kind = Some(K::TaskForce);
+                nested = Some(TaskForce);
+            }
+            (TaskForce, "ship") | (Fleet, "ship") | (Units, "ship") => kind = Some(K::Ship),
+            (AirWings, _) => {
+                if let Ok(state) = key.parse::<u32>() {
+                    kind = Some(K::AirBase);
+                    air_base = Some(state);
+                    nested = Some(AirBase(state));
+                }
+            }
+            (AirBase(state), _) => {
+                if key != "ace"
+                    && (has_assignment(b, "amount")
+                        || has_assignment(b, "owner")
+                        || has_assignment(b, "version_name"))
+                {
+                    kind = Some(K::AirEquipment);
+                    air_base = Some(state);
+                }
+            }
+            (DefinitionRoot, "sub_units") => nested = Some(SubUnits),
+            (SubUnits, _) => kind = Some(K::SubUnitDefinition),
+            _ => {}
+        }
+        if let Some(k) = kind {
+            out.push(declaration(k, key, b, parent, conditional, air_base));
+        }
+        if let Some(c) = nested {
+            walk(b, c, parent, conditional, out);
+        }
+        parent.pop();
+    }
+}
+fn parse_unit_file(source: PathBuf, text: &str, context: Context) -> Result<UnitFile, String> {
+    let raw = parse(text)?;
+    let mut declarations = Vec::new();
+    walk(&raw, context, &mut Vec::new(), false, &mut declarations);
+    Ok(UnitFile {
+        source,
+        raw,
+        declarations,
+    })
+}
+pub fn parse_history_file(source: PathBuf, text: &str) -> Result<UnitFile, String> {
+    parse_unit_file(source, text, Context::Root)
+}
+pub fn parse_definitions_file(source: PathBuf, text: &str) -> Result<UnitFile, String> {
+    parse_unit_file(source, text, Context::DefinitionRoot)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn distinct_repeated_declarations_and_raw_paths() {
+        let f=parse_history_file("synthetic.txt".into(),"division_template={name=Foo regiments={infantry={x=0 y=1} infantry={x=1 y=1}} support={engineer={x=0 y=0}}} units={division={name=One location=1 division_template=Foo} division={division_name={name_order=2} division_template=Foo location=2} fleet={name=Navy naval_base=3 task_force={location=4 ship={name=Boat definition=destroyer}}}} air_wings={7={fighter={owner=ABC amount=42} fighter={owner=ABC amount=18} name=Wing}} instant_effect={set_variable={x=1}}").unwrap();
+        assert_eq!(f.count(DeclarationKind::DivisionTemplate), 1);
+        assert_eq!(f.count(DeclarationKind::Division), 2);
+        assert_eq!(f.count(DeclarationKind::Ship), 1);
+        assert_eq!(f.count(DeclarationKind::AirEquipment), 2);
+        assert_eq!(f.count(DeclarationKind::AirBase), 1);
+        assert_eq!(f.count(DeclarationKind::InstantEffect), 1);
+        let template = &f.declarations[0];
+        assert_eq!(template.name.as_deref(), Some("Foo"));
+        assert_eq!(template.regiments.len(), 2);
+        assert_eq!(template.regiments[1].x, Some(1));
+        assert_eq!(template.support.len(), 1);
+        let wings: Vec<_> = f
+            .declarations
+            .iter()
+            .filter(|d| d.kind == DeclarationKind::AirEquipment)
+            .collect();
+        assert_eq!(wings[0].amount, Some(42));
+        assert_eq!(wings[1].amount, Some(18));
+        assert_eq!(wings[0].location, Some(7));
+        assert_ne!(wings[0].path, wings[1].path);
+        for d in &f.declarations {
+            assert!(matches!(f.entry_at(&d.path), Some(Entry::Assign { .. })));
+        }
+    }
+    #[test]
+    fn retains_conditional_and_colonial_templates_without_guessing_dlc() {
+        let f=parse_history_file("x.txt".into(),"if={limit={has_dlc=DLC} units={division={division_template=Foo location=1}}} create_colonial_division_template={subject=ABC division_template={name=Foo regiments={infantry={x=0 y=0}}}} instant_effect={create_unit={division={name=DoNotCount}}}").unwrap();
+        let division = f
+            .declarations
+            .iter()
+            .find(|d| d.kind == DeclarationKind::Division)
+            .unwrap();
+        assert!(division.conditional);
+        assert_eq!(f.count(DeclarationKind::Division), 1);
+        assert_eq!(f.count(DeclarationKind::ColonialTemplate), 1);
+        assert_eq!(f.count(DeclarationKind::DivisionTemplate), 1);
+        assert_eq!(f.count(DeclarationKind::InstantEffect), 1);
+    }
+    #[test]
+    fn subunit_definitions_preserve_unknown_stats_and_repeated_keys() {
+        let f=parse_definitions_file("common.txt".into(),"sub_units={ infantry={type={infantry} manpower=1000 need={infantry_equipment=100} unknown_stat=x} infantry={type={reserve} manpower=500}} ").unwrap();
+        assert_eq!(f.count(DeclarationKind::SubUnitDefinition), 2);
+        assert_eq!(f.declarations[0].key, "infantry");
+        assert_ne!(f.declarations[0].path, f.declarations[1].path);
+        assert!(matches!(
+            f.entry_at(&f.declarations[0].path),
+            Some(Entry::Assign {
+                value: Value::Block(_),
+                ..
+            })
+        ));
+    }
+    #[test]
+    fn malformed_file_returns_diagnostic() {
+        assert!(parse_history_file("bad.txt".into(), "units={division={location=1}").is_err());
+    }
+}
+
+/// A direct country-history command, kept distinct from the other commands.
+/// Selection of a command is the caller's responsibility; no precedence, DLC,
+/// or conditional execution is inferred.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OobCommand {
+    Oob,
+    SetOob,
+    SetAirOob,
+    SetNavalOob,
+}
+
+impl OobCommand {
+    pub const ALL: [Self; 4] = [Self::Oob, Self::SetOob, Self::SetAirOob, Self::SetNavalOob];
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Oob => "oob",
+            Self::SetOob => "set_oob",
+            Self::SetAirOob => "set_air_oob",
+            Self::SetNavalOob => "set_naval_oob",
+        }
+    }
+}
+
+/// Results distinguish a missing history observation, a wrong caller-selected
+/// token, an absent source, and a source whose loader diagnostics prevent a
+/// unique clean resolution. Neither absence nor rejection means zero units.
+#[derive(Debug)]
+pub enum OobResolution<'a> {
+    InvalidCountryTag,
+    MissingCountry,
+    CountryHistoryUnresolved {
+        indexed_snapshot: bool,
+        errors: Vec<&'a str>,
+    },
+    NoExplicitFact {
+        /// All unresolved commands in the history snapshot, including direct
+        /// and conditional commands. None is executed to recover a token.
+        deferred: &'a BTreeMap<String, usize>,
+    },
+    KeyMismatch {
+        explicit_key: &'a str,
+    },
+    InvalidKey {
+        explicit_key: &'a str,
+    },
+    MissingFile {
+        explicit_key: &'a str,
+    },
+    UnresolvedFile {
+        explicit_key: &'a str,
+        indexed_file: bool,
+        diagnostics: Vec<&'a UnitDiagnostic>,
+    },
+    InconsistentFileIndex {
+        explicit_key: &'a str,
+    },
+    Projected(OobProjection<'a>),
+}
+
+/// Projection of one explicit scalar history observation into source-linked
+/// declaration records. Unconditional means syntactically outside recognized
+/// conditional blocks, not proven spawned or owned. Colonial/subject scopes,
+/// nested hierarchy and repeated declarations remain visible through raw paths.
+/// Unknown field values and effects are never inferred.
+#[derive(Debug)]
+pub struct OobProjection<'a> {
+    pub country_tag: &'a str,
+    pub command: OobCommand,
+    pub key: &'a str,
+    pub file: &'a UnitFile,
+    pub country_deferred: &'a BTreeMap<String, usize>,
+    explicit: BTreeMap<DeclarationKind, Vec<&'a Declaration>>,
+    conditional: BTreeMap<DeclarationKind, Vec<&'a Declaration>>,
+    /// Arbitrary instant-effect blocks are retained separately, never run.
+    pub deferred_effects: Vec<&'a Declaration>,
+}
+
+impl<'a> OobProjection<'a> {
+    pub fn explicit_records(&self, kind: DeclarationKind) -> &[&'a Declaration] {
+        self.explicit.get(&kind).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    pub fn conditional_records(&self, kind: DeclarationKind) -> &[&'a Declaration] {
+        self.conditional
+            .get(&kind)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+}
+
+fn valid_oob_key(key: &str) -> bool {
+    !key.trim().is_empty()
+        && key != "."
+        && key != ".."
+        && !key
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '/' | '\\' | ':'))
+}
+
+impl UnitsDataset {
+    /// Resolve exactly the caller-chosen command and token in a caller-selected
+    /// country's already-dated history. The country tag is an exact dataset key;
+    /// the OOB token is an exact source-file stem, not a path, and need not have
+    /// the country's prefix. Different commands and cross-tag files are not
+    /// merged or treated as ownership evidence. The snapshot stores the last
+    /// supported scalar per key; earlier or deferred history is not reconstructed.
+    pub fn project_country_oob<'a>(
+        &'a self,
+        countries: &'a crate::country::CountryDataset,
+        tag: &str,
+        command: OobCommand,
+        selected_key: &str,
+    ) -> OobResolution<'a> {
+        if tag.len() != 3 || !tag.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return OobResolution::InvalidCountryTag;
+        }
+        let observed = countries.snapshots.get_key_value(tag);
+        // CountryDataset loader errors are prefixed with the country-history
+        // filename whose first three ASCII characters are the dataset key.
+        // A same-tag failed/duplicate source prevents clean history resolution.
+        let country_errors: Vec<_> = countries
+            .errors
+            .iter()
+            .filter(|error| error.as_bytes().get(..3) == Some(tag.as_bytes()))
+            .map(String::as_str)
+            .collect();
+        if !country_errors.is_empty() {
+            return OobResolution::CountryHistoryUnresolved {
+                indexed_snapshot: observed.is_some(),
+                errors: country_errors,
+            };
+        }
+        let Some((country_tag, snapshot)) = observed else {
+            return OobResolution::MissingCountry;
+        };
+        let Some(key) = snapshot.explicit.get(command.key()).map(String::as_str) else {
+            return OobResolution::NoExplicitFact {
+                deferred: &snapshot.deferred,
+            };
+        };
+        if !valid_oob_key(key) {
+            return OobResolution::InvalidKey { explicit_key: key };
+        }
+        if selected_key != key {
+            return OobResolution::KeyMismatch { explicit_key: key };
+        }
+        let file = self.get_oob(key);
+        let diagnostics: Vec<_> = self
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| {
+                // Definition files under common/units are not OOB history.
+                let definitions = diagnostic
+                    .source
+                    .parent()
+                    .is_some_and(|parent| parent.ends_with(Path::new("common/units")));
+                !definitions
+                    && diagnostic.source.file_stem().and_then(|stem| stem.to_str()) == Some(key)
+            })
+            .collect();
+        if !diagnostics.is_empty() {
+            return OobResolution::UnresolvedFile {
+                explicit_key: key,
+                indexed_file: file.is_some(),
+                diagnostics,
+            };
+        }
+        let Some(file) = file else {
+            return OobResolution::MissingFile { explicit_key: key };
+        };
+        if file.source.file_stem().and_then(|stem| stem.to_str()) != Some(key) {
+            return OobResolution::InconsistentFileIndex { explicit_key: key };
+        }
+        let mut projection = OobProjection {
+            country_tag,
+            command,
+            key,
+            file,
+            country_deferred: &snapshot.deferred,
+            explicit: BTreeMap::new(),
+            conditional: BTreeMap::new(),
+            deferred_effects: Vec::new(),
+        };
+        for declaration in &file.declarations {
+            match declaration.kind {
+                DeclarationKind::InstantEffect => projection.deferred_effects.push(declaration),
+                DeclarationKind::SubUnitDefinition => (), // not an OOB unit record
+                kind => {
+                    let group = if declaration.conditional {
+                        &mut projection.conditional
+                    } else {
+                        &mut projection.explicit
+                    };
+                    group.entry(kind).or_default().push(declaration);
+                }
+            }
+        }
+        OobResolution::Projected(projection)
+    }
+}
+
+/// Explicit observation of one raw assignment field. Unlike the optional
+/// interpreted scalars on Declaration, failure modes are distinguishable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeclarationAtom<'a> {
+    Missing,
+    Literal(&'a str),
+    Ambiguous,
+    NonLiteral,
+}
+
+impl UnitFile {
+    /// Observe one direct assignment in this file's declaration, including
+    /// repeated/malformed fields. Returns None for a foreign declaration or
+    /// inaccessible raw record. Does not parse, infer, or default the atom.
+    pub fn observe_atom<'a>(
+        &'a self,
+        declaration: &Declaration,
+        field: &str,
+    ) -> Option<DeclarationAtom<'a>> {
+        if !self
+            .declarations
+            .iter()
+            .any(|d| std::ptr::eq(d, declaration))
+        {
+            return None;
+        }
+        let entries = entry_body(self.entry_at(&declaration.path)?)?;
+        let mut found = None;
+        for entry in entries {
+            if let Entry::Assign { key, op, value } = entry {
+                if key != field {
+                    continue;
+                }
+                if found.is_some() {
+                    return Some(DeclarationAtom::Ambiguous);
+                }
+                found = Some(match value {
+                    Value::Atom(atom) if op == "=" => DeclarationAtom::Literal(atom),
+                    _ => DeclarationAtom::NonLiteral,
+                });
+            }
+        }
+        Some(found.unwrap_or(DeclarationAtom::Missing))
+    }
+}

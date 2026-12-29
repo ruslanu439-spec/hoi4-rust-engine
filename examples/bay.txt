@@ -1,0 +1,13 @@
+# Северная бухта. Время в часах от начала сценария.
+country BAY
+country RIV
+state 7
+
+0 BAY set_variable={stock=12}
+0 RIV set_variable={stock=4}
+6 7 set_state_flag=port_ready
+8 BAY set_country_flag=route_open
+12 BAY if={limit={has_country_flag=route_open} subtract_from_variable={stock=3}}
+12 RIV add_to_variable={stock=3}
+24 RIV multiply_variable={stock=2}
+24 RIV subtract_from_variable={stock=1}

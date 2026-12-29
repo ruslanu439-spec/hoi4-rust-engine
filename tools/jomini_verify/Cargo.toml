@@ -1,0 +1,9 @@
+[package]
+name = "jomini-verify"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+hoi4-data-engine = { path = "../.." }
+jomini = { version = "=0.39.0", default-features = false }

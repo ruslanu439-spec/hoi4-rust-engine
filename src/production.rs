@@ -1,0 +1,1056 @@
+//! Read-only declarations from the original installed HOI4 construction, resources, technology,
+//! and equipment definition files. No simulated arithmetic, inherited defaults or DLC decisions.
+//! Every record refers back to its unmodified parsed source AST; duplicate definitions stay separate.
+use crate::script::{Entry, Value, parse};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Kind {
+    Building,
+    Resource,
+    Technology,
+    Equipment,
+    EquipmentModule,
+    EquipmentUpgrade,
+}
+impl Kind {
+    pub const ALL: [Kind; 6] = [
+        Self::Building,
+        Self::Resource,
+        Self::Technology,
+        Self::Equipment,
+        Self::EquipmentModule,
+        Self::EquipmentUpgrade,
+    ];
+    pub fn directory(self) -> &'static str {
+        match self {
+            Self::Building => "common/buildings",
+            Self::Resource => "common/resources",
+            Self::Technology => "common/technologies",
+            Self::Equipment => "common/units/equipment",
+            Self::EquipmentModule => "common/units/equipment/modules",
+            Self::EquipmentUpgrade => "common/units/equipment/upgrades",
+        }
+    }
+    pub fn container(self) -> &'static str {
+        match self {
+            Self::Building => "buildings",
+            Self::Resource => "resources",
+            Self::Technology => "technologies",
+            Self::Equipment => "equipments",
+            Self::EquipmentModule => "equipment_modules",
+            Self::EquipmentUpgrade => "upgrades",
+        }
+    }
+}
+/// A scalar's literal reading only; script variables, expressions and unresolved strings stay atoms.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Literal {
+    Number(f64),
+    YesNo(bool),
+    Atom(String),
+}
+impl Literal {
+    fn parse(v: &str) -> Self {
+        match v {
+            "yes" => Self::YesNo(true),
+            "no" => Self::YesNo(false),
+            _ => finite(v).map_or_else(|| Self::Atom(v.to_owned()), Self::Number),
+        }
+    }
+}
+/// An explicitly declared edge or reference, with optional literal coefficient/level.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Relation {
+    pub field: String,
+    pub target: String,
+    pub coefficient: Option<f64>,
+}
+/// Immediate scalar fields and numeric subfields, preserving repetitions in encounter order.
+/// `numeric_blocks` flattens only immediate numeric children of each named block; consult the
+/// source AST instead for the boundaries, conditionals, dependencies and unknown mechanics.
+/// Nothing here is an effective value after inheritance, modifiers, technology or DLC rules.
+#[derive(Debug)]
+pub struct Definition {
+    pub id: String,
+    pub kind: Kind,
+    pub file: usize,
+    pub outer: usize,
+    pub inner: usize,
+    pub literals: BTreeMap<String, Vec<Literal>>,
+    pub numeric_blocks: BTreeMap<String, BTreeMap<String, Vec<f64>>>,
+    pub relations: Vec<Relation>,
+}
+#[derive(Debug)]
+pub struct Source {
+    pub path: String,
+    pub ast: Vec<Entry>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchFilter {
+    pub name: String,
+    pub values: Vec<String>,
+    pub file: usize,
+    pub outer: usize,
+}
+#[derive(Debug, Default)]
+pub struct Catalog {
+    pub files: Vec<Source>,
+    pub definitions: Vec<Definition>,
+    pub errors: Vec<String>,
+    pub attempted: usize,
+    pub non_utf8: usize,
+    pub empty_files: Vec<String>,
+    pub search_filters: Vec<SearchFilter>,
+}
+fn finite(raw: &str) -> Option<f64> {
+    raw.parse::<f64>().ok().filter(|n| n.is_finite())
+}
+fn assignment(e: &Entry) -> Option<(&str, &Value)> {
+    match e {
+        Entry::Assign { key, op, value } if op == "=" => Some((key, value)),
+        _ => None,
+    }
+}
+fn block(v: &Value) -> Option<&[Entry]> {
+    match v {
+        Value::Block(items) => Some(items),
+        _ => None,
+    }
+}
+fn atom(v: &Value) -> Option<&str> {
+    match v {
+        Value::Atom(a) => Some(a),
+        _ => None,
+    }
+}
+fn named_atom<'a>(items: &'a [Entry], key: &str) -> Option<&'a str> {
+    items
+        .iter()
+        .filter_map(assignment)
+        .find(|(k, _)| *k == key)
+        .and_then(|(_, v)| atom(v))
+}
+fn definition_key(key: &str) -> bool {
+    !key.starts_with('@')
+        && !matches!(
+            key,
+            "limit" | "allowed" | "dlc_allowed" | "conditional" | "if" | "else" | "else_if"
+        )
+}
+fn relation(out: &mut Vec<Relation>, field: &str, target: &str, coefficient: Option<f64>) {
+    out.push(Relation {
+        field: field.to_owned(),
+        target: target.to_owned(),
+        coefficient,
+    });
+}
+fn relations_for(field: &str, value: &Value, out: &mut Vec<Relation>) {
+    if matches!(field, "archetype" | "parent") {
+        if let Some(a) = atom(value) {
+            relation(out, field, a, None)
+        }
+        return;
+    }
+    if matches!(field, "path" | "enable_building") {
+        if let Some(items) = block(value) {
+            let (target, coeff) = if field == "path" {
+                ("leads_to_tech", "research_cost_coeff")
+            } else {
+                ("building", "level")
+            };
+            if let Some(a) = named_atom(items, target) {
+                relation(out, field, a, named_atom(items, coeff).and_then(finite))
+            }
+        }
+        return;
+    }
+    if matches!(
+        field,
+        "enable_equipments"
+            | "enable_equipment_modules"
+            | "enable_subunits"
+            | "enable_buildings"
+            | "XOR"
+            | "xor"
+            | "upgrades"
+            | "dependencies"
+    ) {
+        match value {
+            Value::Atom(a) => relation(out, field, a, None),
+            Value::Block(items) => {
+                for e in items {
+                    match e {
+                        Entry::Bare(Value::Atom(a)) => relation(out, field, a, None),
+                        Entry::Assign {
+                            key,
+                            op,
+                            value: Value::Atom(a),
+                        } if field == "dependencies" && op == "=" => {
+                            relation(out, field, key, finite(a))
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+impl Definition {
+    fn new(
+        id: &str,
+        kind: Kind,
+        file: usize,
+        outer: usize,
+        inner: usize,
+        entries: &[Entry],
+    ) -> Self {
+        let mut d = Self {
+            id: id.into(),
+            kind,
+            file,
+            outer,
+            inner,
+            literals: BTreeMap::new(),
+            numeric_blocks: BTreeMap::new(),
+            relations: Vec::new(),
+        };
+        for (field, val) in entries.iter().filter_map(assignment) {
+            if let Some(a) = atom(val) {
+                d.literals
+                    .entry(field.to_owned())
+                    .or_default()
+                    .push(Literal::parse(a));
+            }
+            if let Some(items) = block(val) {
+                for (key, v) in items.iter().filter_map(assignment) {
+                    if let Some(n) = atom(v).and_then(finite) {
+                        d.numeric_blocks
+                            .entry(field.to_owned())
+                            .or_default()
+                            .entry(key.to_owned())
+                            .or_default()
+                            .push(n);
+                    }
+                }
+            }
+            relations_for(field, val, &mut d.relations);
+        }
+        d
+    }
+    /// A single last explicit numeric declaration. Returns None if absent or nonliteral.
+    /// Repeated declarations are available uncollapsed via `literals`.
+    pub fn last_number(&self, field: &str) -> Option<f64> {
+        match self.literals.get(field)?.last()? {
+            Literal::Number(n) => Some(*n),
+            _ => None,
+        }
+    }
+    pub fn last_atom(&self, field: &str) -> Option<&str> {
+        match self.literals.get(field)?.last()? {
+            Literal::Atom(a) => Some(a),
+            _ => None,
+        }
+    }
+    pub fn last_boolean(&self, field: &str) -> Option<bool> {
+        match self.literals.get(field)?.last()? {
+            Literal::YesNo(v) => Some(*v),
+            _ => None,
+        }
+    }
+}
+fn files_in(p: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(p).map_err(|e| format!("{}: {e}", p.display()))? {
+        let e = entry.map_err(|e| e.to_string())?;
+        let ft = e.file_type().map_err(|e| e.to_string())?;
+        if ft.is_file()
+            && e.path()
+                .extension()
+                .is_some_and(|s| s.eq_ignore_ascii_case("txt"))
+        {
+            files.push(e.path())
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+impl Catalog {
+    pub fn from_text(kind: Kind, path: &str, text: &str) -> Self {
+        let mut c = Self::default();
+        c.add_text(kind, path, text);
+        c
+    }
+    fn add_text(&mut self, kind: Kind, path: &str, text: &str) {
+        self.attempted += 1;
+        let ast = match parse(text) {
+            Ok(x) => x,
+            Err(e) => {
+                self.errors.push(format!("{path}: {e}"));
+                return;
+            }
+        };
+        let file = self.files.len();
+        let mut containers = 0;
+        let mut filters = 0;
+        if ast.is_empty() {
+            self.empty_files.push(path.to_owned());
+        }
+        for (outer, e) in ast.iter().enumerate() {
+            if let Some((name, v)) = assignment(e) {
+                if kind == Kind::Equipment && name == "search_filters" {
+                    filters += 1;
+                    let parsed = block(v).and_then(|items| {
+                        let name = named_atom(items, "name")?.to_owned();
+                        let values = items
+                            .iter()
+                            .filter_map(assignment)
+                            .find(|(k, _)| *k == "values")
+                            .and_then(|(_, v)| block(v))?;
+                        let values: Option<Vec<String>> = values
+                            .iter()
+                            .map(|e| {
+                                if let Entry::Bare(Value::Atom(a)) = e {
+                                    Some(a.clone())
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect();
+                        Some(SearchFilter {
+                            name,
+                            values: values?,
+                            file,
+                            outer,
+                        })
+                    });
+                    match parsed {
+                        Some(filter) => self.search_filters.push(filter),
+                        None => self
+                            .errors
+                            .push(format!("{path}: malformed search_filters block")),
+                    };
+                    continue;
+                }
+                if name != kind.container() {
+                    continue;
+                }
+                if let Some(items) = block(v) {
+                    containers += 1;
+                    for (inner, i) in items.iter().enumerate() {
+                        if let Some((id, v)) = assignment(i) {
+                            if definition_key(id) {
+                                if let Some(fields) = block(v) {
+                                    self.definitions.push(Definition::new(
+                                        id, kind, file, outer, inner, fields,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if containers == 0 && filters == 0 && !ast.is_empty() {
+            self.errors.push(format!(
+                "{path}: expected {} block not found",
+                kind.container()
+            ));
+        }
+        self.files.push(Source {
+            path: path.to_owned(),
+            ast,
+        });
+    }
+    /// Reads only the explicit original definition directories, separately by kind. Subdirectories
+    /// under equipment belong to modules/upgrades, not equipment definitions. Malformed files are
+    /// reported and left out instead of silently recovered. Never writes to the game directory.
+    pub fn load(root: &Path) -> Result<Self, String> {
+        let mut c = Self::default();
+        for kind in Kind::ALL {
+            let dir = root.join(kind.directory());
+            for p in files_in(&dir)? {
+                let rel = p.strip_prefix(root).unwrap_or(&p).to_string_lossy();
+                match fs::read(&p) {
+                    Ok(bytes) => match String::from_utf8(bytes) {
+                        Ok(text) => c.add_text(kind, &rel, &text),
+                        Err(_) => {
+                            c.attempted += 1;
+                            c.non_utf8 += 1;
+                            c.errors
+                                .push(format!("{rel}: invalid UTF-8, no lossy interpretation"));
+                        }
+                    },
+                    Err(e) => {
+                        c.attempted += 1;
+                        c.errors.push(format!("{rel}: {e}"));
+                    }
+                }
+            }
+        }
+        Ok(c)
+    }
+    /// All declarations with this ID. No override or DLC precedence guessed.
+    pub fn find(&self, kind: Kind, id: &str) -> Vec<&Definition> {
+        self.definitions
+            .iter()
+            .filter(|d| d.kind == kind && d.id == id)
+            .collect()
+    }
+    pub fn raw_definition(&self, d: &Definition) -> Option<&[Entry]> {
+        let entry = self.files.get(d.file)?.ast.get(d.outer)?;
+        let (k, v) = assignment(entry)?;
+        if k != d.kind.container() {
+            return None;
+        }
+        let (k, v) = assignment(block(v)?.get(d.inner)?)?;
+        if k != d.id {
+            return None;
+        }
+        block(v)
+    }
+    pub fn count(&self, kind: Kind) -> usize {
+        self.definitions.iter().filter(|d| d.kind == kind).count()
+    }
+    pub fn duplicate_ids(&self) -> BTreeMap<(Kind, String), usize> {
+        let mut counts = BTreeMap::new();
+        for d in &self.definitions {
+            *counts.entry((d.kind, d.id.clone())).or_default() += 1
+        }
+        counts.retain(|_, n| *n > 1);
+        counts
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn loads_only_definitions_and_preserves_expression() {
+        let c = Catalog::from_text(
+            Kind::Building,
+            "example.txt",
+            "@factor=0.15 buildings={ limit={has_dlc=x} factory={base_cost=7200 level_cap={state_max=20 shares_slots=yes} repair_speed_factor=@factor dlc_allowed={has_dlc=x}}}",
+        );
+        assert_eq!(c.count(Kind::Building), 1);
+        let ds = c.find(Kind::Building, "factory");
+        assert_eq!(ds.len(), 1);
+        let d = ds[0];
+        assert_eq!(d.literals["base_cost"], vec![Literal::Number(7200.0)]);
+        assert_eq!(
+            d.literals["repair_speed_factor"],
+            vec![Literal::Atom("@factor".into())]
+        );
+        assert_eq!(d.numeric_blocks["level_cap"]["state_max"], vec![20.0]);
+        assert!(c.raw_definition(d).is_some());
+        assert_eq!(c.files.len(), 1);
+    }
+    #[test]
+    fn records_repeated_tech_paths_and_parent() {
+        let c = Catalog::from_text(
+            Kind::Technology,
+            "tech.txt",
+            "technologies={a={path={leads_to_tech=b research_cost_coeff=1} path={leads_to_tech=c research_cost_coeff=.5} enable_equipments={x y} dependencies={z=1}}}",
+        );
+        let ds = c.find(Kind::Technology, "a");
+        let d = ds[0];
+        assert_eq!(d.relations.len(), 5);
+        assert!(
+            d.relations
+                .iter()
+                .any(|r| r.field == "path" && r.target == "c" && r.coefficient == Some(0.5))
+        );
+        assert!(
+            d.relations.iter().any(|r| r.field == "dependencies"
+                && r.target == "z"
+                && r.coefficient == Some(1.0))
+        );
+        let e = Catalog::from_text(
+            Kind::Equipment,
+            "eq.txt",
+            "equipments={x={archetype=base parent=previous resources={steel=2}}}",
+        );
+        let d = e.find(Kind::Equipment, "x")[0];
+        assert_eq!(d.relations.len(), 2);
+        assert_eq!(d.numeric_blocks["resources"]["steel"], vec![2.0]);
+    }
+    #[test]
+    fn malformed_script_not_silently_counted() {
+        let c = Catalog::from_text(Kind::Building, "bad.txt", "buildings={x={cost=1}");
+        assert_eq!(c.attempted, 1);
+        assert_eq!(c.errors.len(), 1);
+        assert_eq!(c.definitions.len(), 0);
+    }
+}
+
+#[cfg(test)]
+mod file_classification_tests {
+    use super::*;
+    #[test]
+    fn comment_only_and_filters_are_legitimate_non_definition_sources() {
+        let empty = Catalog::from_text(Kind::Equipment, "empty.txt", "#equipments={x={}}\n");
+        assert_eq!(empty.empty_files.len(), 1);
+        assert!(empty.errors.is_empty());
+        assert_eq!(empty.files.len(), 1);
+        let c = Catalog::from_text(
+            Kind::Equipment,
+            "filters.txt",
+            "search_filters={name=air values={x y}} search_filters={name=second values={z}}",
+        );
+        assert_eq!(c.search_filters.len(), 2);
+        assert_eq!(c.search_filters[0].name, "air");
+        assert_eq!(c.search_filters[0].values, vec!["x", "y"]);
+        assert!(c.errors.is_empty());
+        assert!(c.definitions.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod duplicate_tests {
+    use super::*;
+    #[test]
+    fn repeated_fields_and_ids_are_not_merged() {
+        let c = Catalog::from_text(
+            Kind::Technology,
+            "tech.txt",
+            "technologies={a={research_cost=1 research_cost=2}} technologies={a={research_cost=3}}",
+        );
+        assert_eq!(c.count(Kind::Technology), 2);
+        assert_eq!(
+            c.duplicate_ids().get(&(Kind::Technology, "a".into())),
+            Some(&2)
+        );
+        let found = c.find(Kind::Technology, "a");
+        assert_eq!(
+            found[0].literals["research_cost"],
+            vec![Literal::Number(1.0), Literal::Number(2.0)]
+        );
+        assert_eq!(found[0].last_number("research_cost"), Some(2.0));
+        assert_eq!(found[1].last_number("research_cost"), Some(3.0));
+        assert!(c.raw_definition(found[0]).is_some());
+        assert!(c.raw_definition(found[1]).is_some());
+    }
+}
+
+/// Read-only numeric declarations in the directly assigned `NDefines.NProduction`
+/// table of one caller-selected Lua source file. This is not a Lua evaluator,
+/// mod override resolver, or a model of effective production, energy, or efficiency.
+///
+/// Only a single `NDefines = { ... }` constructor is accepted. Its sibling
+/// sections are lexically skipped as balanced tables; strings and comments
+/// do not create declarations. The direct NProduction entries must be unique
+/// named finite decimal literals, with an optional unary minus. Expressions,
+/// computed keys, nested production values and post-constructor statements
+/// are errors, not interpreted values. Unlisted fields remain unknown.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ProductionParameters {
+    values: BTreeMap<String, f64>,
+}
+
+impl ProductionParameters {
+    /// Bound source size, including whitespace and comments.
+    pub const MAX_SOURCE_BYTES: usize = 4 * 1024 * 1024;
+
+    pub fn load(path: &Path) -> Result<Self, String> {
+        use std::io::Read;
+        let input = fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut buf = String::new();
+        input
+            .take(Self::MAX_SOURCE_BYTES as u64 + 1)
+            .read_to_string(&mut buf)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        Self::from_text(&buf).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    pub fn from_text(text: &str) -> Result<Self, String> {
+        if text.len() > Self::MAX_SOURCE_BYTES {
+            return Err("production source exceeds size limit".into());
+        }
+        let mut lexer = DefinesLexer::new(text.strip_prefix('\u{feff}').unwrap_or(text));
+        if lexer.required()? != DefinesToken::Name("NDefines") {
+            return Err("expected NDefines constructor".into());
+        }
+        lexer.expect(b'=')?;
+        lexer.expect(b'{')?;
+        let mut sections = std::collections::BTreeSet::new();
+        let mut result = None;
+        loop {
+            let key = lexer.required()?;
+            if key == DefinesToken::Punct(b'}') {
+                break;
+            }
+            let DefinesToken::Name(section) = key else {
+                return Err("expected named NDefines section".into());
+            };
+            if !sections.insert(section) {
+                return Err(format!("duplicate NDefines section: {section}"));
+            }
+            lexer.expect(b'=')?;
+            lexer.expect(b'{')?;
+            if section == "NProduction" {
+                result = Some(Self::read_entries(&mut lexer)?);
+            } else {
+                lexer.skip_table()?;
+            }
+            match lexer.required()? {
+                DefinesToken::Punct(b'}') => break,
+                DefinesToken::Punct(b',' | b';') => (),
+                _ => return Err("expected NDefines section separator".into()),
+            }
+        }
+        while let Some(token) = lexer.next()? {
+            if token != DefinesToken::Punct(b';') {
+                return Err("unexpected statement after NDefines constructor".into());
+            }
+        }
+        result.ok_or_else(|| "missing NProduction table".into())
+    }
+
+    fn read_entries(lexer: &mut DefinesLexer<'_>) -> Result<Self, String> {
+        let mut values = BTreeMap::new();
+        loop {
+            let token = lexer.required()?;
+            if token == DefinesToken::Punct(b'}') {
+                break;
+            }
+            let DefinesToken::Name(name) = token else {
+                return Err("expected literal named NProduction field".into());
+            };
+            lexer.expect(b'=')?;
+            let token = lexer.required()?;
+            let negative = token == DefinesToken::Punct(b'-');
+            let token = if negative { lexer.required()? } else { token };
+            let DefinesToken::Number(raw) = token else {
+                return Err(format!("NProduction.{name} is not a numeric literal"));
+            };
+            let mut number = finite(raw)
+                .ok_or_else(|| format!("NProduction.{name} has invalid numeric literal"))?;
+            if negative {
+                number = -number;
+            }
+            if values.insert(name.to_owned(), number).is_some() {
+                return Err(format!("duplicate NProduction field: {name}"));
+            }
+            match lexer.required()? {
+                DefinesToken::Punct(b'}') => break,
+                DefinesToken::Punct(b',' | b';') => (),
+                _ => {
+                    return Err(format!(
+                        "NProduction.{name} is not a single numeric literal"
+                    ));
+                }
+            }
+        }
+        Ok(Self { values })
+    }
+
+    /// Literal value as declared, without unit conversion or inferred defaults.
+    pub fn get(&self, field: &str) -> Option<f64> {
+        self.values.get(field).copied()
+    }
+
+    pub fn values(&self) -> &BTreeMap<String, f64> {
+        &self.values
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DefinesToken<'a> {
+    Name(&'a str),
+    Number(&'a str),
+    Quoted,
+    Punct(u8),
+}
+
+struct DefinesLexer<'a> {
+    source: &'a str,
+    pos: usize,
+}
+
+impl<'a> DefinesLexer<'a> {
+    const MAX_DEPTH: usize = 128;
+
+    fn new(source: &'a str) -> Self {
+        Self { source, pos: 0 }
+    }
+
+    fn next(&mut self) -> Result<Option<DefinesToken<'a>>, String> {
+        let bytes = self.source.as_bytes();
+        loop {
+            while bytes.get(self.pos).is_some_and(u8::is_ascii_whitespace) {
+                self.pos += 1;
+            }
+            if !bytes[self.pos..].starts_with(b"--") {
+                break;
+            }
+            self.pos += 2;
+            if self.long_string()? {
+                continue;
+            }
+            while bytes
+                .get(self.pos)
+                .is_some_and(|b| *b != b'\n' && *b != b'\r')
+            {
+                self.pos += 1;
+            }
+        }
+        let Some(&byte) = bytes.get(self.pos) else {
+            return Ok(None);
+        };
+        let start = self.pos;
+        if byte == b'[' && self.long_string()? {
+            return Ok(Some(DefinesToken::Quoted));
+        }
+        if byte == b'\'' || byte == b'"' {
+            self.pos += 1;
+            while let Some(&current) = bytes.get(self.pos) {
+                self.pos += 1;
+                if current == byte {
+                    return Ok(Some(DefinesToken::Quoted));
+                }
+                if current == b'\\' {
+                    if self.pos == bytes.len() {
+                        break;
+                    }
+                    let escaped = bytes[self.pos];
+                    self.pos += 1;
+                    if escaped == b'\r' && bytes.get(self.pos) == Some(&b'\n') {
+                        self.pos += 1;
+                    }
+                } else if current == b'\r' || current == b'\n' {
+                    return Err("unescaped newline in quoted defines string".into());
+                }
+            }
+            return Err("unterminated quoted defines string".into());
+        }
+        if byte.is_ascii_alphabetic() || byte == b'_' {
+            self.pos += 1;
+            while bytes
+                .get(self.pos)
+                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            {
+                self.pos += 1;
+            }
+            return Ok(Some(DefinesToken::Name(&self.source[start..self.pos])));
+        }
+        if byte.is_ascii_digit()
+            || (byte == b'.' && bytes.get(self.pos + 1).is_some_and(u8::is_ascii_digit))
+        {
+            self.digits();
+            if bytes.get(self.pos) == Some(&b'.') {
+                self.pos += 1;
+                self.digits();
+            }
+            if matches!(bytes.get(self.pos), Some(b'e' | b'E')) {
+                self.pos += 1;
+                if matches!(bytes.get(self.pos), Some(b'+' | b'-')) {
+                    self.pos += 1;
+                }
+                let begin = self.pos;
+                self.digits();
+                if begin == self.pos {
+                    return Err("invalid exponent in defines number".into());
+                }
+            }
+            return Ok(Some(DefinesToken::Number(&self.source[start..self.pos])));
+        }
+        if !byte.is_ascii() {
+            return Err(format!("non-ASCII token at byte {start}"));
+        }
+        self.pos += 1;
+        Ok(Some(DefinesToken::Punct(byte)))
+    }
+
+    fn digits(&mut self) {
+        while self
+            .source
+            .as_bytes()
+            .get(self.pos)
+            .is_some_and(u8::is_ascii_digit)
+        {
+            self.pos += 1;
+        }
+    }
+
+    /// Consume a Lua long bracket string/comment if an opener is present.
+    fn long_string(&mut self) -> Result<bool, String> {
+        let bytes = self.source.as_bytes();
+        if bytes.get(self.pos) != Some(&b'[') {
+            return Ok(false);
+        }
+        let mut end = self.pos + 1;
+        while bytes.get(end) == Some(&b'=') {
+            end += 1;
+        }
+        if bytes.get(end) != Some(&b'[') {
+            return Ok(false);
+        }
+        let equals = end - self.pos - 1;
+        if equals > Self::MAX_DEPTH {
+            return Err("long bracket delimiter too large".into());
+        }
+        self.pos = end + 1;
+        while let Some(&byte) = bytes.get(self.pos) {
+            if byte == b']' {
+                let start = self.pos + 1;
+                let end = start + equals;
+                if bytes.get(end) == Some(&b']') && bytes[start..end].iter().all(|&b| b == b'=') {
+                    self.pos = end + 1;
+                    return Ok(true);
+                }
+            }
+            self.pos += 1;
+        }
+        Err("unterminated long bracket string or comment".into())
+    }
+
+    fn required(&mut self) -> Result<DefinesToken<'a>, String> {
+        self.next()?
+            .ok_or_else(|| "unexpected end of defines source".into())
+    }
+
+    fn expect(&mut self, wanted: u8) -> Result<(), String> {
+        if self.required()? == DefinesToken::Punct(wanted) {
+            Ok(())
+        } else {
+            Err(format!(
+                "expected '{}' at byte {}",
+                char::from(wanted),
+                self.pos
+            ))
+        }
+    }
+
+    /// Ignore an unrelated literal table's interior, never evaluating it.
+    fn skip_table(&mut self) -> Result<(), String> {
+        let mut closes = vec![b'}'];
+        while !closes.is_empty() {
+            match self.required()? {
+                DefinesToken::Punct(open @ (b'{' | b'[' | b'(')) => {
+                    if closes.len() >= Self::MAX_DEPTH {
+                        return Err("defines nesting limit exceeded".into());
+                    }
+                    closes.push(match open {
+                        b'{' => b'}',
+                        b'[' => b']',
+                        _ => b')',
+                    });
+                }
+                DefinesToken::Punct(close @ (b'}' | b']' | b')')) => {
+                    if closes.pop() != Some(close) {
+                        return Err("mismatched defines delimiters".into());
+                    }
+                }
+                _ => (),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Names the exact source field and matching definition category. Building base
+/// and per-level extra cost are separate observations, never combined. Equipment
+/// build IC belongs to its own category, not a shared construction budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CostField {
+    BuildingBase,
+    BuildingPerLevelExtra,
+    EquipmentIc,
+}
+
+impl CostField {
+    pub const fn kind(self) -> Kind {
+        match self {
+            Self::BuildingBase | Self::BuildingPerLevelExtra => Kind::Building,
+            Self::EquipmentIc => Kind::Equipment,
+        }
+    }
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::BuildingBase => "base_cost",
+            Self::BuildingPerLevelExtra => "per_level_extra_cost",
+            Self::EquipmentIc => "build_cost_ic",
+        }
+    }
+}
+
+/// A directly observed decimal literal, in exact thousandths of its raw source
+/// field units. Not an effective cost: no inheritance, module changes,
+/// availability, level escalation, modifiers, or DLC precedence is evaluated.
+#[derive(Debug)]
+pub struct DeclaredCost<'a> {
+    pub field: CostField,
+    pub definition: &'a Definition,
+    pub source_path: &'a str,
+    pub raw: &'a str,
+    pub milli_units: u64,
+    /// Other catalog parse errors may conceal further definitions. This
+    /// observation is unique only among successfully indexed definitions.
+    pub catalog_errors: usize,
+}
+
+/// Preserve distinct reasons that no single exact literal can be observed.
+#[derive(Debug)]
+pub enum CostLookup<'a> {
+    MissingDefinition,
+    AmbiguousDefinition { count: usize },
+    InvalidSource,
+    MissingField,
+    AmbiguousField { count: usize },
+    NonLiteralField { raw: Option<&'a str> },
+    UnrepresentableLiteral { raw: &'a str },
+    Literal(DeclaredCost<'a>),
+}
+
+impl Catalog {
+    /// Observe the exact selected definition's immediate cost field, checking
+    /// source AST and repeated assignments. A missing child field remains
+    /// unknown even when its archetype or parent declares a cost. Results do
+    /// not validate whether the item can be built or selected in gameplay.
+    pub fn declared_cost(&self, field: CostField, id: &str) -> CostLookup<'_> {
+        let candidates = self.find(field.kind(), id);
+        let definition = match candidates.as_slice() {
+            [] => return CostLookup::MissingDefinition,
+            [definition] => *definition,
+            _ => {
+                return CostLookup::AmbiguousDefinition {
+                    count: candidates.len(),
+                };
+            }
+        };
+        let Some(source) = self.files.get(definition.file) else {
+            return CostLookup::InvalidSource;
+        };
+        let Some(entries) = self.raw_definition(definition) else {
+            return CostLookup::InvalidSource;
+        };
+        let fields: Vec<_> = entries
+            .iter()
+            .filter(|entry| matches!(entry, Entry::Assign { key, .. } if key == field.key()))
+            .collect();
+
+        let entry = match fields.as_slice() {
+            [] => return CostLookup::MissingField,
+            [entry] => *entry,
+            _ => {
+                return CostLookup::AmbiguousField {
+                    count: fields.len(),
+                };
+            }
+        };
+        let Entry::Assign { op, value, .. } = entry else {
+            return CostLookup::InvalidSource;
+        };
+        let raw = atom(value);
+        let Some(raw) = raw.filter(|_| op == "=") else {
+            return CostLookup::NonLiteralField { raw };
+        };
+        let milli_units = match exact_cost_milli(raw) {
+            Ok(n) => n,
+            Err(CostParseIssue::NonDecimal) => {
+                return CostLookup::NonLiteralField { raw: Some(raw) };
+            }
+            Err(CostParseIssue::Unrepresentable) => {
+                return CostLookup::UnrepresentableLiteral { raw };
+            }
+        };
+        CostLookup::Literal(DeclaredCost {
+            field,
+            definition,
+            source_path: &source.path,
+            raw,
+            milli_units,
+            catalog_errors: self.errors.len(),
+        })
+    }
+}
+
+enum CostParseIssue {
+    NonDecimal,
+    Unrepresentable,
+}
+
+/// Accept nonnegative ordinary decimal atoms exactly representable at 1/1000
+/// resolution. Never round, truncate, or use floating arithmetic for the value.
+fn exact_cost_milli(raw: &str) -> Result<u64, CostParseIssue> {
+    use CostParseIssue::*;
+    let unsigned = raw
+        .strip_prefix('-')
+        .or_else(|| raw.strip_prefix('+'))
+        .unwrap_or(raw);
+    let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+    if (whole.is_empty() && fraction.is_empty())
+        || !whole.bytes().all(|b| b.is_ascii_digit())
+        || !fraction.bytes().all(|b| b.is_ascii_digit())
+    {
+        // Other numeric spellings may be Lua/Clausewitz literals but are
+        // intentionally unsupported in this exact decimal representation.
+        return Err(if raw.parse::<f64>().is_ok() {
+            Unrepresentable
+        } else {
+            NonDecimal
+        });
+    }
+    if raw.starts_with('-') {
+        return Err(Unrepresentable);
+    }
+    let fraction = fraction.trim_end_matches('0');
+    if fraction.len() > 3 {
+        return Err(Unrepresentable);
+    }
+    let whole: u64 = if whole.is_empty() {
+        0
+    } else {
+        whole.parse().map_err(|_| Unrepresentable)?
+    };
+    let fraction_value: u64 = if fraction.is_empty() {
+        0
+    } else {
+        fraction.parse().map_err(|_| Unrepresentable)?
+    };
+    let fraction_milli = fraction_value * [1_000, 100, 10, 1][fraction.len()];
+    whole
+        .checked_mul(1_000)
+        .and_then(|n| n.checked_add(fraction_milli))
+        .ok_or(Unrepresentable)
+}
+
+/// Exact arithmetic on explicitly supplied cost and available budget. The caller
+/// establishes that both are observed amounts in the same accounting units.
+/// No cost lookup, factory allocation, inheritance, production modifier,
+/// resource/energy/efficiency penalty, construction level, clock, completed
+/// equipment count, or game rule follows from this accounting identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ObservedBudget {
+    pub unit_cost_milli: u64,
+    pub requested_quantity: u64,
+    pub available_milli: u64,
+    pub requested_cost_milli: u64,
+    pub remaining_milli: u64,
+    pub shortfall_milli: u64,
+}
+
+impl ObservedBudget {
+    pub fn calculate(
+        unit_cost_milli: u64,
+        requested_quantity: u64,
+        available_milli: u64,
+    ) -> Result<Self, String> {
+        let requested_cost_milli = unit_cost_milli
+            .checked_mul(requested_quantity)
+            .ok_or("requested cost exceeds exact accounting range")?;
+        Ok(Self {
+            unit_cost_milli,
+            requested_quantity,
+            available_milli,
+            requested_cost_milli,
+            remaining_milli: available_milli.saturating_sub(requested_cost_milli),
+            shortfall_milli: requested_cost_milli.saturating_sub(available_milli),
+        })
+    }
+}

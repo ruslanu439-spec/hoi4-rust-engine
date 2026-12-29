@@ -1,0 +1,45 @@
+# Explicit repository allowlist. Local analysis, original assets, saves, builds,
+# desktop state, and verification logs are not included in the Git repository.
+/*
+!/.gitignore
+!/Cargo.toml
+!/Cargo.lock
+!/README.md
+!/src/
+/src/*
+!/src/*.rs
+!/tests/
+/tests/*
+!/tests/*.rs
+!/examples/
+/examples/*
+!/examples/*.rs
+!/examples/*.txt
+!/docs/
+/docs/*
+!/docs/PROJECT_STATUS.md
+!/tools/
+/tools/*
+!/tools/jomini_verify/
+/tools/jomini_verify/*
+!/tools/jomini_verify/Cargo.toml
+!/tools/jomini_verify/Cargo.lock
+!/tools/jomini_verify/README.md
+!/tools/jomini_verify/src/
+/tools/jomini_verify/src/*
+!/tools/jomini_verify/src/*.rs
+!/tools/jomini_verify/tests/
+/tools/jomini_verify/tests/*
+!/tools/jomini_verify/tests/*.rs
+# Never commit local credentials or game data, even inside allowed folders.
+*.hoi4
+*.zip
+*.exe
+*.dll
+*.bin
+*.bmp
+*.gpr
+*.rep
+*.pem
+*.key
+.env*

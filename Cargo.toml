@@ -1,0 +1,11 @@
+[package]
+name = "hoi4-data-engine"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+default = ["jomini-fast"]
+jomini-fast = ["dep:jomini"]
+
+[dependencies]
+jomini = { version = "=0.39.0", default-features = false, optional = true }

@@ -1,0 +1,678 @@
+//! Read-only pulse declarations from installed common/on_actions. Scheduling and
+//! scope are explicit caller observations, not reconstructed engine behavior.
+use crate::{
+    effects::{self, HaltReason, RuntimeFacts},
+    runtime::RuntimeWorld,
+    scheduler::{CivilCalendar, ClockLabel, DateLabel, GameHour, TimingError},
+    script::{self, Entry, Value},
+    triggers::Scope,
+};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Period {
+    Startup,
+    Daily,
+    Weekly,
+    Monthly,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hook {
+    pub period: Period,
+    pub tag: Option<String>,
+}
+
+fn literal_tag(tag: &str) -> bool {
+    tag.len() == 3
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+}
+fn classify(name: &str) -> Result<Option<Hook>, ()> {
+    for (base, period) in [
+        ("on_startup", Period::Startup),
+        ("on_daily", Period::Daily),
+        ("on_weekly", Period::Weekly),
+        ("on_monthly", Period::Monthly),
+    ] {
+        if name == base {
+            return Ok(Some(Hook { period, tag: None }));
+        }
+        if let Some(suffix) = name.strip_prefix(base).and_then(|s| s.strip_prefix('_')) {
+            return if period != Period::Startup && literal_tag(suffix) {
+                Ok(Some(Hook {
+                    period,
+                    tag: Some(suffix.to_owned()),
+                }))
+            } else {
+                Err(())
+            };
+        }
+    }
+    Ok(None)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceRef {
+    pub path: PathBuf,
+    pub wrapper: usize,
+    pub member: usize,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShapeIssue {
+    InvalidDeclaration,
+    InvalidEffect { member: usize },
+    UnsupportedMember { member: usize },
+    MissingEffects,
+}
+#[derive(Debug)]
+pub struct Declaration {
+    pub hook: Hook,
+    pub source: SourceRef,
+    /// Exact immediate member positions in the source declaration (zero-based).
+    pub effect_members: Vec<usize>,
+    /// Any issue blocks projection of the entire declaration; recognized effects
+    /// remain available for read-only inspection, never partial execution.
+    pub issues: Vec<ShapeIssue>,
+    file: usize,
+}
+impl Declaration {
+    pub fn verified_shape(&self) -> bool {
+        self.issues.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IndexError {
+    DuplicatePath,
+    Parse(String),
+    InvalidRoot {
+        root: usize,
+    },
+    InvalidHookEntry {
+        root: usize,
+        member: usize,
+    },
+    InvalidPulseName {
+        root: usize,
+        member: usize,
+        name: String,
+    },
+}
+#[derive(Debug)]
+struct SourceFile {
+    path: PathBuf,
+    ast: Vec<Entry>,
+}
+#[derive(Debug, Default)]
+pub struct PulseCatalog {
+    files: Vec<SourceFile>,
+    declarations: Vec<Declaration>,
+    other_hooks: usize,
+}
+
+impl PulseCatalog {
+    /// Index a caller-selected file, atomically. Repetitions are retained as
+    /// separate declarations in caller file/AST order; no game override rules.
+    pub fn add_text(&mut self, path: impl AsRef<Path>, text: &str) -> Result<(), IndexError> {
+        let path = path.as_ref();
+        if self.files.iter().any(|file| file.path == path) {
+            return Err(IndexError::DuplicatePath);
+        }
+        let ast = script::parse(text).map_err(IndexError::Parse)?;
+        let mut declarations = Vec::new();
+        let mut other_hooks = 0;
+        for (root, entry) in ast.iter().enumerate() {
+            let Entry::Assign {
+                key,
+                op,
+                value: Value::Block(members),
+            } = entry
+            else {
+                return Err(IndexError::InvalidRoot { root });
+            };
+            if key != "on_actions" || op != "=" {
+                return Err(IndexError::InvalidRoot { root });
+            }
+            for (member, hook_entry) in members.iter().enumerate() {
+                let Entry::Assign { key, op, value } = hook_entry else {
+                    return Err(IndexError::InvalidHookEntry { root, member });
+                };
+                let Some(hook) = classify(key).map_err(|_| IndexError::InvalidPulseName {
+                    root,
+                    member,
+                    name: key.clone(),
+                })?
+                else {
+                    other_hooks += 1;
+                    continue;
+                };
+                let mut declaration = Declaration {
+                    hook,
+                    source: SourceRef {
+                        path: path.to_owned(),
+                        wrapper: root,
+                        member,
+                    },
+                    effect_members: Vec::new(),
+                    issues: Vec::new(),
+                    file: self.files.len(),
+                };
+                if let ("=", Value::Block(body)) = (op.as_str(), value) {
+                    for (position, effect) in body.iter().enumerate() {
+                        match effect {
+                            Entry::Assign {
+                                key,
+                                op,
+                                value: Value::Block(_),
+                            } if key == "effect" && op == "=" => {
+                                declaration.effect_members.push(position)
+                            }
+                            Entry::Assign { key, .. } if key == "effect" => declaration
+                                .issues
+                                .push(ShapeIssue::InvalidEffect { member: position }),
+                            _ => declaration
+                                .issues
+                                .push(ShapeIssue::UnsupportedMember { member: position }),
+                        }
+                    }
+                    if declaration.effect_members.is_empty() {
+                        declaration.issues.push(ShapeIssue::MissingEffects);
+                    }
+                } else {
+                    declaration.issues.push(ShapeIssue::InvalidDeclaration);
+                }
+                declarations.push(declaration);
+            }
+        }
+        self.files.push(SourceFile {
+            path: path.to_owned(),
+            ast,
+        });
+        self.declarations.extend(declarations);
+        self.other_hooks += other_hooks;
+        Ok(())
+    }
+    pub fn declarations(&self) -> &[Declaration] {
+        &self.declarations
+    }
+    pub fn other_hooks(&self) -> usize {
+        self.other_hooks
+    }
+    pub fn file_count(&self) -> usize {
+        self.files.len()
+    }
+    /// Inspect one preserved effect block by declaration and effect ordinal.
+    /// This remains available on incomplete declarations; use preview to verify.
+    pub fn effect_entries(&self, declaration: usize, effect: usize) -> Option<&[Entry]> {
+        let d = self.declarations.get(declaration)?;
+        let wrapper = block(self.files.get(d.file)?.ast.get(d.source.wrapper)?)?;
+        let members = block(wrapper.get(d.source.member)?)?;
+        block(members.get(*d.effect_members.get(effect)?)?)
+    }
+    fn checked_declaration(
+        &self,
+        declaration: usize,
+        scope: &PulseScope,
+    ) -> Result<&Declaration, PlanError> {
+        let d = self
+            .declarations
+            .get(declaration)
+            .ok_or(PlanError::MissingDeclaration)?;
+        if !d.verified_shape() {
+            return Err(PlanError::UnverifiedShape);
+        }
+        if !scope.valid()
+            || d.hook
+                .tag
+                .as_ref()
+                .is_some_and(|tag| !matches!(scope, PulseScope::Country(actual) if actual == tag))
+        {
+            return Err(PlanError::ScopeMismatch);
+        }
+        Ok(d)
+    }
+    /// Project all preserved blocks in source order onto a clone of explicit
+    /// caller facts. On any halt no projected facts are returned. This does
+    /// not claim that the engine would actually call this hook in this scope.
+    pub fn preview(
+        &self,
+        declaration: usize,
+        scope: &PulseScope,
+        facts: &RuntimeFacts,
+    ) -> Result<Preview, PreviewError> {
+        self.preview_with_observations(declaration, scope, facts, None, None)
+    }
+
+    /// Preview with explicit immutable world-global observations; the returned
+    /// projected scope owns only its local facts, not these observations.
+    pub fn preview_with_global_flags(
+        &self,
+        declaration: usize,
+        scope: &PulseScope,
+        facts: &RuntimeFacts,
+        global_flags: &BTreeMap<String, bool>,
+    ) -> Result<Preview, PreviewError> {
+        self.preview_with_observations(declaration, scope, facts, None, Some(global_flags))
+    }
+
+    /// A caller-selected calendar supplies a date only within this cloned
+    /// projection. No externally visible world facts are modified by preview.
+    fn preview_with_observations(
+        &self,
+        declaration: usize,
+        scope: &PulseScope,
+        facts: &RuntimeFacts,
+        occurrence_date: Option<DateLabel>,
+        global_flags: Option<&BTreeMap<String, bool>>,
+    ) -> Result<Preview, PreviewError> {
+        let d = self
+            .checked_declaration(declaration, scope)
+            .map_err(PreviewError::Plan)?;
+        if !scope.matches(facts) {
+            return Err(PreviewError::Plan(PlanError::ScopeMismatch));
+        }
+        let mut projected = facts.clone();
+        if let Some(date) = occurrence_date {
+            projected.triggers.observed_date = Some(date);
+        }
+        let mut applied = 0;
+        let mut selected_branches = 0;
+        for effect in 0..d.effect_members.len() {
+            let body = self
+                .effect_entries(declaration, effect)
+                .ok_or(PreviewError::Plan(PlanError::UnverifiedShape))?;
+            let report = match global_flags {
+                Some(flags) => effects::execute_with_global_flags(body, &mut projected, flags),
+                None => effects::execute(body, &mut projected),
+            };
+            if let Some(halt) = report.halt {
+                return Err(PreviewError::Halt {
+                    effect,
+                    member: d.effect_members[effect],
+                    reason: halt.reason,
+                    path: halt.path,
+                });
+            }
+            applied += report.applied;
+            selected_branches += report.selected_branches;
+        }
+        Ok(Preview {
+            projected,
+            applied,
+            selected_branches,
+        })
+    }
+}
+fn block(entry: &Entry) -> Option<&[Entry]> {
+    if let Entry::Assign {
+        op,
+        value: Value::Block(entries),
+        ..
+    } = entry
+        && op == "="
+    {
+        Some(entries)
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PulseScope {
+    Country(String),
+    State(u32),
+}
+impl PulseScope {
+    fn valid(&self) -> bool {
+        match self {
+            Self::Country(tag) => literal_tag(tag),
+            Self::State(id) => *id != 0,
+        }
+    }
+    fn matches(&self, facts: &RuntimeFacts) -> bool {
+        match self {
+            Self::Country(tag) => {
+                facts.triggers.scope == Scope::Country
+                    && facts.triggers.country.tag.as_ref() == Some(tag)
+            }
+            Self::State(id) => {
+                facts.triggers.scope == Scope::State && facts.triggers.state.id == Some(*id)
+            }
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Schedule {
+    Once(GameHour),
+    /// Explicit recurrence in caller hours, available only for daily/weekly
+    /// declarations. No automatic first hour, day boundary or interval.
+    Repeat {
+        first: GameHour,
+        interval_hours: u64,
+        last: GameHour,
+    },
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Selection {
+    pub declaration: usize,
+    pub scope: PulseScope,
+    pub schedule: Schedule,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanError {
+    MissingDeclaration,
+    UnverifiedShape,
+    ScopeMismatch,
+    InvalidSchedule,
+    UnverifiedRecurrence,
+    /// Explicit calendar runners cannot mix in independently observed dates.
+    ConflictingDateObservation,
+}
+#[derive(Debug)]
+pub struct Preview {
+    pub projected: RuntimeFacts,
+    pub applied: usize,
+    pub selected_branches: usize,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreviewError {
+    Plan(PlanError),
+    Halt {
+        effect: usize,
+        member: usize,
+        reason: HaltReason,
+        path: Vec<usize>,
+    },
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Occurrence {
+    pub due: GameHour,
+    pub selection: usize,
+    pub declaration: usize,
+    pub scope: PulseScope,
+}
+/// Bounded lazy queue: one entry per caller selection. Equal due hours use
+/// caller selection order (stable across recurrences), not inferred game order.
+#[derive(Debug)]
+pub struct PulsePlan<'a> {
+    catalog: &'a PulseCatalog,
+    pending: BTreeMap<(GameHour, usize), Selection>,
+}
+impl<'a> PulsePlan<'a> {
+    pub fn new(catalog: &'a PulseCatalog, selections: Vec<Selection>) -> Result<Self, PlanError> {
+        let mut pending = BTreeMap::new();
+        for (ordinal, selection) in selections.into_iter().enumerate() {
+            let d = catalog.checked_declaration(selection.declaration, &selection.scope)?;
+            let due = match selection.schedule {
+                Schedule::Once(due) => due,
+                Schedule::Repeat {
+                    first,
+                    interval_hours,
+                    last,
+                } => {
+                    if !matches!(d.hook.period, Period::Daily | Period::Weekly) {
+                        return Err(PlanError::UnverifiedRecurrence);
+                    }
+                    if interval_hours == 0 || first > last {
+                        return Err(PlanError::InvalidSchedule);
+                    }
+                    first
+                }
+            };
+            pending.insert((due, ordinal), selection);
+        }
+        Ok(Self { catalog, pending })
+    }
+    pub fn pending_series(&self) -> usize {
+        self.pending.len()
+    }
+    pub fn next_due_at(&self) -> Option<GameHour> {
+        self.pending.first_key_value().map(|(&(due, _), _)| due)
+    }
+    /// Pop at most one occurrence and enqueue the next explicit recurrence (if
+    /// any). Overflow cannot generate an in-range future occurrence.
+    pub fn pop_due(&mut self, through: GameHour) -> Option<Occurrence> {
+        if self.next_due_at()? > through {
+            return None;
+        }
+        let ((due, selection), series) = self.pending.pop_first()?;
+        let occurrence = Occurrence {
+            due,
+            selection,
+            declaration: series.declaration,
+            scope: series.scope.clone(),
+        };
+        if let Schedule::Repeat {
+            interval_hours,
+            last,
+            ..
+        } = series.schedule
+            && let Ok(next) = due.checked_add(interval_hours)
+            && next <= last
+        {
+            self.pending.insert((next, selection), series);
+        }
+        Some(occurrence)
+    }
+    pub fn preview(
+        &self,
+        occurrence: &Occurrence,
+        facts: &RuntimeFacts,
+    ) -> Result<Preview, PreviewError> {
+        self.catalog
+            .preview(occurrence.declaration, &occurrence.scope, facts)
+    }
+    pub fn preview_with_global_flags(
+        &self,
+        occurrence: &Occurrence,
+        facts: &RuntimeFacts,
+        global_flags: &BTreeMap<String, bool>,
+    ) -> Result<Preview, PreviewError> {
+        self.catalog.preview_with_global_flags(
+            occurrence.declaration,
+            &occurrence.scope,
+            facts,
+            global_flags,
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PulseReceipt {
+    pub occurrence: Occurrence,
+    pub applied: usize,
+    pub selected_branches: usize,
+}
+#[derive(Debug, PartialEq, Eq)]
+pub struct PulseAdvance {
+    pub receipts: Vec<PulseReceipt>,
+    pub reached_end: bool,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PulseRunIssue {
+    MissingScope,
+    Calendar(TimingError),
+    Preview(PreviewError),
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PulseFailure {
+    pub occurrence: Occurrence,
+    pub issue: PulseRunIssue,
+}
+#[derive(Debug, PartialEq, Eq)]
+pub enum PulseRunError {
+    ZeroBudget,
+    Backwards {
+        now: GameHour,
+        end: GameHour,
+    },
+    Halted {
+        failure: PulseFailure,
+        /// Receipts committed during this call before the failure. On later
+        /// attempts against the sticky failure, this is always empty.
+        receipts: Vec<PulseReceipt>,
+    },
+}
+
+/// Execute only explicitly selected, preplanned local pulses against a single
+/// evolving world. No original calendar, automatic hook dispatch, DLC policy,
+/// scope routing or cross-world effects are inferred. Each occurrence is its
+/// own atomic projection; a failed occurrence permanently stops this runner.
+#[derive(Debug)]
+pub struct PulseRunner<'a> {
+    plan: PulsePlan<'a>,
+    world: RuntimeWorld,
+    now: GameHour,
+    failure: Option<PulseFailure>,
+    calendar: Option<CivilCalendar>,
+}
+impl<'a> PulseRunner<'a> {
+    pub fn new(
+        world: RuntimeWorld,
+        catalog: &'a PulseCatalog,
+        selections: Vec<Selection>,
+    ) -> Result<Self, PlanError> {
+        Ok(Self {
+            plan: PulsePlan::new(catalog, selections)?,
+            world,
+            now: GameHour(0),
+            failure: None,
+            calendar: None,
+        })
+    }
+    /// Fix an explicit civil epoch/leap policy for this runner. Dates already
+    /// present in the supplied world are rejected, never mixed with the
+    /// calendar. Only each explicitly scheduled occurrence's own due-hour date
+    /// is supplied to its draft; no date is published into committed facts.
+    /// No automatic on_actions dispatch or original HOI4 calendar is assumed.
+    pub fn new_with_calendar(
+        world: RuntimeWorld,
+        catalog: &'a PulseCatalog,
+        selections: Vec<Selection>,
+        calendar: CivilCalendar,
+    ) -> Result<Self, PlanError> {
+        if world
+            .countries
+            .values()
+            .chain(world.states.values())
+            .any(|f| f.triggers.observed_date.is_some())
+        {
+            return Err(PlanError::ConflictingDateObservation);
+        }
+        let mut runner = Self::new(world, catalog, selections)?;
+        runner.calendar = Some(calendar);
+        Ok(runner)
+    }
+    pub fn world(&self) -> &RuntimeWorld {
+        &self.world
+    }
+    pub fn into_world(self) -> RuntimeWorld {
+        self.world
+    }
+    pub fn now(&self) -> GameHour {
+        self.now
+    }
+    pub fn failure(&self) -> Option<&PulseFailure> {
+        self.failure.as_ref()
+    }
+    /// Number of queued series, including those that cannot run after a failure.
+    pub fn pending_series(&self) -> usize {
+        self.plan.pending_series()
+    }
+    /// Next queued occurrence. A sticky failure, if present, prevents dispatch.
+    pub fn next_due_at(&self) -> Option<GameHour> {
+        self.plan.next_due_at()
+    }
+
+    /// Process at most max_occurrences in caller scheduling order. If due work
+    /// remains through end, keep the clock at the last processed occurrence;
+    /// otherwise advance to end. A failure rolls back just that occurrence,
+    /// retains earlier commits and stops permanently at the failed hour.
+    pub fn advance_budgeted(
+        &mut self,
+        end: GameHour,
+        max_occurrences: usize,
+    ) -> Result<PulseAdvance, PulseRunError> {
+        if let Some(failure) = &self.failure {
+            return Err(PulseRunError::Halted {
+                failure: failure.clone(),
+                receipts: Vec::new(),
+            });
+        }
+        if end < self.now {
+            return Err(PulseRunError::Backwards { now: self.now, end });
+        }
+        if max_occurrences == 0 {
+            return Err(PulseRunError::ZeroBudget);
+        }
+        let mut receipts = Vec::new();
+        while receipts.len() < max_occurrences {
+            let Some(occurrence) = self.plan.pop_due(end) else {
+                break;
+            };
+            self.now = occurrence.due;
+            let global_flags = &self.world.global_flags;
+            let facts = match &occurrence.scope {
+                PulseScope::Country(tag) => self.world.countries.get_mut(tag),
+                PulseScope::State(id) => self.world.states.get_mut(id),
+            };
+            let result = match facts {
+                Some(facts) => self
+                    .calendar
+                    .as_ref()
+                    .map(|calendar| {
+                        ClockLabel::from_hour(occurrence.due, calendar).map(|clock| clock.date)
+                    })
+                    .transpose()
+                    .map_err(PulseRunIssue::Calendar)
+                    .and_then(|date| {
+                        self.plan
+                            .catalog
+                            .preview_with_observations(
+                                occurrence.declaration,
+                                &occurrence.scope,
+                                facts,
+                                date,
+                                Some(global_flags),
+                            )
+                            .map(|mut preview| {
+                                // A calendar date is ephemeral for this occurrence.
+                                // Do not leave behind a stale observation when the
+                                // runner advances, idles, or processes another scope.
+                                if date.is_some() {
+                                    preview.projected.triggers.observed_date = None;
+                                }
+                                *facts = preview.projected;
+                                (preview.applied, preview.selected_branches)
+                            })
+                            .map_err(PulseRunIssue::Preview)
+                    }),
+                None => Err(PulseRunIssue::MissingScope),
+            };
+            match result {
+                Ok((applied, selected_branches)) => receipts.push(PulseReceipt {
+                    occurrence,
+                    applied,
+                    selected_branches,
+                }),
+                Err(issue) => {
+                    let failure = PulseFailure { occurrence, issue };
+                    self.failure = Some(failure.clone());
+                    return Err(PulseRunError::Halted { failure, receipts });
+                }
+            }
+        }
+        let reached_end = self.plan.next_due_at().is_none_or(|due| due > end);
+        if reached_end {
+            self.now = end;
+        }
+        Ok(PulseAdvance {
+            receipts,
+            reached_end,
+        })
+    }
+}

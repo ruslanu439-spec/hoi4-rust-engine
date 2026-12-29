@@ -1,0 +1,1262 @@
+use hoi4_data_engine::{WorldMap, script::audit_original_scripts, topology::Topology};
+use std::{path::PathBuf, process::ExitCode, time::Instant};
+const PULSE_PLAN_USAGE: &str = "Usage: hoi4-data-engine <installation> --pulse-plan-calendar <plan.txt> <epoch YYYY.M.D> <gregorian|noleap>\nPlan lines: <declaration_index> <TAG> <first_hour> <interval_hours> <last_hour>. Zero interval requires equal first/last (one shot); blank and # comment lines allowed. Explicit caller order for ties; no original dispatch inferred. Limits: 1 MiB plan, 4096 selections, 1000000 occurrences; receipt batches <= 4096.";
+fn main() -> ExitCode {
+    let mut args = std::env::args_os().skip(1);
+    let Some(arg) = args.next() else {
+        eprintln!(
+            "Usage: hoi4-data-engine <original HOI4 installation directory> [--all | --catalogs | --snapshot | --country-history | --characters | --audit-scripts | --runtime-check | --map-preview <new.bmp> | --save-info <save> | --save-scan <save> [max_bytes] | --save-observe <save> | --timeline-save <save> <script> <hour> | --timeline <script> <hour> | --timeline-layered <script> <hour> --layer <root> <descriptor> ... | --pulse-catalog | --pulse-run <index> <tag> <first> <interval> <last> | --pulse-run-save <save> <index> <tag> <first> <interval> <last> | --pulse-run-calendar <index> <tag> <epoch> <gregorian|noleap> <first> <interval> <last> | --pulse-plan-calendar <plan.txt> <epoch> <gregorian|noleap>]"
+        );
+        eprintln!("{PULSE_PLAN_USAGE}");
+        return ExitCode::from(2);
+    };
+    let flags: Vec<_> = args.collect();
+    if flags.iter().any(|a| a == "--pulse-plan-calendar") {
+        if flags.len() != 4 || flags[0] != "--pulse-plan-calendar" {
+            eprintln!("{PULSE_PLAN_USAGE}");
+            return ExitCode::from(2);
+        }
+        match run_pulse_plan_cli(std::path::Path::new(&arg), &flags) {
+            Ok(()) => return ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("Pulse plan CLI failed: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    if flags.iter().any(|a| {
+        a == "--pulse-catalog"
+            || a == "--pulse-run"
+            || a == "--pulse-run-save"
+            || a == "--pulse-run-calendar"
+    }) {
+        if !((flags.len() == 1 && flags[0] == "--pulse-catalog")
+            || (flags.len() == 6 && flags[0] == "--pulse-run")
+            || (flags.len() == 7 && flags[0] == "--pulse-run-save")
+            || (flags.len() == 8 && flags[0] == "--pulse-run-calendar"))
+        {
+            eprintln!(
+                "Usage: hoi4-data-engine <installation> --pulse-catalog | --pulse-run <index> <tag> <first> <interval> <last> | --pulse-run-save <save> <index> <tag> <first> <interval> <last> | --pulse-run-calendar <index> <tag> <epoch> <gregorian|noleap> <first> <interval> <last>"
+            );
+            return ExitCode::from(2);
+        }
+        match run_pulse_cli(std::path::Path::new(&arg), &flags) {
+            Ok(()) => return ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("Pulse CLI failed: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    if flags
+        .iter()
+        .any(|a| a == "--save-observe" || a == "--timeline-save")
+    {
+        let observe = flags.len() == 2 && flags[0] == "--save-observe";
+        let timeline = flags.len() == 4 && flags[0] == "--timeline-save";
+        if !observe && !timeline {
+            eprintln!(
+                "Usage: hoi4-data-engine <installation> --save-observe <save> | --timeline-save <save> <script> <hour>"
+            );
+            return ExitCode::from(2);
+        }
+        let hour = if timeline {
+            let Some(hour) = flags[3].to_str().and_then(|v| v.parse::<u64>().ok()) else {
+                eprintln!("--timeline-save requires a nonnegative whole hour");
+                return ExitCode::from(2);
+            };
+            hour
+        } else {
+            0
+        };
+        let observed = match hoi4_data_engine::saves::restore_save(
+            std::path::Path::new(&flags[1]),
+            &Default::default(),
+        ) {
+            Ok(value) => value,
+            Err(error) => {
+                eprintln!("Save observation failed: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
+        println!(
+            "Save format: {:?}; recorded date: {:?}; recorded version: {:?}",
+            observed.format, observed.summary.metadata.date, observed.summary.metadata.version
+        );
+        println!(
+            "Observed save scopes: {} countries, {} states",
+            observed.world.countries.len(),
+            observed.world.states.len()
+        );
+        println!(
+            "Explicit supported observations only; partial world, not a restored campaign. No version or mod compatibility implied."
+        );
+        if observe {
+            return ExitCode::SUCCESS;
+        }
+        match run_timeline_world(
+            observed.world,
+            std::path::Path::new(&flags[2]),
+            hour,
+            "Observed save timeline",
+        ) {
+            Ok(()) => return ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("Save timeline failed: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    if flags.iter().any(|a| a == "--timeline-layered") {
+        if flags.len() < 6
+            || flags[0] != "--timeline-layered"
+            || (flags.len() - 3) % 3 != 0
+            || flags[3..].chunks_exact(3).any(|part| part[0] != "--layer")
+        {
+            eprintln!(
+                "Usage: hoi4-data-engine <installation> --timeline-layered <script> <hour> --layer <root> <descriptor> ..."
+            );
+            return ExitCode::from(2);
+        }
+        let Some(hour) = flags[2].to_str().and_then(|v| v.parse::<u64>().ok()) else {
+            eprintln!("--timeline-layered requires a nonnegative whole hour");
+            return ExitCode::from(2);
+        };
+        match run_layered_timeline(
+            std::path::Path::new(&arg),
+            std::path::Path::new(&flags[1]),
+            hour,
+            &flags[3..],
+        ) {
+            Ok(()) => return ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("Layered timeline failed: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    if flags.iter().any(|a| a == "--timeline") {
+        if flags.len() != 3 || flags[0] != "--timeline" {
+            eprintln!("Usage: hoi4-data-engine <installation> --timeline <script> <hour>");
+            return ExitCode::from(2);
+        }
+        let Some(hour) = flags[2].to_str().and_then(|v| v.parse::<u64>().ok()) else {
+            eprintln!("--timeline requires a nonnegative whole hour");
+            return ExitCode::from(2);
+        };
+        match run_original_timeline(
+            std::path::Path::new(&arg),
+            std::path::Path::new(&flags[1]),
+            hour,
+        ) {
+            Ok(()) => return ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("Timeline failed: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    if flags.iter().any(|a| a == "--save-scan") {
+        if !matches!(flags.len(), 2 | 3) || flags[0] != "--save-scan" {
+            eprintln!("Usage: hoi4-data-engine <installation> --save-scan <save> [max_bytes]");
+            return ExitCode::from(2);
+        }
+        let limit = if let Some(raw) = flags.get(2) {
+            let Some(bytes) = raw
+                .to_str()
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|b| *b > 0)
+            else {
+                eprintln!("--save-scan requires a positive byte budget");
+                return ExitCode::from(2);
+            };
+            bytes
+        } else {
+            512 * 1024 * 1024
+        };
+        match hoi4_data_engine::saves::scan_text_save(std::path::Path::new(&flags[1]), limit) {
+            Ok(summary) => {
+                println!("HOI4 text save structural validation");
+                println!("Bytes: {}", summary.bytes);
+                println!("Top-level entries: {}", summary.top_level_entries);
+                println!("Entries: {}", summary.entries);
+                println!("Blocks: {}", summary.blocks);
+                println!("Maximum depth: {}", summary.max_depth);
+                println!(
+                    "Recorded date: {:?}; recorded version: {:?}",
+                    summary.metadata.date, summary.metadata.version
+                );
+                println!(
+                    "Structural validation only; --save-observe reads supported explicit facts."
+                );
+                return ExitCode::SUCCESS;
+            }
+            Err(e) => {
+                eprintln!("Save scan failed: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    if let Some(i) = flags.iter().position(|a| a == "--save-info") {
+        let Some(path) = flags.get(i + 1) else {
+            eprintln!("--save-info requires a save path");
+            return ExitCode::from(2);
+        };
+        match hoi4_data_engine::saves::inspect_save(std::path::Path::new(path)) {
+            Ok(info) => {
+                println!(
+                    "Save format: {:?}; recorded-version check: {:?}",
+                    info.format,
+                    info.compatibility_for("1.20.2.1")
+                );
+                if let Some(meta) = info.metadata {
+                    println!(
+                        "Recorded date: {:?}; recorded version: {:?}",
+                        meta.date, meta.version
+                    );
+                }
+                println!("Game-state restore not implemented; original save unchanged.");
+                return ExitCode::SUCCESS;
+            }
+            Err(e) => {
+                eprintln!("Save inspection failed: {e:?}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    let export_path = if let Some(i) = flags.iter().position(|a| a == "--map-preview") {
+        match flags.get(i + 1) {
+            Some(p) => Some(PathBuf::from(p)),
+            None => {
+                eprintln!("--map-preview requires a new output file path");
+                return ExitCode::from(2);
+            }
+        }
+    } else {
+        None
+    };
+    let runtime_check = flags.iter().any(|a| a == "--runtime-check");
+    let all = flags.iter().any(|a| a == "--all");
+    let catalogs = all || flags.iter().any(|a| a == "--catalogs");
+    let audit = all || flags.iter().any(|a| a == "--audit-scripts");
+    let snapshot = all || flags.iter().any(|a| a == "--snapshot");
+    let country_history = all || flags.iter().any(|a| a == "--country-history");
+    let characters = all || flags.iter().any(|a| a == "--characters");
+    let root = PathBuf::from(arg);
+    let start = Instant::now();
+    let world = match WorldMap::load(&root) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("Load failed: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    println!(
+        "Original HOI4 map: {} x {} pixels",
+        world.raster.width, world.raster.height
+    );
+    println!("Province definitions: {}", world.provinces.len());
+    println!(
+        "Provinces present on raster: {}",
+        world.pixels_by_province.len()
+    );
+    println!("State records: {}", world.states.len());
+    println!("Province-to-state links: {}", world.province_to_state.len());
+    println!("Unknown pixel colors: {}", world.unknown_colors.len());
+    println!("Data warnings: {}", world.warnings.len());
+    for w in world.warnings.iter().take(20) {
+        println!("  {w}");
+    }
+    println!(
+        "Map load and validate: {:.3} s",
+        start.elapsed().as_secs_f64()
+    );
+    let ts = Instant::now();
+    let topo = match Topology::load(&root, &world) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("Topology load failed: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    println!("Shared physical borders: {}", topo.physical_borders.len());
+    println!(
+        "Original special adjacency records: {}",
+        topo.special_links.len()
+    );
+    println!("Original railway records: {}", topo.railways.len());
+    println!("Original supply nodes: {}", topo.supply_nodes.len());
+    println!("Topology warnings: {}", topo.warnings.len());
+    for w in topo.warnings.iter().take(20) {
+        println!("  {w}");
+    }
+    println!("Topology load: {:.3} s", ts.elapsed().as_secs_f64());
+    let mut errors = world.warnings.len() + world.unknown_colors.len() + topo.warnings.len();
+    if audit {
+        let t = Instant::now();
+        match audit_original_scripts(&root) {
+            Ok(a) => {
+                println!("Script structural parse: {} / {}", a.parsed, a.attempted);
+                println!("Non UTF-8 files (lossy decode): {}", a.non_utf8);
+                println!("Script parse errors: {}", a.errors.len());
+                for e in a.errors.iter().take(40) {
+                    println!("  {e}");
+                }
+                println!("Script audit: {:.3} s", t.elapsed().as_secs_f64());
+                errors += a.errors.len();
+            }
+            Err(e) => {
+                eprintln!("Script audit failed: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    if snapshot {
+        let t = Instant::now();
+        match hoi4_data_engine::history::Snapshot::load(
+            &root,
+            hoi4_data_engine::history::Date(1936, 1, 1),
+        ) {
+            Ok(s) => {
+                println!(
+                    "1936-01-01 original history state records: {}",
+                    s.states.len()
+                );
+                println!("Country tags: {}", s.country_tags.len());
+                println!(
+                    "States with explicit owner: {}",
+                    s.states.values().filter(|v| v.owner.is_some()).count()
+                );
+                println!("Unknown owner tags: {:?}", s.unknown_owners);
+                println!(
+                    "States with declared resources: {}",
+                    s.states
+                        .values()
+                        .filter(|v| !v.resources.is_empty())
+                        .count()
+                );
+                println!(
+                    "States with declared buildings: {}",
+                    s.states
+                        .values()
+                        .filter(|v| !v.declared_buildings.is_empty())
+                        .count()
+                );
+                println!(
+                    "Province-level declared building records: {}",
+                    s.states
+                        .values()
+                        .map(|v| v.declared_province_buildings.len())
+                        .sum::<usize>()
+                );
+                println!(
+                    "Deferred unimplemented history commands: {}",
+                    s.deferred_commands
+                );
+                println!("Snapshot: {:.3} s", t.elapsed().as_secs_f64());
+                errors += s.unknown_owners.len();
+            }
+            Err(e) => {
+                eprintln!("Snapshot failed: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    if country_history {
+        let t = Instant::now();
+        match hoi4_data_engine::country::CountryDataset::load(
+            &root,
+            hoi4_data_engine::history::Date(1936, 1, 1),
+        ) {
+            Ok(c) => {
+                println!(
+                    "Country history files parsed: {} / {}",
+                    c.snapshots.len(),
+                    c.files
+                );
+                println!(
+                    "Countries with explicit capital: {}",
+                    c.snapshots
+                        .values()
+                        .filter(|v| v.explicit.contains_key("capital"))
+                        .count()
+                );
+                println!(
+                    "Countries with declared political data: {}",
+                    c.snapshots
+                        .values()
+                        .filter(|v| !v.politics.is_empty())
+                        .count()
+                );
+                println!(
+                    "Declared recruited character tokens: {}",
+                    c.snapshots
+                        .values()
+                        .map(|v| v.recruited_character_tokens.len())
+                        .sum::<usize>()
+                );
+                println!(
+                    "Initialized numeric country variables: {}",
+                    c.snapshots
+                        .values()
+                        .map(|v| v.numeric_variables.len())
+                        .sum::<usize>()
+                );
+                println!(
+                    "Declared grand doctrine assignments: {}",
+                    c.snapshots
+                        .values()
+                        .map(|v| v.declared_doctrines.len())
+                        .sum::<usize>()
+                );
+                println!("Country history diagnostics: {}", c.errors.len());
+                for e in &c.errors {
+                    println!("  {e}");
+                }
+                let mut deferred = c.deferred.iter().collect::<Vec<_>>();
+                deferred.sort_by_key(|(k, v)| (std::cmp::Reverse(**v), *k));
+                println!(
+                    "Unsupported country command occurrences: {}",
+                    c.deferred.values().sum::<usize>()
+                );
+                for (k, v) in deferred.into_iter().take(12) {
+                    println!("  {k}: {v}");
+                }
+                errors += c.errors.len();
+            }
+            Err(e) => {
+                eprintln!("Country history failed: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+        for (file, kind) in [
+            ("effects_documentation.md", "Effects"),
+            ("triggers_documentation.md", "Triggers"),
+        ] {
+            match std::fs::read_to_string(root.join("documentation").join(file)) {
+                Ok(md) => {
+                    let r = hoi4_data_engine::registry::parse_registry(&md, kind);
+                    println!(
+                        "Documented {kind}: {} (scope entries: {})",
+                        r.commands.len(),
+                        r.commands.values().map(|s| s.len()).sum::<usize>()
+                    );
+                }
+                Err(e) => {
+                    eprintln!("Registry failed: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        println!(
+            "Country history and registry: {:.3} s",
+            t.elapsed().as_secs_f64()
+        );
+    }
+    if characters {
+        let t = Instant::now();
+        match hoi4_data_engine::characters::CharacterDataset::load(&root) {
+            Ok(c) => {
+                println!("Original character files: {}", c.files);
+                println!("Unique original character tokens: {}", c.definitions.len());
+                println!("Original character declarations: {}", c.declaration_count());
+                println!("Repeated character tokens: {}", c.repeated_tokens());
+                let roles = c
+                    .definitions
+                    .values()
+                    .flatten()
+                    .map(|d| d.roles.values().sum::<usize>())
+                    .sum::<usize>();
+                println!("Explicit character role declarations: {}", roles);
+                println!("Character file diagnostics: {}", c.issues.len());
+                for e in c.issues.iter().take(20) {
+                    println!("  {e}");
+                }
+                errors += c.issues.len();
+                match hoi4_data_engine::country::CountryDataset::load(
+                    &root,
+                    hoi4_data_engine::history::Date(1936, 1, 1),
+                ) {
+                    Ok(countries) => {
+                        let declared = countries
+                            .snapshots
+                            .values()
+                            .flat_map(|s| s.recruited_character_tokens.iter())
+                            .collect::<std::collections::BTreeSet<_>>();
+                        let resolved = declared
+                            .iter()
+                            .filter(|token| c.definitions.contains_key(token.as_str()))
+                            .count();
+                        println!(
+                            "Distinct country history character references matched: {} / {}",
+                            resolved,
+                            declared.len()
+                        );
+                        println!(
+                            "Unresolved character references: {}",
+                            declared.len() - resolved
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!("Country reference check: {e}");
+                        errors += 1;
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("Character data failed: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+        println!(
+            "Character data and reference audit: {:.3} s",
+            t.elapsed().as_secs_f64()
+        );
+    }
+    if catalogs {
+        match report_catalogs(&root, &world, &topo) {
+            Ok(n) => errors += n,
+            Err(e) => {
+                eprintln!("Catalog load failed: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    if runtime_check {
+        let t = Instant::now();
+        match hoi4_data_engine::runtime::RuntimeWorld::load(
+            &root,
+            hoi4_data_engine::history::Date(1936, 1, 1),
+        ) {
+            Ok(w) => {
+                let script = hoi4_data_engine::script::parse("tag=GER has_government=fascism")
+                    .expect("valid built-in check");
+                let state = hoi4_data_engine::script::parse("is_owned_by=GER")
+                    .expect("valid built-in check");
+                println!(
+                    "Explicit runtime: {} countries, {} states",
+                    w.countries.len(),
+                    w.states.len()
+                );
+                println!(
+                    "Original 1936 check GER declared government: {:?}; state 64 owner GER: {:?}",
+                    w.eval_country("GER", &script),
+                    w.eval_state(64, &state)
+                );
+                println!(
+                    "Unresolved history declarations: country={}, state={}; unreadable country files={}",
+                    w.unimplemented_country_commands,
+                    w.unimplemented_state_commands,
+                    w.country_diagnostics.len()
+                );
+                println!(
+                    "Initial facts and trigger checks: {:.3} s (no game tick performed)",
+                    t.elapsed().as_secs_f64()
+                );
+            }
+            Err(e) => {
+                eprintln!("Runtime initialization failed: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    if let Some(path) = export_path {
+        use hoi4_data_engine::{
+            history::{Date, Snapshot},
+            map_preview::{CountryPalette, render_bmp},
+        };
+        let result = (|| -> Result<(), String> {
+            let snapshot = Snapshot::load(&root, Date(1936, 1, 1))?;
+            let palette = CountryPalette::load(&root, &snapshot)?;
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            let stats = render_bmp(&world, &snapshot, &palette, std::io::BufWriter::new(file))?;
+            println!(
+                "Original data map: {}x{}, {} owner tags; created {}",
+                stats.width,
+                stats.height,
+                stats.owner_pixels.len(),
+                path.display()
+            );
+            println!("Data visualization, not an original renderer or simulation.");
+            Ok(())
+        })();
+        if let Err(e) = result {
+            eprintln!("Map preview failed: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
+    if errors == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(3)
+    }
+}
+
+fn report_catalogs(
+    root: &std::path::Path,
+    world: &WorldMap,
+    topo: &Topology,
+) -> Result<usize, String> {
+    use hoi4_data_engine::{
+        events,
+        navigation::{NavigationGraph, PathLayer},
+        production::{Catalog as Production, Kind},
+        ui_resources::{InterfaceIndex, LocalisationIndex},
+        units::{DeclarationKind, UnitsDataset},
+    };
+    let mut diagnostics = 0usize;
+    {
+        let t = Instant::now();
+        let c = events::Catalog::load(root)?;
+        println!(
+            "Original events: {} IDs; {} namespaces; focus IDs: {}; event files: {}/{}; focus files: {}/{}",
+            c.events.len(),
+            c.namespaces.len(),
+            c.focuses.len(),
+            c.parsed_event_files,
+            c.attempted_event_files,
+            c.parsed_focus_files,
+            c.attempted_focus_files
+        );
+        println!(
+            "Event/focus structural diagnostics: {} (not automatically runtime errors)",
+            c.diagnostics.len()
+        );
+        diagnostics += c.diagnostics.len();
+        println!("Events/focus catalog: {:.3} s", t.elapsed().as_secs_f64());
+    }
+    {
+        let t = Instant::now();
+        let u = UnitsDataset::load(root)?;
+        println!(
+            "OOB data files: {}/{}; subunit definition files: {}/{}",
+            u.history.len(),
+            u.history_attempted,
+            u.definition_files.len(),
+            u.definitions_attempted
+        );
+        println!(
+            "Declared division templates: {}, divisions: {}, ships: {}, air equipment: {} (all alternatives, not active units)",
+            u.history_count(DeclarationKind::DivisionTemplate),
+            u.history_count(DeclarationKind::Division),
+            u.history_count(DeclarationKind::Ship),
+            u.history_count(DeclarationKind::AirEquipment)
+        );
+        println!(
+            "Subunit definitions: {}; unit file diagnostics: {}",
+            u.definitions_count(),
+            u.diagnostics.len()
+        );
+        diagnostics += u.diagnostics.len();
+        println!("Units catalog: {:.3} s", t.elapsed().as_secs_f64());
+    }
+    {
+        let t = Instant::now();
+        let p = Production::load(root)?;
+        println!(
+            "Production files: {}/{}; definitions: {}",
+            p.files.len(),
+            p.attempted,
+            p.definitions.len()
+        );
+        for kind in [
+            Kind::Building,
+            Kind::Resource,
+            Kind::Technology,
+            Kind::Equipment,
+            Kind::EquipmentModule,
+            Kind::EquipmentUpgrade,
+        ] {
+            println!("  {kind:?}: {}", p.count(kind));
+        }
+        println!(
+            "Production diagnostics: {}; duplicate groups: {}",
+            p.errors.len(),
+            p.duplicate_ids().len()
+        );
+        diagnostics += p.errors.len();
+        println!("Production catalog: {:.3} s", t.elapsed().as_secs_f64());
+    }
+    {
+        let t = Instant::now();
+        let n = NavigationGraph::load(root, world, topo)?;
+        println!(
+            "Graph vertices: {}; edges (physical): {}; edges (rail): {}",
+            n.province_count(),
+            n.edge_count(PathLayer::Physical),
+            n.edge_count(PathLayer::Rail)
+        );
+        println!(
+            "Special declarations: {}; adjacency rules: {}; graph diagnostics: {}",
+            n.special_links.len(),
+            n.rules.len(),
+            n.diagnostics.len()
+        );
+        diagnostics += n.diagnostics.len();
+        println!(
+            "Static navigation graph: {:.3} s",
+            t.elapsed().as_secs_f64()
+        );
+    }
+    {
+        let t = Instant::now();
+        for lang in ["english", "russian"] {
+            let l = LocalisationIndex::load(root, lang)?;
+            println!(
+                "Localisation {lang}: {}/{} files, {} unique keys, {} diagnostics",
+                l.files_parsed,
+                l.files_seen,
+                l.entries.len(),
+                l.diagnostics.len()
+            );
+            diagnostics += l.diagnostics.len();
+        }
+        let i = InterfaceIndex::load(root)?;
+        println!(
+            "GUI: {}/{}; GFX: {}/{}; controls: {}; sprite declarations: {}",
+            i.gui_parsed,
+            i.gui_files,
+            i.gfx_parsed,
+            i.gfx_files,
+            i.controls.len(),
+            i.sprites.len()
+        );
+        println!(
+            "UI diagnostic files: {}; distinct unresolved sprite references: {}",
+            i.diagnostics.len(),
+            i.unresolved_sprite_refs().len()
+        );
+        diagnostics += i.diagnostics.len();
+        println!("Original UI metadata: {:.3} s", t.elapsed().as_secs_f64());
+    }
+    println!("Catalog data diagnostics total: {diagnostics}");
+    Ok(diagnostics)
+}
+
+fn run_original_timeline(
+    root: &std::path::Path,
+    script: &std::path::Path,
+    end: u64,
+) -> Result<(), String> {
+    use hoi4_data_engine::{history::Date, runtime::RuntimeWorld};
+    let world = RuntimeWorld::load(root, Date(1936, 1, 1))?;
+    run_timeline_world(world, script, end, "Original timeline")
+}
+
+fn run_layered_timeline(
+    base: &std::path::Path,
+    script: &std::path::Path,
+    end: u64,
+    args: &[std::ffi::OsString],
+) -> Result<(), String> {
+    use hoi4_data_engine::{
+        history::Date,
+        mod_overlay::{SubtreeLayer, parse_descriptor_replace_paths},
+        runtime::RuntimeWorld,
+    };
+    use std::io::Read;
+    let mut layers = Vec::new();
+    // Root and descriptor are explicitly selected by the caller; no launcher
+    // path, dependency order, or DLC is inferred. Only literal masks apply.
+    for item in args.chunks_exact(3) {
+        let descriptor = std::path::Path::new(&item[2]);
+        let read = || -> Result<String, String> {
+            let file = std::fs::File::open(descriptor).map_err(|e| e.to_string())?;
+            let mut bytes = Vec::new();
+            file.take(1024 * 1024 + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|e| e.to_string())?;
+            String::from_utf8(bytes).map_err(|e| e.to_string())
+        };
+        let paths = read()
+            .and_then(|text| parse_descriptor_replace_paths(&text))
+            .map_err(|e| format!("descriptor {}: {e}", descriptor.display()))?;
+        layers.push(SubtreeLayer {
+            root: PathBuf::from(&item[1]),
+            replace_subtrees: paths,
+        });
+    }
+    let world = RuntimeWorld::load_with_subtree_replacements(base, &layers, Date(1936, 1, 1))?;
+    run_timeline_world(world, script, end, "Explicit layered timeline")
+}
+
+fn run_timeline_world(
+    world: hoi4_data_engine::runtime::RuntimeWorld,
+    script: &std::path::Path,
+    end: u64,
+    label: &str,
+) -> Result<(), String> {
+    use hoi4_data_engine::{scheduler::GameHour, timeline::Timeline};
+    let source =
+        std::fs::read_to_string(script).map_err(|e| format!("{}: {e}", script.display()))?;
+    println!(
+        "{label}: {} countries, {} states",
+        world.countries.len(),
+        world.states.len()
+    );
+    println!(
+        "Deferred history commands: {} country, {} state; country diagnostics: {}",
+        world.unimplemented_country_commands,
+        world.unimplemented_state_commands,
+        world.country_diagnostics.len()
+    );
+    let mut timeline = Timeline::from_world(world, &source)?;
+    let mut applied = 0u64;
+    loop {
+        let batch = timeline.advance_budgeted(GameHour(end), 4096)?;
+        applied = applied
+            .checked_add(batch.receipts.len() as u64)
+            .ok_or("action count overflow")?;
+        for receipt in &batch.receipts {
+            println!(
+                "  hour {}, script line {}: {} primitive effects",
+                receipt.hour.0, receipt.line, receipt.applied
+            );
+        }
+        if batch.reached_end {
+            break;
+        }
+    }
+    println!(
+        "Hour {}: {} actions applied, {} pending",
+        timeline.now().0,
+        applied,
+        timeline.pending()
+    );
+    println!("In-memory explicit effects only; no gameplay ticks, original game files unchanged.");
+    Ok(())
+}
+
+fn run_pulse_cli(root: &std::path::Path, flags: &[std::ffi::OsString]) -> Result<(), String> {
+    use hoi4_data_engine::{
+        history::Date,
+        on_actions::{PulseRunner, PulseScope, Schedule, Selection},
+        runtime::RuntimeWorld,
+        scheduler::GameHour,
+    };
+    let catalog = load_pulse_catalog(root)?;
+    if flags[0] == "--pulse-catalog" {
+        for (i, d) in catalog.declarations().iter().enumerate() {
+            println!(
+                "{i}: {:?} {:?}; {} effect blocks; shape={}; {} [{}:{}]",
+                d.hook.period,
+                d.hook.tag,
+                d.effect_members.len(),
+                d.verified_shape(),
+                d.source.path.display(),
+                d.source.wrapper,
+                d.source.member
+            );
+        }
+        println!("Read-only declaration index. CLI order is not original hook dispatch order.");
+        return Ok(());
+    }
+    let save_mode = flags[0] == "--pulse-run-save";
+    let calendar_mode = flags[0] == "--pulse-run-calendar";
+    let shift = usize::from(save_mode);
+    let parsed = |i: usize| {
+        flags[i]
+            .to_str()
+            .and_then(|x| x.parse::<u64>().ok())
+            .ok_or_else(|| format!("invalid integer argument {i}"))
+    };
+    let index: usize = parsed(1 + shift)?
+        .try_into()
+        .map_err(|_| "declaration index overflow")?;
+    let tag = flags[2 + shift].to_str().ok_or("non-UTF-8 country tag")?;
+    let time_start = if calendar_mode { 5 } else { 3 + shift };
+    let first = GameHour(parsed(time_start)?);
+    let interval = parsed(time_start + 1)?;
+    let last = GameHour(parsed(time_start + 2)?);
+    let calendar_config = if calendar_mode {
+        Some(parse_pulse_calendar(&flags[3], &flags[4])?)
+    } else {
+        None
+    };
+    let schedule = if interval == 0 && first == last {
+        Schedule::Once(first)
+    } else if interval > 0 && first <= last {
+        Schedule::Repeat {
+            first,
+            interval_hours: interval,
+            last,
+        }
+    } else {
+        return Err(
+            "invalid schedule; use zero interval only for a one-shot equal first/last hour".into(),
+        );
+    };
+    let world = if save_mode {
+        let observed = hoi4_data_engine::saves::restore_save(
+            std::path::Path::new(&flags[1]),
+            &Default::default(),
+        )
+        .map_err(|e| format!("save observation failed: {e}"))?;
+        println!(
+            "Partial observed save world: {} countries, {} states; recorded date {:?}, version {:?}",
+            observed.world.countries.len(),
+            observed.world.states.len(),
+            observed.summary.metadata.date,
+            observed.summary.metadata.version
+        );
+        println!(
+            "Caller-selected installation scripts; saved version/mod compatibility not established."
+        );
+        observed.world
+    } else {
+        RuntimeWorld::load(
+            root,
+            calendar_config
+                .as_ref()
+                .map(|(epoch, _)| *epoch)
+                .unwrap_or(Date(1936, 1, 1)),
+        )?
+    };
+    let selections = vec![Selection {
+        declaration: index,
+        scope: PulseScope::Country(tag.to_owned()),
+        schedule,
+    }];
+    let mut runner = match calendar_config {
+        Some((_, calendar)) => {
+            PulseRunner::new_with_calendar(world, &catalog, selections, calendar)
+        }
+        None => PulseRunner::new(world, &catalog, selections),
+    }
+    .map_err(|e| format!("invalid selected pulse: {e:?}"))?;
+    let (mut count, mut effects) = (0u64, 0u64);
+    loop {
+        let batch = runner
+            .advance_budgeted(last, 4096)
+            .map_err(|e| format!("explicit pulse stopped: {e:?}"))?;
+        count = count
+            .checked_add(batch.receipts.len() as u64)
+            .ok_or("pulse count overflow")?;
+        for receipt in batch.receipts {
+            effects = effects
+                .checked_add(receipt.applied as u64)
+                .ok_or("effect count overflow")?;
+        }
+        if batch.reached_end {
+            break;
+        }
+    }
+    println!(
+        "Committed pulses: {count}; primitive effects: {effects}; hour: {}; pending series: {}",
+        runner.now().0,
+        runner.pending_series()
+    );
+    println!(
+        "Explicit caller schedule and modeled local effects only. No original game tick equivalence or autonomous hook dispatch."
+    );
+    Ok(())
+}
+
+fn load_pulse_catalog(
+    root: &std::path::Path,
+) -> Result<hoi4_data_engine::on_actions::PulseCatalog, String> {
+    use hoi4_data_engine::on_actions::PulseCatalog;
+    let directory = root.join("common/on_actions");
+    let mut paths = Vec::new();
+    for entry in
+        std::fs::read_dir(&directory).map_err(|e| format!("{}: {e}", directory.display()))?
+    {
+        let p = entry.map_err(|e| e.to_string())?.path();
+        if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("txt")) {
+            paths.push(p);
+        }
+    }
+    paths.sort(); // Explicit stable CLI listing order, not game load semantics.
+    if paths.is_empty() {
+        return Err("no on_actions files".into());
+    }
+    let mut catalog = PulseCatalog::default();
+    for p in paths {
+        let text = std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+        catalog
+            .add_text(&p, &text)
+            .map_err(|e| format!("{}: {e:?}", p.display()))?;
+    }
+    println!(
+        "Pulse declarations: {}; other hooks: {}",
+        catalog.declarations().len(),
+        catalog.other_hooks()
+    );
+    Ok(catalog)
+}
+
+fn parse_pulse_calendar(
+    epoch: &std::ffi::OsStr,
+    policy: &std::ffi::OsStr,
+) -> Result<
+    (
+        hoi4_data_engine::history::Date,
+        hoi4_data_engine::scheduler::CivilCalendar,
+    ),
+    String,
+> {
+    use hoi4_data_engine::{
+        history::Date,
+        scheduler::{CivilCalendar, DateLabel, LeapPolicy},
+    };
+    let mut components = epoch.to_str().ok_or("invalid calendar epoch")?.split('.');
+    let year = components
+        .next()
+        .and_then(|x| x.parse::<u32>().ok())
+        .ok_or("invalid epoch year")?;
+    let month = components
+        .next()
+        .and_then(|x| x.parse::<u8>().ok())
+        .ok_or("invalid epoch month")?;
+    let day = components
+        .next()
+        .and_then(|x| x.parse::<u8>().ok())
+        .ok_or("invalid epoch day")?;
+    if components.next().is_some() {
+        return Err("epoch must be YYYY.M.D".into());
+    }
+    let policy = match policy.to_str() {
+        Some("gregorian") => LeapPolicy::Gregorian,
+        Some("noleap") => LeapPolicy::NoLeap,
+        _ => return Err("calendar policy must be gregorian or noleap".into()),
+    };
+    let calendar = CivilCalendar::new(DateLabel::new(year, month, day), policy)
+        .map_err(|e| format!("invalid caller calendar: {e:?}"))?;
+    println!(
+        "Explicit caller calendar: {policy:?}, epoch {year}.{month}.{day}; original game calendar not inferred."
+    );
+    Ok((Date(year, u32::from(month), u32::from(day)), calendar))
+}
+
+const PULSE_PLAN_MAX_BYTES: u64 = 1024 * 1024;
+const PULSE_PLAN_MAX_SELECTIONS: usize = 4096;
+const PULSE_PLAN_MAX_OCCURRENCES: u64 = 1_000_000;
+const PULSE_PLAN_BATCH_SIZE: usize = 4096;
+
+struct PulsePlanRow {
+    line: usize,
+    selection: hoi4_data_engine::on_actions::Selection,
+    last: hoi4_data_engine::scheduler::GameHour,
+}
+
+fn read_pulse_plan(
+    path: &std::path::Path,
+    calendar: &hoi4_data_engine::scheduler::CivilCalendar,
+) -> Result<Vec<PulsePlanRow>, String> {
+    use hoi4_data_engine::{
+        on_actions::{PulseScope, Schedule, Selection},
+        scheduler::{ClockLabel, GameHour},
+    };
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .take(PULSE_PLAN_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if bytes.len() as u64 > PULSE_PLAN_MAX_BYTES {
+        return Err("plan exceeds 1 MiB byte limit".into());
+    }
+    let source = std::str::from_utf8(&bytes).map_err(|e| format!("invalid UTF-8 plan: {e}"))?;
+    let mut rows = Vec::new();
+    let mut total = 0u64;
+    for (index, raw) in source.trim_start_matches('\u{feff}').lines().enumerate() {
+        let line_number = index + 1;
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let fail = |message: &str| format!("plan line {line_number}: {message}");
+        if rows.len() >= PULSE_PLAN_MAX_SELECTIONS {
+            return Err(fail("selection count exceeds 4096"));
+        }
+        let fields: Vec<_> = line.split_whitespace().collect();
+        if fields.len() != 5 {
+            return Err(fail(
+                "expected index TAG first_hour interval_hours last_hour",
+            ));
+        }
+        let num = |token: &str, name: &str| -> Result<u64, String> {
+            if !token.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(fail(&format!(
+                    "invalid {name}; expected an unsigned decimal integer"
+                )));
+            }
+            token
+                .parse()
+                .map_err(|_| fail(&format!("invalid or overflowing {name}")))
+        };
+        let declaration: usize = num(fields[0], "declaration index")?
+            .try_into()
+            .map_err(|_| fail("declaration index overflow"))?;
+        let tag = fields[1];
+        if tag.len() != 3
+            || !tag
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        {
+            return Err(fail("expected a three-character uppercase country tag"));
+        }
+        let first = GameHour(num(fields[2], "first hour")?);
+        let interval = num(fields[3], "interval hours")?;
+        let last = GameHour(num(fields[4], "last hour")?);
+        if first > last || (interval == 0 && first != last) {
+            return Err(fail(
+                "invalid schedule; zero interval requires equal first/last hour",
+            ));
+        }
+        for hour in [first, last] {
+            ClockLabel::from_hour(hour, calendar)
+                .map_err(|e| fail(&format!("hour {} outside caller calendar: {e:?}", hour.0)))?;
+        }
+        let (schedule, count) = if interval == 0 {
+            (Schedule::Once(first), 1)
+        } else {
+            let count = ((last.0 - first.0) / interval)
+                .checked_add(1)
+                .ok_or_else(|| fail("occurrence count overflow"))?;
+            (
+                Schedule::Repeat {
+                    first,
+                    interval_hours: interval,
+                    last,
+                },
+                count,
+            )
+        };
+        total = total
+            .checked_add(count)
+            .filter(|&n| n <= PULSE_PLAN_MAX_OCCURRENCES)
+            .ok_or_else(|| fail("total occurrences exceed 1000000 limit"))?;
+        rows.push(PulsePlanRow {
+            line: line_number,
+            selection: Selection {
+                declaration,
+                scope: PulseScope::Country(tag.to_owned()),
+                schedule,
+            },
+            last,
+        });
+    }
+    if rows.is_empty() {
+        return Err("plan contains no selections".into());
+    }
+    Ok(rows)
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct PulsePlanStats {
+    pulses: u64,
+    effects: u64,
+    branches: u64,
+}
+impl PulsePlanStats {
+    fn add(&mut self, pulses: u64, effects: u64, branches: u64) -> Result<(), String> {
+        self.pulses = self
+            .pulses
+            .checked_add(pulses)
+            .ok_or("pulse count overflow")?;
+        self.effects = self
+            .effects
+            .checked_add(effects)
+            .ok_or("effect count overflow")?;
+        self.branches = self
+            .branches
+            .checked_add(branches)
+            .ok_or("branch count overflow")?;
+        Ok(())
+    }
+}
+fn record_pulse_plan_receipts(
+    stats: &mut [PulsePlanStats],
+    receipts: Vec<hoi4_data_engine::on_actions::PulseReceipt>,
+) -> Result<(), String> {
+    for receipt in receipts {
+        stats
+            .get_mut(receipt.occurrence.selection)
+            .ok_or("invalid receipt selection")?
+            .add(1, receipt.applied as u64, receipt.selected_branches as u64)?;
+    }
+    Ok(())
+}
+fn print_pulse_plan_stats(
+    rows: &[PulsePlanRow],
+    stats: &[PulsePlanStats],
+    runner: &hoi4_data_engine::on_actions::PulseRunner<'_>,
+) -> Result<(), String> {
+    let mut total = PulsePlanStats::default();
+    for (index, (row, stat)) in rows.iter().zip(stats).enumerate() {
+        total.add(stat.pulses, stat.effects, stat.branches)?;
+        println!(
+            "Plan line {} selection {index} declaration {}: committed pulses: {}; primitive effects: {}; selected branches: {}",
+            row.line, row.selection.declaration, stat.pulses, stat.effects, stat.branches
+        );
+    }
+    println!(
+        "Committed pulses: {}; primitive effects: {}; hour: {}; pending series: {}",
+        total.pulses,
+        total.effects,
+        runner.now().0,
+        runner.pending_series()
+    );
+    Ok(())
+}
+fn run_pulse_plan_cli(root: &std::path::Path, flags: &[std::ffi::OsString]) -> Result<(), String> {
+    use hoi4_data_engine::{
+        on_actions::{PulsePlan, PulseRunError, PulseRunner},
+        runtime::RuntimeWorld,
+    };
+    let (epoch, calendar) = parse_pulse_calendar(&flags[2], &flags[3])?;
+    let rows = read_pulse_plan(std::path::Path::new(&flags[1]), &calendar)?;
+    let catalog = load_pulse_catalog(root)?;
+    // Validate each explicit selection before any execution, with line-specific diagnostics.
+    for row in &rows {
+        PulsePlan::new(&catalog, vec![row.selection.clone()])
+            .map_err(|e| format!("plan line {}: invalid selected pulse: {e:?}", row.line))?;
+    }
+    let world = RuntimeWorld::load(root, epoch)?;
+    let end = rows
+        .iter()
+        .map(|r| r.last)
+        .max()
+        .ok_or("plan contains no selections")?;
+    let mut runner = PulseRunner::new_with_calendar(
+        world,
+        &catalog,
+        rows.iter().map(|r| r.selection.clone()).collect(),
+        calendar,
+    )
+    .map_err(|e| format!("invalid pulse plan: {e:?}"))?;
+    let mut stats = vec![PulsePlanStats::default(); rows.len()];
+    loop {
+        match runner.advance_budgeted(end, PULSE_PLAN_BATCH_SIZE) {
+            Ok(batch) => {
+                record_pulse_plan_receipts(&mut stats, batch.receipts)?;
+                if batch.reached_end {
+                    break;
+                }
+            }
+            Err(PulseRunError::Halted { failure, receipts }) => {
+                record_pulse_plan_receipts(&mut stats, receipts)?;
+                print_pulse_plan_stats(&rows, &stats, &runner)?;
+                let line = rows
+                    .get(failure.occurrence.selection)
+                    .ok_or("invalid failed selection")?
+                    .line;
+                return Err(format!(
+                    "explicit pulse stopped at plan line {line}: {failure:?}; prior pulses retained in memory, no replay"
+                ));
+            }
+            Err(e) => return Err(format!("explicit pulse plan stopped: {e:?}")),
+        }
+    }
+    print_pulse_plan_stats(&rows, &stats, &runner)?;
+    println!(
+        "Explicit caller schedule and modeled local effects only. No original game tick equivalence or autonomous hook dispatch."
+    );
+    Ok(())
+}

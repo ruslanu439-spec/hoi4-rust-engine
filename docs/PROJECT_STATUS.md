@@ -1,0 +1,21 @@
+# Project status
+
+Independent Rust compatibility research for data files from a locally installed, legitimate Hearts of Iron IV copy. This repository contains original Rust implementation, synthetic fixtures, and tests. It does not distribute original game binaries/assets, saved games, extracted/decompiled code, or local analysis artifacts.
+
+At the verified 2026-12-29 checkpoint: 365 release tests passed, comprising 297 ordinary and 68 optional tests. The optional tests require local original installation files; point `HOI4_DIR`, `HOI4_INSTALL`, and `HOI4_ROOT` at your own installation.
+
+Implemented bounded capabilities:
+- State/map extraction, explicit history and country facts, strict diagnostic for the incomplete future-dated NOR block (safe 1936 prefix only).
+- Selected text/ZIP save observations; no binary-save conversion or complete campaign restore.
+- Explicit calendar, local event/effect/trigger execution, observed shared global flags, selected pulse plans and sticky rollback diagnostics.
+- Declared economy and costs, observed-budget arithmetic, explicit static-route movement projection, and verified Jomini fast-path with native fallback.
+
+Example on installed data:
+
+```powershell
+cargo run --release --locked --offline -- 'C:\Program Files (x86)\Steam\steamapps\common\Hearts of Iron IV' --pulse-plan-calendar examples/original_1936_pulses.txt 1936.1.1 gregorian
+```
+
+The plan selects eight explicitly scheduled pulse occurrences. Known guards yielded no effect on the initial facts. A separate test demonstrates a stock GER rule changing explicitly supplied synthetic observations. These are bounded projections, not original-engine parity or a full playable simulation. Actual production, supply, combat, AI, original hook dispatch and late-game performance remain unresolved.
+
+Jomini 0.39.0 is enabled by default; `--no-default-features` retains the native loader. Jomini state extraction matched all 1,081 installed original state files with guarded fast path/fallback; performance results apply to parsing only, not the full game.

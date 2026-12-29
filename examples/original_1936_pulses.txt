@@ -1,0 +1,7 @@
+# Explicit selected original catalogue declarations for 1936.1.1, caller Gregorian policy.
+# Index, country tag, first hour, interval hours (0=once), last hour.
+# These are no-op projections under known initial facts, not automatic original dispatch.
+57 AST 24 24 72
+3 GER 24 24 72
+39 ENG 0 0 0
+49 PAL 0 0 0

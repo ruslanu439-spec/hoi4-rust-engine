@@ -1,0 +1,137 @@
+# HOI4 Rust compatibility research — 0.1.0
+
+This standalone Rust project reads the original installed game's province definitions, province image and state files. It does not contain Paradox assets, does not alter HOI4, does not launch a new game, and does not replace hoi4.exe. It is the first data-loading milestone of an independent compatibility engine. Simulation, UI, saves and DLC semantics are not implemented.
+
+## Run (PowerShell)
+
+```powershell
+cargo test --offline
+cargo run --release --offline -- 'C:\Program Files (x86)\Steam\steamapps\common\Hearts of Iron IV'
+```
+
+The command reports counts, raster dimensions, consistency issues, and load time. Successful data loading is not proof of game-performance improvement or gameplay compatibility. Use the original legally installed game locally; no assets are redistributed.
+
+Second data milestone: derives physical pixel borders, loads original special adjacency, railways and supply records, and structurally parses Clausewitz text in common/events/history with --audit-scripts. Structural parsing does not imply game-effect execution, dynamic passability, or save compatibility.
+
+
+Use --snapshot for the initial 1936 state history subset. See docs/PROJECT_STATUS.md for measured compatibility and remaining work; local-only verification notes are not tracked.
+
+
+Opt-in regression test against the original 1.20.2.1 installation:
+```powershell
+$env:HOI4_DIR = 'C:\Program Files (x86)\Steam\steamapps\common\Hearts of Iron IV'
+cargo test --offline --test original_install -- --ignored
+```
+
+
+Local analysis and detailed verification notes are excluded from the source-only repository. See docs/PROJECT_STATUS.md for the current shareable checkpoint. Full original-engine conversion is not complete.
+
+
+## Standalone timeline demo
+
+Run `cargo run --offline --release --example timeline` for the embedded Northern Bay scenario, or pass `-- examples/bay.txt 12` to run the editable file through hour 12 inclusive. No game installation required.
+
+Declare a country with `country BAY` or a region with `state 7`. Each subsequent action has an absolute hour, declared target and one line of effects. Equal hours preserve insertion order. Only explicit actions change facts. The scenario schedules both sides of a shipment separately. There is no automatic trade, production or combat model. A failed action rolls back its own changes and stops that timeline. Run `cargo test --offline --test timeline` for the regression suite.
+
+To run all installation-dependent checks in PowerShell, set `$env:HOI4_DIR` to the installation folder, then run:
+
+```powershell
+$env:HOI4_INSTALL = $env:HOI4_DIR
+$env:HOI4_ROOT = $env:HOI4_DIR
+cargo test --release --offline --no-fail-fast -- --include-ignored
+```
+
+## Run explicit timeline on original 1936 data
+
+```powershell
+cargo run --release --offline -- 'C:\Program Files (x86)\Steam\steamapps\common\Hearts of Iron IV' --timeline examples/original_1936.txt 24
+```
+
+This mode loads the original country and state history before scheduling effects. Scenario lines refer to existing tags and state IDs; `country` and `state` declarations are rejected to prevent replacing original data. The included example runs two explicitly supplied actions and checks original country/state predicates. It reports deferred history and script-action counts, runs in memory only, and does not implement autonomous ticks, AI, original event firing, or save restoration.
+
+## Periodic explicit actions
+
+`every 24 24 8760 GER add_to_variable={counter=1}` schedules one action every 24 hours from hour 24 through the last occurrence at or before 8760. Initialize variables explicitly first. A recurring series holds only its next occurrence in the queue and reuses its parsed effects. Ties use queue insertion order (new recurrence occurrences follow already queued actions). Failed effects roll back and halt. `pending` counts queued entries, not total future occurrences; receipt collection uses memory proportional to executed actions.
+
+Reproducible comparison of eager and periodic scheduling on the installed country roster:
+
+```powershell
+cargo run --release --offline --example timeline_bench -- 'C:\Program Files (x86)\Steam\steamapps\common\Hearts of Iron IV' 365
+```
+
+## Explicit merge-only history layers (library API)
+
+`RuntimeWorld::load_merge_only(base, &[mod_a, mod_b], date)` resolves direct `.txt` files in `common/country_tags`, `history/countries`, and `history/states`: later supplied roots replace identical relative file paths. It refuses ambiguous paths, file/directory collisions, traversal and symbolic-link/reparse escapes; different files declaring duplicate state IDs still error. The no-mod mode is regression-tested against the original initialized history. This is not launcher mod loading: descriptor `replace_path`, dependencies, DLC precedence and other directories remain unsupported. Do not use it as an equivalent loader for a total conversion requiring those rules.
+
+## Streaming save structure scan
+
+```powershell
+cargo run --release --offline -- 'C:\Program Files (x86)\Steam\steamapps\common\Hearts of Iron IV' --save-scan 'C:\path\to\save.hoi4' 536870912
+```
+
+The last optional argument is a positive byte budget (default 512 MiB), including the signature. Scans HOI4txt streams without building a complete AST; counts entries, blocks, maximum depth and recorded metadata. Binary and ZIP are rejected, no campaign restore. The `--timeline` runner processes at most 4096 actions per receipt batch, including periodic actions; API `advance_budgeted` supports other positive budgets, preserving the clock/queue and exact tie order across batches.
+
+## Explicit subtree replacement and atomic runtime actions
+
+`RuntimeWorld::load_with_subtree_replacements(base, layers, date)` accepts caller-ordered `mod_overlay::SubtreeLayer` entries with root-relative directory masks. The masks discard earlier files in the selected subtrees before merging; later layers may add files back. The existing merge-only API remains available. No launcher order, DLC precedence, or original descriptor behavior is inferred.
+
+`RuntimeWorld::execute_batch(&actions)` executes explicit ordered country/state effect blocks against draft copies of only the touched scopes. Missing targets or halted effects abandon the whole batch. This is a caller-controlled transaction, not original game tick behavior.
+
+`EventQueue::checkpoint` (cloning) and `into_checkpoint` (consuming) retain explicitly queued events and the next insertion sequence; `from_checkpoint` validates unique sequence numbers and preserves FIFO ties. This is an in-memory structural API, not the original save format.
+
+`economy::EconomyIndex` incrementally updates explicit state declarations over a fixed roster. It recomputes only affected owners and preserves reference aggregation order, diagnostics and unknowns. It does not calculate actual production, trade or output.
+
+An explicit layered CLI run (only literal `replace_path` masks are read from each descriptor):
+
+```powershell
+cargo run --release --offline -- 'C:\Program Files (x86)\Steam\steamapps\common\Hearts of Iron IV' --timeline-layered examples/original_1936.txt 24 --layer 'C:\path\to\mod' 'C:\path\to\mod\descriptor.mod'
+```
+
+Supply additional `--layer <root> <descriptor>` triples in the exact desired order; both paths are caller-selected. The scenario must reference tags and state IDs in the selected history. The CLI rejects unsafe or unsupported mask declarations; it does not infer launcher settings, dependencies, DLC, or compatibility of arbitrary mods.
+
+## Read supported observations from a saved file
+
+```powershell
+cargo run --release --offline -- 'C:\Program Files (x86)\Steam\steamapps\common\Hearts of Iron IV' --save-observe 'C:\path\to\text-or-zip-save.hoi4'
+cargo run --release --offline -- 'C:\Program Files (x86)\Steam\steamapps\common\Hearts of Iron IV' --timeline-save 'C:\path\to\text-or-zip-save.hoi4' 'C:\path\to\explicit-scenario.txt' 24
+```
+
+These modes read only supported explicit observations into a partial `RuntimeWorld`; the latter runs caller-provided effects against known scopes in memory. ZIP32 Store and DEFLATE text containers are accepted by the save API; HOI4bin and unverified formats are rejected. Missing facts remain unknown; an unknown condition will stop the explicit scenario rather than infer a result. No save is rewritten or original campaign resumed.
+
+Explicit timeline relation observations can be scheduled as one-shot actions, separately from ordinary effect execution:
+
+```text
+relation 1 FRA set_state_controller=28
+relation 2 DEN transfer_state=99
+```
+
+The relationship projection recognizes validated literal forms only. Owner changes and controller changes are distinct; unknown facts remain unknown, unsafe/ambiguous scopes stop the timeline atomically, and secondary game effects are not simulated. The caller selects these observations and their hours; no autonomous war or conquest occurs.
+
+## Explicit pulse runner (bounded first headless execution path)
+
+```powershell
+cargo run --release --offline -- 'C:\Program Files (x86)\Steam\steamapps\common\Hearts of Iron IV' --pulse-catalog
+cargo run --release --offline -- 'C:\Program Files (x86)\Steam\steamapps\common\Hearts of Iron IV' --pulse-run <declaration-index> <country-tag> <first-hour> <interval-hours> <last-hour>
+```
+
+Pick a declaration index from the read-only catalogue. The caller provides the country scope, start and interval; `0` interval is valid only for a one-shot (`first == last`). The executor uses batches of at most 4096 occurrences, advances monotonically, commits only fully supported local effect blocks, and stops atomically at a missing or unknown condition. It does not infer calendar/DLC/scope dispatch, auto-run all game hooks, or replicate original gameplay ticks. A `shape=true` declaration may still contain unsupported effects.
+
+## Jomini parser acceleration
+
+Jomini 0.39.0 is pinned and now enabled by default via `jomini-fast`. The guarded state-file extractor uses Jomini only on proved-compatible input shapes; it checks the selected values and falls back to the native parser for unsupported shapes. Exact state/map parity was verified on all 1,081 original files plus 5,000 deterministic mutations. Median parse-only acceleration of this extraction was 2.727x; other game files and simulation are not implicitly accelerated.
+
+Use `cargo test --release --locked --offline --no-default-features -- --include-ignored` for the native-only comparison, or `cargo test --release --locked --offline -- --include-ignored` for the default Jomini build. An uncached dependency must be fetched before offline building. The separate `tools/jomini_verify` CLI compares original script-file structural projections without replacing the full script parser.
+
+A selected pulse can also run against supported save observations using `--pulse-run-save <text-or-zip-save> <index> <tag> <first-hour> <interval-hours> <last-hour>`. The caller explicitly selects the installed scripts, date scheduling and scope; no version/mod compatibility or actual campaign resume is implied, and the save is never rewritten.
+
+Calendar-selected headless pulse prototype:
+
+```powershell
+cargo run --release --locked --offline -- 'C:\Program Files (x86)\Steam\steamapps\common\Hearts of Iron IV' --pulse-run-calendar 57 AST 1936.1.1 gregorian 24 24 72
+$env:HOI4_DIR = 'C:\Program Files (x86)\Steam\steamapps\common\Hearts of Iron IV'
+cargo test --release --locked --offline --test pulse_calendar -- --include-ignored --nocapture
+```
+
+The caller chooses `gregorian` or `noleap`; these are explicit civil calendars, not inferred original HOI4 behavior. Observed dates are injected only into a pulse draft and cleared before commit. Actual installed `on_daily_GER` is verified with deliberately supplied synthetic surrender/flag observations: zero/one/zero primitive effects across 0/24/48 hours; this proves limited execution of the actual local rule, not an actual campaign replay.
+
+The read-only Economy::from_runtime bridge totals original declared resources and buildings under explicit current RuntimeWorld state owners, excluding absent/invalid ownership from known country totals with diagnostics. A validated sample GER-to-POL transfer of state 64 was verified against independently recomputed history declarations. It does not infer working factories, production or supply.

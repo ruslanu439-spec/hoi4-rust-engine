@@ -1,0 +1,741 @@
+//! In-memory initial-state runtime for the supported explicit facts. No game saves/executable are modified.
+use crate::{
+    country::{CountryDataset, CountrySnapshot},
+    effects::{ExecutionReport, RuntimeFacts, execute_with_global_flags},
+    facts::{country_facts, state_facts},
+    history::{Date, Snapshot, StateSnapshot},
+    script::Entry,
+    triggers::Truth,
+};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
+#[derive(Debug, Default)]
+pub struct RuntimeWorld {
+    pub countries: BTreeMap<String, RuntimeFacts>,
+    pub states: BTreeMap<u32, RuntimeFacts>,
+    /// Caller-observed global flag presence. Missing names are unknown; false is
+    /// a known absence. No local scope duplicates this map.
+    pub global_flags: BTreeMap<String, bool>,
+    pub country_diagnostics: Vec<String>,
+    pub unimplemented_country_commands: usize,
+    pub unimplemented_state_commands: usize,
+}
+/// One caller-selected, explicitly eligible effect block. No scope selection,
+/// target routing, autonomous event generation or transfer semantics are inferred.
+#[derive(Debug, Clone, Copy)]
+pub enum RuntimeAction<'a> {
+    Country(&'a str, &'a [Entry]),
+    State(u32, &'a [Entry]),
+}
+
+#[derive(Debug)]
+pub enum RuntimeBatchError<'a> {
+    MissingCountry {
+        action_index: usize,
+        tag: String,
+    },
+    MissingState {
+        action_index: usize,
+        id: u32,
+    },
+    /// The report describes attempted execution on a draft; none of those
+    /// mutations, including earlier successful actions, were committed.
+    Halted {
+        action_index: usize,
+        report: ExecutionReport<'a>,
+    },
+}
+impl RuntimeWorld {
+    pub fn insert_country(&mut self, tag: &str, s: &CountrySnapshot) {
+        self.countries.insert(
+            tag.into(),
+            RuntimeFacts {
+                triggers: country_facts(tag, s),
+                variables: s.numeric_variables.clone(),
+                ..Default::default()
+            },
+        );
+    }
+    pub fn insert_state(&mut self, s: &StateSnapshot) {
+        self.states.insert(
+            s.id,
+            RuntimeFacts {
+                triggers: state_facts(s),
+                ..Default::default()
+            },
+        );
+    }
+    pub fn load(root: &Path, date: Date) -> Result<Self, String> {
+        let history = Snapshot::load(root, date)?;
+        let countries = CountryDataset::load(root, date)?;
+        Ok(Self::from_datasets(history, countries))
+    }
+
+    /// Load the supported initial facts from explicitly ordered merge-only directory layers.
+    /// This mode doesn't interpret launcher order, descriptors, DLC or replace_path semantics.
+    /// As in the vanilla loaders, only direct .txt children of these history/tag directories apply.
+    pub fn load_merge_only(base: &Path, mods: &[PathBuf], date: Date) -> Result<Self, String> {
+        Self::load_selected_history(date, "merge-only", |prefix| {
+            crate::mod_overlay::LayeredFiles::build(base, mods, prefix)
+        })
+    }
+
+    /// Load direct history/tag text files using caller-defined directory masks
+    /// and layer order. No descriptor, launcher, dependency or DLC semantics are
+    /// inferred; this is an explicit file selection policy, not game mod loading.
+    /// A mask can remove entire required input directories, in which case a
+    /// missing collection of direct text files is rejected rather than guessed.
+    pub fn load_with_subtree_replacements(
+        base: &Path,
+        layers: &[crate::mod_overlay::SubtreeLayer],
+        date: Date,
+    ) -> Result<Self, String> {
+        Self::load_selected_history(date, "explicit replacement", |prefix| {
+            crate::mod_overlay::LayeredFiles::build_with_subtree_replacements(base, layers, prefix)
+        })
+    }
+
+    fn load_selected_history(
+        date: Date,
+        mode: &str,
+        resolve: impl Fn(&Path) -> Result<crate::mod_overlay::LayeredFiles, String>,
+    ) -> Result<Self, String> {
+        let selected = |prefix: &str| {
+            let prefix = Path::new(prefix);
+            let layer = resolve(prefix)?;
+            let files: Vec<_> = layer
+                .files()
+                .iter()
+                .filter(|r| {
+                    r.relative.parent() == Some(prefix)
+                        && r.relative
+                            .extension()
+                            .is_some_and(|x| x.eq_ignore_ascii_case("txt"))
+                })
+                .map(|r| r.source.clone())
+                .collect();
+            if files.is_empty() {
+                return Err(format!("no {mode} data files in {}", prefix.display()));
+            }
+            Ok(files)
+        };
+        let history = Snapshot::from_files(
+            selected("common/country_tags")?,
+            selected("history/states")?,
+            date,
+        )?;
+        let countries = CountryDataset::from_files(selected("history/countries")?, date)?;
+        Ok(Self::from_datasets(history, countries))
+    }
+    fn from_datasets(history: Snapshot, countries: CountryDataset) -> Self {
+        let mut world = Self::default();
+        for (tag, s) in &countries.snapshots {
+            world.insert_country(tag, s);
+        }
+        for s in history.states.values() {
+            world.insert_state(s);
+        }
+        world.country_diagnostics = countries.errors;
+        world.unimplemented_country_commands = countries.deferred.values().sum();
+        world.unimplemented_state_commands = history.deferred_commands;
+        world
+    }
+    pub fn eval_country(&self, tag: &str, entries: &[Entry]) -> Truth {
+        self.countries
+            .get(tag)
+            .map(|f| f.evaluate_with_global_flags(entries, &self.global_flags))
+            .unwrap_or(Truth::Unknown)
+    }
+    pub fn eval_state(&self, id: u32, entries: &[Entry]) -> Truth {
+        self.states
+            .get(&id)
+            .map(|f| f.evaluate_with_global_flags(entries, &self.global_flags))
+            .unwrap_or(Truth::Unknown)
+    }
+    /// Apply an explicit, finite sequence across existing country/state scopes
+    /// as one all-or-nothing transaction. Blocks execute in caller order; two
+    /// blocks targeting the same scope observe earlier draft mutations.
+    ///
+    /// Only touched scopes are cloned, each at most once. A missing target or
+    /// unsupported/unknown effect abandons every draft. No roster, scheduler,
+    /// event or diagnostic changes are made. An empty batch is a no-op.
+    /// On success, reports correspond one-to-one to committed action blocks.
+    pub fn execute_batch<'a>(
+        &mut self,
+        actions: &[RuntimeAction<'a>],
+    ) -> Result<Vec<ExecutionReport<'a>>, RuntimeBatchError<'a>> {
+        use std::collections::btree_map::Entry as MapEntry;
+        let mut countries = BTreeMap::new();
+        let mut states = BTreeMap::new();
+        let mut reports = Vec::with_capacity(actions.len());
+
+        for (action_index, action) in actions.iter().enumerate() {
+            let (facts, entries) = match *action {
+                RuntimeAction::Country(tag, entries) => {
+                    let draft = match countries.entry(tag) {
+                        MapEntry::Occupied(entry) => entry.into_mut(),
+                        MapEntry::Vacant(entry) => {
+                            entry.insert(self.countries.get(tag).cloned().ok_or_else(|| {
+                                RuntimeBatchError::MissingCountry {
+                                    action_index,
+                                    tag: tag.to_owned(),
+                                }
+                            })?)
+                        }
+                    };
+                    (draft, entries)
+                }
+                RuntimeAction::State(id, entries) => {
+                    let draft = match states.entry(id) {
+                        MapEntry::Occupied(entry) => entry.into_mut(),
+                        MapEntry::Vacant(entry) => entry.insert(
+                            self.states
+                                .get(&id)
+                                .cloned()
+                                .ok_or(RuntimeBatchError::MissingState { action_index, id })?,
+                        ),
+                    };
+                    (draft, entries)
+                }
+            };
+            let report = execute_with_global_flags(entries, facts, &self.global_flags);
+            if !report.complete() {
+                return Err(RuntimeBatchError::Halted {
+                    action_index,
+                    report,
+                });
+            }
+            reports.push(report);
+        }
+
+        // While preparing drafts, self is exclusively borrowed and neither
+        // roster has changed. Every target here was validated above.
+        for (tag, draft) in countries {
+            *self.countries.get_mut(tag).expect("validated country") = draft;
+        }
+        for (id, draft) in states {
+            *self.states.get_mut(&id).expect("validated state") = draft;
+        }
+        Ok(reports)
+    }
+    /// Project ONLY explicitly selected state owner/controller relationships
+    /// from literal assignments, as one validated transaction. Supported forms
+    /// (installed effects_documentation.md and literal source uses):
+    ///
+    /// - Country scope: set_state_controller = <state id>, transfer_state = <state id>
+    /// - State scope: set_state_owner_to = <country tag>
+    ///
+    /// The caller supplies the already eligible scope and direct block; conditions,
+    /// dynamic scopes, generic effects and unverified syntax are rejected. The
+    /// country form set_state_owner has no verified literal example here, so
+    /// remains deferred. No war, cores, buildings, occupation or other actual
+    /// game effect semantics are modeled. This is NOT a complete effect executor.
+    ///
+    /// Control is distinct from ownership. Only the new controller and explicit
+    /// earlier controller observations are edited; other missing control facts
+    /// remain unknown. Potentially stale control counts and controlled-neighbor
+    /// observations are invalidated, not recalculated. Other facts are outside
+    /// this projection; callers need fresh observations of dependent mechanics.
+    pub fn project_literal_state_relations(
+        &mut self,
+        actions: &[RuntimeAction<'_>],
+    ) -> Result<usize, String> {
+        use crate::{script::Value, triggers::Scope};
+        use std::collections::BTreeSet;
+
+        #[derive(Default)]
+        struct Draft<'a> {
+            owner: Option<&'a str>,
+            controller: Option<&'a str>,
+            controller_targets: BTreeSet<&'a str>,
+            control_may_change: bool,
+        }
+        let valid_country = |tag: &str| {
+            tag.len() == 3
+                && tag
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+                && self.countries.get(tag).is_some_and(|f| {
+                    f.triggers.scope == Scope::Country
+                        && f.triggers.country.tag.as_deref() == Some(tag)
+                })
+        };
+        let valid_state = |id: u32| {
+            id > 0
+                && self.states.get(&id).is_some_and(|f| {
+                    f.triggers.scope == Scope::State && f.triggers.state.id == Some(id)
+                })
+        };
+        let mut drafts = BTreeMap::<u32, Draft>::new();
+        let mut projected = 0usize;
+        let mut checked_country_roster = false;
+        for (action_index, action) in actions.iter().enumerate() {
+            let entries = match *action {
+                RuntimeAction::Country(tag, body) if valid_country(tag) => body,
+                RuntimeAction::State(id, body) if valid_state(id) => body,
+                _ => {
+                    return Err(format!(
+                        "action {action_index}: missing or invalid literal scope"
+                    ));
+                }
+            };
+            for (entry_index, entry) in entries.iter().enumerate() {
+                let error =
+                    |reason: &str| format!("action {action_index}, entry {entry_index}: {reason}");
+                let Entry::Assign {
+                    key,
+                    op,
+                    value: Value::Atom(arg),
+                } = entry
+                else {
+                    return Err(error("expected a direct literal assignment"));
+                };
+                if op != "=" {
+                    return Err(error("expected '='"));
+                }
+                let (id, tag, owner, controller) = match *action {
+                    RuntimeAction::Country(tag, _)
+                        if matches!(key.as_str(), "set_state_controller" | "transfer_state") =>
+                    {
+                        let id = arg
+                            .bytes()
+                            .all(|b| b.is_ascii_digit())
+                            .then(|| arg.parse::<u32>().ok())
+                            .flatten()
+                            .filter(|id| valid_state(*id))
+                            .ok_or_else(|| error("missing or invalid literal state"))?;
+                        (id, tag, key == "transfer_state", true)
+                    }
+                    RuntimeAction::State(id, _) if key == "set_state_owner_to" => {
+                        if !valid_country(arg) {
+                            return Err(error("missing or invalid literal country"));
+                        }
+                        (id, arg.as_str(), true, false)
+                    }
+                    _ => return Err(error("unsupported literal relation operation or scope")),
+                };
+                let draft = drafts.entry(id).or_default();
+                if owner {
+                    draft.owner = Some(tag);
+                }
+                if controller {
+                    if !checked_country_roster {
+                        if self.countries.keys().any(|tag| !valid_country(tag)) {
+                            return Err(error("invalid country identity in controller roster"));
+                        }
+                        checked_country_roster = true;
+                    }
+                    let mut previous = draft.controller;
+                    if previous.is_none() {
+                        let mut known = self.countries.iter().filter_map(|(tag, f)| {
+                            (f.triggers.country.controlled_states.get(&id) == Some(&true))
+                                .then_some(tag.as_str())
+                        });
+                        previous = known.next();
+                        if known.next().is_some() {
+                            return Err(error("conflicting explicit controllers"));
+                        }
+                    }
+                    draft.control_may_change |= previous != Some(tag);
+                    draft.controller = Some(tag);
+                    draft.controller_targets.insert(tag);
+                }
+                projected = projected
+                    .checked_add(1)
+                    .ok_or_else(|| error("assignment count overflow"))?;
+            }
+        }
+
+        // Validation of the entire explicit block succeeded. No mutating
+        // operation above could have changed the world's state or country facts.
+        for (id, draft) in drafts {
+            if let Some(owner) = draft.owner {
+                self.states
+                    .get_mut(&id)
+                    .expect("validated state")
+                    .triggers
+                    .state
+                    .owner = Some(owner.into());
+            }
+            if let Some(controller) = draft.controller {
+                for (tag, facts) in &mut self.countries {
+                    let country = &mut facts.triggers.country;
+                    let previous = country.controlled_states.get(&id).copied();
+                    let targeted = draft.controller_targets.contains(tag.as_str());
+                    if draft.control_may_change {
+                        if previous != Some(false) || targeted {
+                            country.controlled_state_count = None;
+                        }
+                        country.controlled_neighbors.clear();
+                    }
+                    if tag == controller {
+                        country.controlled_states.insert(id, true);
+                    } else if previous.is_some() || targeted {
+                        country.controlled_states.insert(id, false);
+                    }
+                }
+            }
+        }
+        Ok(projected)
+    }
+    pub fn execute_country<'a>(
+        &mut self,
+        tag: &str,
+        entries: &'a [Entry],
+    ) -> Result<ExecutionReport<'a>, String> {
+        let facts = self
+            .countries
+            .get_mut(tag)
+            .ok_or_else(|| format!("country {tag} has no loaded explicit state"))?;
+        Ok(execute_with_global_flags(
+            entries,
+            facts,
+            &self.global_flags,
+        ))
+    }
+    pub fn execute_state<'a>(
+        &mut self,
+        id: u32,
+        entries: &'a [Entry],
+    ) -> Result<ExecutionReport<'a>, String> {
+        let facts = self
+            .states
+            .get_mut(&id)
+            .ok_or_else(|| format!("state {id} has no loaded explicit state"))?;
+        Ok(execute_with_global_flags(
+            entries,
+            facts,
+            &self.global_flags,
+        ))
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{country::read_country_snapshot, history::read_state_snapshot, script::parse};
+    #[test]
+    fn explicit_state_relations_keep_owner_and_controller_separate() {
+        let date = Date(1936, 1, 1);
+        let mut w = RuntimeWorld::default();
+        let c = read_country_snapshot("set_country_flag=unchanged", date).unwrap();
+        for tag in ["AAA", "BBB", "CCC", "DDD"] {
+            w.insert_country(tag, &c);
+            let facts = &mut w.countries.get_mut(tag).unwrap().triggers.country;
+            facts.controlled_state_count = Some(10);
+            facts.controlled_neighbors.insert("AAA".into(), true);
+        }
+        w.insert_state(
+            &read_state_snapshot("state={id=7 history={owner=AAA add_core_of=AAA}}", date).unwrap(),
+        );
+        for (tag, control) in [("AAA", false), ("BBB", true), ("DDD", false)] {
+            w.countries
+                .get_mut(tag)
+                .unwrap()
+                .triggers
+                .country
+                .controlled_states
+                .insert(7, control);
+        }
+        let owner = parse("set_state_owner_to=CCC").unwrap();
+        assert_eq!(
+            w.project_literal_state_relations(&[RuntimeAction::State(7, &owner)])
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            w.eval_state(7, &parse("is_owned_by=CCC").unwrap()),
+            Truth::True
+        );
+        assert_eq!(
+            w.eval_country("BBB", &parse("controls_state=7").unwrap()),
+            Truth::True
+        );
+        assert_eq!(
+            w.countries["BBB"].triggers.country.controlled_state_count,
+            Some(10)
+        );
+
+        let controller = parse("set_state_controller=7").unwrap();
+        assert_eq!(
+            w.project_literal_state_relations(&[RuntimeAction::Country("AAA", &controller)])
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            w.eval_state(7, &parse("is_owned_by=CCC").unwrap()),
+            Truth::True
+        );
+        assert_eq!(
+            w.eval_country("AAA", &parse("controls_state=7").unwrap()),
+            Truth::True
+        );
+        assert_eq!(
+            w.eval_country("BBB", &parse("controls_state=7").unwrap()),
+            Truth::False
+        );
+        assert_eq!(
+            w.eval_country("CCC", &parse("controls_state=7").unwrap()),
+            Truth::Unknown
+        );
+        assert_eq!(
+            w.countries["DDD"].triggers.country.controlled_state_count,
+            Some(10)
+        );
+        for tag in ["AAA", "BBB", "CCC"] {
+            assert_eq!(
+                w.countries[tag].triggers.country.controlled_state_count,
+                None
+            );
+        }
+        assert!(
+            w.countries
+                .values()
+                .all(|f| f.triggers.country.controlled_neighbors.is_empty())
+        );
+        let transfer = parse("transfer_state=7").unwrap();
+        assert_eq!(
+            w.project_literal_state_relations(&[
+                RuntimeAction::Country("BBB", &transfer),
+                RuntimeAction::Country("AAA", &transfer)
+            ])
+            .unwrap(),
+            2
+        );
+        assert_eq!(
+            w.eval_state(7, &parse("is_owned_by=AAA is_core_of=AAA").unwrap()),
+            Truth::True
+        );
+        assert_eq!(
+            w.eval_country(
+                "AAA",
+                &parse("controls_state=7 has_country_flag=unchanged").unwrap()
+            ),
+            Truth::True
+        );
+        assert_eq!(
+            w.eval_country("BBB", &parse("controls_state=7").unwrap()),
+            Truth::False
+        );
+        assert_eq!(
+            w.eval_country("CCC", &parse("controls_state=7").unwrap()),
+            Truth::Unknown
+        );
+    }
+
+    #[test]
+    fn literal_relation_projection_rejects_ambiguity_atomically() {
+        let date = Date(1936, 1, 1);
+        let mut w = RuntimeWorld::default();
+        let c = read_country_snapshot("", date).unwrap();
+        w.insert_country("AAA", &c);
+        w.insert_country("BBB", &c);
+        w.insert_state(&read_state_snapshot("state={id=7 history={owner=AAA}}", date).unwrap());
+        let owner = parse("set_state_owner_to=BBB").unwrap();
+        for raw in [
+            "transfer_state=PREV",
+            "transfer_state=999",
+            "transfer_state={state=7}",
+            "set_state_controller>7",
+            "if={limit={always=yes} transfer_state=7}",
+        ] {
+            let unsupported = parse(raw).unwrap();
+            assert!(
+                w.project_literal_state_relations(&[
+                    RuntimeAction::State(7, &owner),
+                    RuntimeAction::Country("BBB", &unsupported)
+                ])
+                .is_err(),
+                "{raw}"
+            );
+            assert_eq!(
+                w.eval_state(7, &parse("is_owned_by=AAA").unwrap()),
+                Truth::True
+            );
+            assert!(
+                w.countries["BBB"]
+                    .triggers
+                    .country
+                    .controlled_states
+                    .is_empty()
+            );
+        }
+        for tag in ["AAA", "BBB"] {
+            w.countries
+                .get_mut(tag)
+                .unwrap()
+                .triggers
+                .country
+                .controlled_states
+                .insert(7, true);
+        }
+        let controller = parse("set_state_controller=7").unwrap();
+        assert!(
+            w.project_literal_state_relations(&[
+                RuntimeAction::State(7, &owner),
+                RuntimeAction::Country("BBB", &controller)
+            ])
+            .unwrap_err()
+            .contains("conflicting")
+        );
+        assert_eq!(
+            w.eval_state(7, &parse("is_owned_by=AAA").unwrap()),
+            Truth::True
+        );
+        assert_eq!(
+            w.countries["AAA"]
+                .triggers
+                .country
+                .controlled_states
+                .get(&7),
+            Some(&true)
+        );
+        assert_eq!(
+            w.countries["BBB"]
+                .triggers
+                .country
+                .controlled_states
+                .get(&7),
+            Some(&true)
+        );
+    }
+    #[test]
+    fn batch_repeated_scope_observes_drafts_and_keeps_other_facts() {
+        let date = Date(1936, 1, 1);
+        let mut world = RuntimeWorld::default();
+        let country = read_country_snapshot("set_variable={x=4}", date).unwrap();
+        world.insert_country("GER", &country);
+        world.insert_country("FRA", &country);
+        world.insert_state(&read_state_snapshot("state={id=7 history={owner=GER}}", date).unwrap());
+        let flag = parse("set_country_flag=started").unwrap();
+        let middle = parse("add_claim_by=FRA").unwrap();
+        let add = parse("if={limit={has_country_flag=started} add_to_variable={x=2}}").unwrap();
+        let reports = world
+            .execute_batch(&[
+                RuntimeAction::Country("GER", &flag),
+                RuntimeAction::State(7, &middle),
+                RuntimeAction::Country("GER", &add),
+            ])
+            .unwrap();
+        assert_eq!(
+            reports.iter().map(|r| r.applied).collect::<Vec<_>>(),
+            vec![1, 1, 1]
+        );
+        assert_eq!(world.countries["GER"].variables["x"], 6.0);
+        assert_eq!(world.countries["FRA"].variables["x"], 4.0);
+        assert_eq!(
+            world.states[&7].triggers.state.claims.get("FRA"),
+            Some(&true)
+        );
+        assert!(world.execute_batch(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn batch_unknown_or_missing_target_discards_all_drafts() {
+        let date = Date(1936, 1, 1);
+        let mut world = RuntimeWorld::default();
+        world.insert_country(
+            "GER",
+            &read_country_snapshot("set_variable={x=4}", date).unwrap(),
+        );
+        let first = parse("add_to_variable={x=2}").unwrap();
+        let second = parse("set_country_flag=before_halt if={limit={has_country_flag=unknown} set_country_flag=after_halt}").unwrap();
+        let error = world
+            .execute_batch(&[
+                RuntimeAction::Country("GER", &first),
+                RuntimeAction::Country("GER", &second),
+            ])
+            .unwrap_err();
+        match error {
+            RuntimeBatchError::Halted {
+                action_index: 1,
+                report,
+            } => {
+                assert_eq!(report.applied, 1);
+                assert_eq!(
+                    report.halt.unwrap().reason,
+                    crate::effects::HaltReason::UnknownCondition
+                );
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+        assert_eq!(world.countries["GER"].variables["x"], 4.0);
+        assert!(
+            !world.countries["GER"]
+                .triggers
+                .country
+                .flags
+                .contains_key("before_halt")
+        );
+        assert!(matches!(world.execute_batch(&[
+            RuntimeAction::Country("GER", &first),
+            RuntimeAction::Country("MISSING", &second),
+        ]), Err(RuntimeBatchError::MissingCountry { action_index: 1, tag }) if tag == "MISSING"));
+        assert!(matches!(
+            world.execute_batch(&[
+                RuntimeAction::Country("GER", &first),
+                RuntimeAction::State(99, &second),
+            ]),
+            Err(RuntimeBatchError::MissingState {
+                action_index: 1,
+                id: 99
+            })
+        ));
+        assert_eq!(world.countries["GER"].variables["x"], 4.0);
+        assert_eq!(world.countries.len(), 1);
+        assert!(world.states.is_empty());
+    }
+    #[test]
+    fn bridge_initial_facts_and_mutate_selected_scope() {
+        let date = Date(1936, 1, 1);
+        let mut w = RuntimeWorld::default();
+        w.insert_country(
+            "GER",
+            &read_country_snapshot("set_variable={x=4} set_country_flag=initial", date).unwrap(),
+        );
+        w.insert_country(
+            "FRA",
+            &read_country_snapshot("set_variable={x=1}", date).unwrap(),
+        );
+        let script =
+            parse("if={limit={tag=GER} set_country_flag=after} multiply_variable={x=2}").unwrap();
+        let r = w.execute_country("GER", &script).unwrap();
+        assert!(r.complete());
+        assert_eq!(w.countries["GER"].variables["x"], 8.0);
+        assert_eq!(w.countries["FRA"].variables["x"], 1.0);
+        assert_eq!(
+            w.eval_country("GER", &parse("has_country_flag=after").unwrap()),
+            Truth::True
+        );
+        assert_eq!(
+            w.eval_country("FRA", &parse("has_country_flag=after").unwrap()),
+            Truth::Unknown
+        );
+    }
+    #[test]
+    fn preserved_unknown_branch_does_not_mutate() {
+        let date = Date(1936, 1, 1);
+        let mut w = RuntimeWorld::default();
+        w.insert_state(
+            &read_state_snapshot("state={id=7 history={owner=GER add_core_of=GER}}", date).unwrap(),
+        );
+        let script =
+            parse("if={limit={has_dlc=\"Unknown DLC\"} add_core_of=FRA} else={add_core_of=ITA}")
+                .unwrap();
+        let r = w.execute_state(7, &script).unwrap();
+        assert!(!r.complete());
+        assert_eq!(
+            w.eval_state(7, &parse("is_core_of=GER").unwrap()),
+            Truth::True
+        );
+        assert_eq!(
+            w.eval_state(7, &parse("is_core_of=FRA").unwrap()),
+            Truth::Unknown
+        );
+        assert_eq!(
+            w.eval_state(7, &parse("is_core_of=ITA").unwrap()),
+            Truth::Unknown
+        );
+    }
+}

@@ -1,0 +1,844 @@
+//! Indexed static queries over original railroad, supply-node, and state-history
+//! declarations. These are not runtime pathfinding, flow, or supply forecasts.
+use crate::{
+    WorldMap,
+    history::Snapshot,
+    navigation::{NavigationGraph, RailSegment},
+};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeRailStatus {
+    /// Province control, war/access, capture cooldown, damage, train stock,
+    /// supply currently available, and non-rail supply links were not evaluated.
+    NotEvaluated,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProvinceLogisticsFacts<'a> {
+    pub province: u32,
+    pub state: Option<u32>,
+    /// State history's explicit owner, not the province controller.
+    pub declared_state_owner: Option<&'a str>,
+    /// Every declared supply-node level for this province in source order.
+    /// Empty means no declaration in this source, not no in-game supply.
+    pub declared_supply_levels: &'a [u32],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RailStep {
+    pub from: u32,
+    pub to: u32,
+    pub max_declared_level: u32,
+    /// All original records for this undirected pair, including disagreements.
+    pub declarations: Vec<RailSegment>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeclaredRailRoute {
+    pub provinces: Vec<u32>,
+    pub steps: Vec<RailStep>,
+    /// Minimum over the largest explicit level per step. No steps => no limit
+    /// from a declared rail segment. This field is a level, never a capacity.
+    pub bottleneck_declared_level: Option<u32>,
+    pub runtime_status: RuntimeRailStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnknownProvince(pub u32);
+impl std::fmt::Display for UnknownProvince {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "unknown province {}", self.0)
+    }
+}
+impl std::error::Error for UnknownProvince {}
+
+#[derive(Debug)]
+struct Edge {
+    neighbor: usize,
+    max_level: u32,
+    declarations: Vec<RailSegment>,
+}
+
+/// Maximum spanning forest over declared rail levels. The least edge level
+/// on any maximum spanning tree path is the best possible bottleneck in the
+/// corresponding undirected graph. Binary lifting answers that level in
+/// O(log V); the original adjacency is still used to choose the shortest
+/// route and preserve ascending-ID ties and all declaration records.
+#[derive(Debug)]
+struct BottleneckForest {
+    depth: Vec<usize>,
+    ancestors: Vec<Vec<usize>>,
+    minima: Vec<Vec<u32>>,
+}
+
+fn find_root(parents: &mut [usize], mut u: usize) -> usize {
+    while parents[u] != u {
+        parents[u] = parents[parents[u]];
+        u = parents[u];
+    }
+    u
+}
+
+impl BottleneckForest {
+    fn build(rails: &[Vec<Edge>]) -> Self {
+        let n = rails.len();
+        let mut weighted_edges = Vec::new();
+        for (u, row) in rails.iter().enumerate() {
+            for edge in row {
+                if u < edge.neighbor {
+                    weighted_edges.push((edge.max_level, u, edge.neighbor));
+                }
+            }
+        }
+        weighted_edges.sort_unstable_by(|a, b| b.cmp(a));
+        let mut parents = (0..n).collect::<Vec<_>>();
+        let mut sizes = vec![1usize; n];
+        let mut tree = vec![Vec::new(); n];
+        for (level, u, v) in weighted_edges {
+            let (mut a, mut b) = (find_root(&mut parents, u), find_root(&mut parents, v));
+            if a == b {
+                continue;
+            }
+            if sizes[a] < sizes[b] {
+                std::mem::swap(&mut a, &mut b);
+            }
+            parents[b] = a;
+            sizes[a] += sizes[b];
+            tree[u].push((v, level));
+            tree[v].push((u, level));
+        }
+        let levels = n.max(1).ilog2() as usize + 1;
+        let mut ancestors = vec![vec![0; n]; levels];
+        let mut minima = vec![vec![u32::MAX; n]; levels];
+        let mut depth = vec![usize::MAX; n];
+        let mut stack = Vec::new();
+        for root in 0..n {
+            if depth[root] != usize::MAX {
+                continue;
+            }
+            ancestors[0][root] = root;
+            depth[root] = 0;
+            stack.push(root);
+            while let Some(u) = stack.pop() {
+                for &(v, level) in &tree[u] {
+                    if depth[v] != usize::MAX {
+                        continue;
+                    }
+                    depth[v] = depth[u] + 1;
+                    ancestors[0][v] = u;
+                    minima[0][v] = level;
+                    stack.push(v);
+                }
+            }
+        }
+        for i in 1..levels {
+            for u in 0..n {
+                let mid = ancestors[i - 1][u];
+                ancestors[i][u] = ancestors[i - 1][mid];
+                minima[i][u] = minima[i - 1][u].min(minima[i - 1][mid]);
+            }
+        }
+        Self {
+            depth,
+            ancestors,
+            minima,
+        }
+    }
+
+    /// Endpoints must be in the same connected component.
+    fn level(&self, mut u: usize, mut v: usize) -> u32 {
+        if self.depth[u] < self.depth[v] {
+            std::mem::swap(&mut u, &mut v);
+        }
+        let difference = self.depth[u] - self.depth[v];
+        let mut result = u32::MAX;
+        for i in 0..self.ancestors.len() {
+            if difference & (1 << i) != 0 {
+                result = result.min(self.minima[i][u]);
+                u = self.ancestors[i][u];
+            }
+        }
+        if u == v {
+            return result;
+        }
+        for i in (0..self.ancestors.len()).rev() {
+            if self.ancestors[i][u] != self.ancestors[i][v] {
+                result = result.min(self.minima[i][u]).min(self.minima[i][v]);
+                u = self.ancestors[i][u];
+                v = self.ancestors[i][v];
+            }
+        }
+        result.min(self.minima[0][u]).min(self.minima[0][v])
+    }
+}
+
+/// Precomputed rail-only adjacency, connected components, and hubs.
+#[derive(Debug)]
+pub struct LogisticsIndex {
+    ids: Vec<u32>,
+    by_id: HashMap<u32, usize>,
+    states: Vec<Option<u32>>,
+    state_owners: BTreeMap<u32, String>,
+    supply_levels: Vec<Vec<u32>>,
+    rails: Vec<Vec<Edge>>,
+    component: Vec<usize>,
+    bottlenecks: BottleneckForest,
+    hubs_by_component: Vec<Vec<u32>>,
+    rail_edge_count: usize,
+    supply_node_count: usize,
+}
+
+impl LogisticsIndex {
+    pub fn from_original(
+        world: &WorldMap,
+        navigation: &NavigationGraph,
+        history: &Snapshot,
+    ) -> Result<Self, String> {
+        Self::build(
+            world.provinces.keys().copied().collect(),
+            &world.province_to_state,
+            navigation,
+            history,
+        )
+    }
+
+    fn build(
+        mut ids: Vec<u32>,
+        province_states: &HashMap<u32, u32>,
+        navigation: &NavigationGraph,
+        history: &Snapshot,
+    ) -> Result<Self, String> {
+        ids.sort_unstable();
+        if ids.len() != navigation.province_count() || ids.windows(2).any(|p| p[0] == p[1]) {
+            return Err("world and navigation province IDs do not agree".into());
+        }
+        let by_id: HashMap<_, _> = ids.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+        let state_owners = history
+            .states
+            .iter()
+            .filter_map(|(&id, state)| state.owner.as_ref().map(|owner| (id, owner.clone())))
+            .collect();
+        let states = ids
+            .iter()
+            .map(|id| province_states.get(id).copied())
+            .collect();
+        let mut rails = Vec::with_capacity(ids.len());
+        let mut supply_levels = Vec::with_capacity(ids.len());
+        let mut rail_edge_count = 0;
+        let mut supply_node_count = 0;
+        for (i, &id) in ids.iter().enumerate() {
+            let neighbors = navigation
+                .neighbors(id)
+                .ok_or_else(|| format!("province {id} absent from navigation"))?;
+            let mut province_rails = Vec::new();
+            for entry in neighbors {
+                let Some(max_level) = entry.rail_segments.iter().map(|s| s.level).max() else {
+                    continue;
+                };
+                let &neighbor = by_id
+                    .get(&entry.province)
+                    .ok_or_else(|| format!("rail endpoint {} absent from world", entry.province))?;
+                rail_edge_count += usize::from(i <= neighbor);
+                province_rails.push(Edge {
+                    neighbor,
+                    max_level,
+                    declarations: entry.rail_segments.clone(),
+                });
+            }
+            province_rails.sort_unstable_by_key(|edge| edge.neighbor);
+            rails.push(province_rails);
+            let levels = navigation.supply_levels(id).unwrap_or_default();
+            supply_levels.push(levels.to_vec());
+            supply_node_count += usize::from(!levels.is_empty());
+        }
+
+        let mut component = vec![usize::MAX; ids.len()];
+        let mut hubs_by_component = Vec::new();
+        let mut queue = VecDeque::new();
+        for start in 0..ids.len() {
+            if component[start] != usize::MAX {
+                continue;
+            }
+            let mut hubs = Vec::new();
+            let component_id = hubs_by_component.len();
+            queue.push_back(start);
+            component[start] = component_id;
+            while let Some(u) = queue.pop_front() {
+                if !supply_levels[u].is_empty() {
+                    hubs.push(ids[u]);
+                }
+                for edge in &rails[u] {
+                    if component[edge.neighbor] == usize::MAX {
+                        component[edge.neighbor] = component_id;
+                        queue.push_back(edge.neighbor);
+                    }
+                }
+            }
+            hubs.sort_unstable();
+            hubs.shrink_to_fit();
+            hubs_by_component.push(hubs);
+        }
+        let bottlenecks = BottleneckForest::build(&rails);
+        Ok(Self {
+            ids,
+            by_id,
+            states,
+            state_owners,
+            supply_levels,
+            rails,
+            component,
+            bottlenecks,
+            hubs_by_component,
+            rail_edge_count,
+            supply_node_count,
+        })
+    }
+
+    pub fn province_count(&self) -> usize {
+        self.ids.len()
+    }
+    /// Unique undirected province pairs with at least one declared rail record.
+    pub fn rail_edge_count(&self) -> usize {
+        self.rail_edge_count
+    }
+    /// Distinct provinces with a node declaration (not number of records).
+    pub fn supply_node_count(&self) -> usize {
+        self.supply_node_count
+    }
+    pub fn province_facts(
+        &self,
+        province: u32,
+    ) -> Result<ProvinceLogisticsFacts<'_>, UnknownProvince> {
+        let i = self.index(province)?;
+        Ok(ProvinceLogisticsFacts {
+            province,
+            state: self.states[i],
+            declared_state_owner: self.states[i]
+                .and_then(|state| self.state_owners.get(&state))
+                .map(String::as_str),
+            declared_supply_levels: &self.supply_levels[i],
+        })
+    }
+
+    /// Indexed, ascending list of supply-node provinces in the same declared
+    /// rail component. Includes the source if declared, even if it is isolated.
+    pub fn reachable_supply_nodes(&self, from: u32) -> Result<&[u32], UnknownProvince> {
+        Ok(&self.hubs_by_component[self.component[self.index(from)?]])
+    }
+
+    /// All original segment declarations for the pair; no rail step => None.
+    pub fn rail_declarations(
+        &self,
+        from: u32,
+        to: u32,
+    ) -> Result<Option<&[RailSegment]>, UnknownProvince> {
+        let (start, end) = (self.index(from)?, self.index(to)?);
+        Ok(self.edge(start, end).map(|e| e.declarations.as_slice()))
+    }
+
+    /// Widest declared rail route; prefer fewest steps at the winning level,
+    /// then ascending province-ID order. For parallel declarations, considers
+    /// the best explicit alternative (does not resolve in-game precedence).
+    /// Disconnected => Ok(None); same province => zero-step route.
+    pub fn widest_route(
+        &self,
+        from: u32,
+        to: u32,
+    ) -> Result<Option<DeclaredRailRoute>, UnknownProvince> {
+        let (start, end) = (self.index(from)?, self.index(to)?);
+        if start == end {
+            return Ok(Some(DeclaredRailRoute {
+                provinces: vec![from],
+                steps: Vec::new(),
+                bottleneck_declared_level: None,
+                runtime_status: RuntimeRailStatus::NotEvaluated,
+            }));
+        }
+        let Some(level) = self.bottleneck_level(start, end) else {
+            return Ok(None);
+        };
+        // At the winning level, ordinary BFS finds the shortest winning route.
+        let mut prev = vec![usize::MAX; self.ids.len()];
+        let mut queue = VecDeque::from([start]);
+        prev[start] = start;
+        while let Some(u) = queue.pop_front() {
+            if u == end {
+                break;
+            }
+            for edge in &self.rails[u] {
+                if edge.max_level >= level && prev[edge.neighbor] == usize::MAX {
+                    prev[edge.neighbor] = u;
+                    queue.push_back(edge.neighbor);
+                }
+            }
+        }
+        let mut provinces = vec![to];
+        let mut steps = Vec::new();
+        let mut u = end;
+        while u != start {
+            let parent = prev[u];
+            let edge = self
+                .edge(parent, u)
+                .expect("BFS predecessor is a rail edge");
+            steps.push(RailStep {
+                from: self.ids[parent],
+                to: self.ids[u],
+                declarations: edge.declarations.clone(),
+                max_declared_level: edge.max_level,
+            });
+            provinces.push(self.ids[parent]);
+            u = parent;
+        }
+        provinces.reverse();
+        steps.reverse();
+        Ok(Some(DeclaredRailRoute {
+            provinces,
+            steps,
+            bottleneck_declared_level: Some(level),
+            runtime_status: RuntimeRailStatus::NotEvaluated,
+        }))
+    }
+
+    fn bottleneck_level(&self, start: usize, end: usize) -> Option<u32> {
+        if self.component[start] != self.component[end] {
+            return None;
+        }
+        Some(self.bottlenecks.level(start, end))
+    }
+
+    fn index(&self, id: u32) -> Result<usize, UnknownProvince> {
+        self.by_id.get(&id).copied().ok_or(UnknownProvince(id))
+    }
+
+    fn edge(&self, from: usize, to: usize) -> Option<&Edge> {
+        let row = &self.rails[from];
+        row.binary_search_by_key(&to, |edge| edge.neighbor)
+            .ok()
+            .map(|index| &row[index])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        history::{Date, read_state_snapshot},
+        topology::{Railway, Topology},
+    };
+    use std::collections::{BTreeSet, BinaryHeap};
+
+    fn sample() -> LogisticsIndex {
+        let ids = (1..=12).collect::<Vec<_>>();
+        let declarations = [
+            (5, vec![1, 2, 3, 4]),
+            (4, vec![1, 4, 5]),
+            (1, vec![1, 5]),
+            (2, vec![1, 4]),
+            (3, vec![8, 9, 10]),
+            (3, vec![8, 11, 10]),
+            (0, vec![8, 12]),
+        ];
+        let topology = Topology {
+            physical_borders: BTreeMap::from([((5, 6), 20)]),
+            special_links: Vec::new(),
+            railways: declarations
+                .into_iter()
+                .map(|(level, provinces)| Railway { level, provinces })
+                .collect(),
+            supply_nodes: vec![(1, 5), (2, 5), (5, 1), (3, 6)],
+            warnings: Vec::new(),
+        };
+        let nav = NavigationGraph::from_topology(ids.clone(), &topology, BTreeMap::new()).unwrap();
+        let snapshot=Snapshot {
+            states: BTreeMap::from([
+                (9, read_state_snapshot("state={id=9 history={owner=OLD 1936.1.1={owner=NEW} if={limit={x=yes} owner=NOT}}}", Date(1936,1,1)).unwrap())
+            ]),
+            country_tags: BTreeSet::from(["NEW".to_string()]),
+            unknown_owners: BTreeSet::new(),
+            deferred_commands: 1,
+        };
+        LogisticsIndex::build(
+            ids,
+            &HashMap::from([(1, 9), (5, 9), (8, 7)]),
+            &nav,
+            &snapshot,
+        )
+        .unwrap()
+    }
+
+    /// Independent previous widest-level algorithm. Heap labels are recomputed
+    /// per query; equality against this and the independent BFS route is checked.
+    fn reference_level(index: &LogisticsIndex, start: usize, end: usize) -> Option<u32> {
+        if index.component[start] != index.component[end] {
+            return None;
+        }
+        let mut best = vec![None; index.ids.len()];
+        let mut queue = BinaryHeap::from([(u32::MAX, start)]);
+        best[start] = Some(u32::MAX);
+        while let Some((level, u)) = queue.pop() {
+            if best[u] != Some(level) {
+                continue;
+            }
+            if u == end {
+                return Some(level);
+            }
+            for edge in &index.rails[u] {
+                let next_level = level.min(edge.max_level);
+                if best[edge.neighbor].is_none_or(|old| next_level > old) {
+                    best[edge.neighbor] = Some(next_level);
+                    queue.push((next_level, edge.neighbor));
+                }
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn indexed_level_matches_heap_reference_for_all_pairs() {
+        let index = sample();
+        for i in 0..index.ids.len() {
+            for j in 0..index.ids.len() {
+                assert_eq!(
+                    index.bottleneck_level(i, j),
+                    reference_level(&index, i, j),
+                    "{i} -> {j}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn indexed_level_handles_extreme_weights_and_sparse_identifiers() {
+        let ids = vec![0, 100, 301, 455, 998, u32::MAX];
+        let topology = Topology {
+            physical_borders: BTreeMap::new(),
+            special_links: Vec::new(),
+            railways: vec![
+                Railway {
+                    level: u32::MAX,
+                    provinces: vec![0, 100, 301],
+                },
+                Railway {
+                    level: 0,
+                    provinces: vec![301, 455],
+                },
+                Railway {
+                    level: 2,
+                    provinces: vec![100, 998, 455],
+                },
+                Railway {
+                    level: 99,
+                    provinces: vec![301, 301],
+                },
+            ],
+            supply_nodes: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let nav = NavigationGraph::from_topology(ids.clone(), &topology, BTreeMap::new()).unwrap();
+        let snapshot = Snapshot {
+            states: BTreeMap::new(),
+            country_tags: BTreeSet::new(),
+            unknown_owners: BTreeSet::new(),
+            deferred_commands: 0,
+        };
+        let index = LogisticsIndex::build(ids, &HashMap::new(), &nav, &snapshot).unwrap();
+        for i in 0..index.ids.len() {
+            for j in 0..index.ids.len() {
+                assert_eq!(
+                    index.bottleneck_level(i, j),
+                    reference_level(&index, i, j),
+                    "{i} -> {j}"
+                );
+            }
+        }
+    }
+
+    /// Independent two-phase implementation used before the forest index.
+    fn reference_route(
+        index: &LogisticsIndex,
+        start: usize,
+        end: usize,
+    ) -> Option<DeclaredRailRoute> {
+        if start == end {
+            return Some(DeclaredRailRoute {
+                provinces: vec![index.ids[start]],
+                steps: vec![],
+                bottleneck_declared_level: None,
+                runtime_status: RuntimeRailStatus::NotEvaluated,
+            });
+        }
+        let level = reference_level(index, start, end)?;
+        let mut prev = vec![usize::MAX; index.ids.len()];
+        prev[start] = start;
+        let mut queue = VecDeque::from([start]);
+        while let Some(u) = queue.pop_front() {
+            if u == end {
+                break;
+            }
+            for edge in &index.rails[u] {
+                if edge.max_level >= level && prev[edge.neighbor] == usize::MAX {
+                    prev[edge.neighbor] = u;
+                    queue.push_back(edge.neighbor);
+                }
+            }
+        }
+        let mut provinces = vec![index.ids[end]];
+        let mut steps = Vec::new();
+        let mut u = end;
+        while u != start {
+            let parent = prev[u];
+            let edge = index.edge(parent, u)?;
+            steps.push(RailStep {
+                from: index.ids[parent],
+                to: index.ids[u],
+                max_declared_level: edge.max_level,
+                declarations: edge.declarations.clone(),
+            });
+            provinces.push(index.ids[parent]);
+            u = parent;
+        }
+        provinces.reverse();
+        steps.reverse();
+        Some(DeclaredRailRoute {
+            provinces,
+            steps,
+            bottleneck_declared_level: Some(level),
+            runtime_status: RuntimeRailStatus::NotEvaluated,
+        })
+    }
+
+    #[test]
+    fn optimized_routes_match_heap_and_bfs_on_a_cyclic_graph() {
+        let ids = (0..64).map(|i| i * 13 + 7).collect::<Vec<_>>();
+        let mut railways = Vec::new();
+        for group in 0..3usize {
+            for u in group * 20..group * 20 + 20 {
+                for stride in [1, 3, 7, 17] {
+                    let v = group * 20 + (u + stride) % 20;
+                    let level = ((u * 23 + v * 19 + stride * 7) % 6) as u32;
+                    railways.push(Railway {
+                        level,
+                        provinces: vec![ids[u], ids[v]],
+                    });
+                }
+            }
+        }
+        let topology = Topology {
+            physical_borders: BTreeMap::new(),
+            special_links: Vec::new(),
+            railways,
+            supply_nodes: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let nav = NavigationGraph::from_topology(ids.clone(), &topology, BTreeMap::new()).unwrap();
+        let snapshot = Snapshot {
+            states: BTreeMap::new(),
+            country_tags: BTreeSet::new(),
+            unknown_owners: BTreeSet::new(),
+            deferred_commands: 0,
+        };
+        let index = LogisticsIndex::build(ids, &HashMap::new(), &nav, &snapshot).unwrap();
+        for i in 0..index.ids.len() {
+            for j in 0..index.ids.len() {
+                assert_eq!(
+                    index.widest_route(index.ids[i], index.ids[j]).unwrap(),
+                    reference_route(&index, i, j),
+                    "{i} -> {j}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires original HOI4 installation; set HOI4_DIR"]
+    fn original_route_parity_and_benchmark() {
+        use std::{hint::black_box, path::PathBuf, time::Instant};
+        let root = PathBuf::from(std::env::var_os("HOI4_DIR").expect("set HOI4_DIR"));
+        let world = WorldMap::load(&root).unwrap();
+        let topology = Topology::load(&root, &world).unwrap();
+        let navigation = NavigationGraph::load(&root, &world, &topology).unwrap();
+        let snapshot = Snapshot::load(&root, Date(1936, 1, 1)).unwrap();
+        let t = Instant::now();
+        let index = LogisticsIndex::from_original(&world, &navigation, &snapshot).unwrap();
+        let build_time = t.elapsed();
+        let hubs = index
+            .hubs_by_component
+            .iter()
+            .max_by_key(|h| h.len())
+            .unwrap();
+        assert!(hubs.len() > 100);
+        // Deterministic hub pairs in a connected rail component, plus some
+        // arbitrary endpoints (including disconnected and identity queries).
+        let mut seed = 42u64;
+        let mut next = |n: usize| -> usize {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((seed >> 32) as usize) % n
+        };
+        let mut pairs = Vec::new();
+        for _ in 0..4096 {
+            pairs.push((
+                index.index(hubs[next(hubs.len())]).unwrap(),
+                index.index(hubs[next(hubs.len())]).unwrap(),
+            ));
+        }
+        for _ in 0..256 {
+            pairs.push((next(index.ids.len()), next(index.ids.len())));
+        }
+        for &(i, j) in &pairs {
+            assert_eq!(index.bottleneck_level(i, j), reference_level(&index, i, j));
+            assert_eq!(
+                index.widest_route(index.ids[i], index.ids[j]).unwrap(),
+                reference_route(&index, i, j)
+            );
+        }
+        let mut baseline_level = Vec::new();
+        let mut indexed_level = Vec::new();
+        let mut baseline_route = Vec::new();
+        let mut indexed_route = Vec::new();
+        for _ in 0..3 {
+            let t = Instant::now();
+            for &(i, j) in &pairs {
+                black_box(reference_level(&index, black_box(i), black_box(j)));
+            }
+            baseline_level.push(t.elapsed());
+            let t = Instant::now();
+            for &(i, j) in &pairs {
+                black_box(index.bottleneck_level(black_box(i), black_box(j)));
+            }
+            indexed_level.push(t.elapsed());
+            let t = Instant::now();
+            for &(i, j) in &pairs {
+                black_box(reference_route(&index, black_box(i), black_box(j)));
+            }
+            baseline_route.push(t.elapsed());
+            let t = Instant::now();
+            for &(i, j) in &pairs {
+                black_box(
+                    index
+                        .widest_route(index.ids[black_box(i)], index.ids[black_box(j)])
+                        .unwrap(),
+                );
+            }
+            indexed_route.push(t.elapsed());
+        }
+        for v in [
+            &mut baseline_level,
+            &mut indexed_level,
+            &mut baseline_route,
+            &mut indexed_route,
+        ] {
+            v.sort();
+        }
+        println!(
+            "original map: {} provinces, {} rail pairs, {} hubs, {} query pairs, build {:?}",
+            index.province_count(),
+            index.rail_edge_count(),
+            hubs.len(),
+            pairs.len(),
+            build_time
+        );
+        println!(
+            "level median: reference {:?}, indexed {:?}; route median: reference {:?}, indexed {:?}",
+            baseline_level[1], indexed_level[1], baseline_route[1], indexed_route[1]
+        );
+    }
+
+    #[test]
+    fn index_preserves_supply_declarations_and_explicit_owner() {
+        let index = sample();
+        assert_eq!(index.province_count(), 12);
+        assert_eq!(index.rail_edge_count(), 11);
+        assert_eq!(index.supply_node_count(), 3);
+        assert_eq!(index.reachable_supply_nodes(1).unwrap(), &[1, 5]);
+        assert_eq!(index.reachable_supply_nodes(4).unwrap(), &[1, 5]);
+        assert_eq!(index.reachable_supply_nodes(6).unwrap(), &[6]);
+        assert!(index.reachable_supply_nodes(7).unwrap().is_empty());
+        let facts = index.province_facts(5).unwrap();
+        assert_eq!(facts.declared_supply_levels, &[1, 2]);
+        assert_eq!(facts.declared_state_owner, Some("NEW"));
+        assert_eq!(index.province_facts(6).unwrap().declared_state_owner, None);
+        assert_eq!(index.province_facts(8).unwrap().state, Some(7));
+        assert_eq!(index.province_facts(8).unwrap().declared_state_owner, None);
+        assert_eq!(index.province_facts(13), Err(UnknownProvince(13)));
+    }
+
+    #[test]
+    fn widest_and_shortest_route_use_two_phases() {
+        let index = sample();
+        let to_four = index.widest_route(1, 4).unwrap().unwrap();
+        assert_eq!(to_four.provinces, vec![1, 2, 3, 4]);
+        assert_eq!(to_four.bottleneck_declared_level, Some(5));
+        let to_five = index.widest_route(1, 5).unwrap().unwrap();
+        assert_eq!(to_five.provinces, vec![1, 4, 5]);
+        assert_eq!(to_five.bottleneck_declared_level, Some(4));
+        assert_eq!(to_five.runtime_status, RuntimeRailStatus::NotEvaluated);
+        assert_eq!(
+            to_five.steps[0].declarations,
+            vec![
+                RailSegment {
+                    record_index: 1,
+                    level: 4
+                },
+                RailSegment {
+                    record_index: 3,
+                    level: 2
+                }
+            ]
+        );
+        assert_eq!(
+            index.rail_declarations(4, 1).unwrap().unwrap(),
+            to_five.steps[0].declarations
+        );
+        assert_eq!(
+            index.widest_route(8, 10).unwrap().unwrap().provinces,
+            vec![8, 9, 10]
+        );
+    }
+
+    #[test]
+    fn rejects_different_world_and_navigation_province_sets() {
+        let topology = Topology {
+            physical_borders: BTreeMap::new(),
+            special_links: Vec::new(),
+            railways: vec![Railway {
+                level: 1,
+                provinces: vec![1, 2],
+            }],
+            supply_nodes: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let nav = NavigationGraph::from_topology([1, 2], &topology, BTreeMap::new()).unwrap();
+        let snapshot = Snapshot {
+            states: BTreeMap::new(),
+            country_tags: BTreeSet::new(),
+            unknown_owners: BTreeSet::new(),
+            deferred_commands: 0,
+        };
+        let result = LogisticsIndex::build(vec![1, 3], &HashMap::new(), &nav, &snapshot);
+        assert!(
+            result
+                .unwrap_err()
+                .contains("rail endpoint 2 absent from world")
+        );
+    }
+    #[test]
+    fn handles_identity_disconnection_zero_levels_and_unknown_endpoints() {
+        let index = sample();
+        let identity = index.widest_route(7, 7).unwrap().unwrap();
+        assert_eq!(identity.provinces, vec![7]);
+        assert!(identity.steps.is_empty());
+        assert_eq!(identity.bottleneck_declared_level, None);
+        assert_eq!(index.widest_route(5, 6), Ok(None));
+        assert_eq!(index.rail_declarations(5, 6), Ok(None));
+        assert_eq!(index.widest_route(6, 13), Err(UnknownProvince(13)));
+        assert_eq!(
+            index
+                .widest_route(8, 12)
+                .unwrap()
+                .unwrap()
+                .bottleneck_declared_level,
+            Some(0)
+        );
+    }
+}
