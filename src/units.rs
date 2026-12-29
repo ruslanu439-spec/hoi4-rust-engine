@@ -1257,3 +1257,588 @@ impl<'a> UnitMovementRoster<'a> {
         })
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RequirementSlotGroup {
+    Regiments,
+    Support,
+}
+impl RequirementSlotGroup {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Regiments => "regiments",
+            Self::Support => "support",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubunitRequirementSource<'a> {
+    pub file_path: &'a Path,
+    pub declaration_path: &'a [usize],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RequirementSlotIssue {
+    InvalidSlotShape,
+    Coordinate {
+        axis: &'static str,
+        issue: PlacementFieldIssue,
+    },
+    DuplicateCoordinate,
+    IncompleteDefinitionCatalog,
+    MissingDefinition,
+    AmbiguousDefinition {
+        candidates: usize,
+    },
+    UnverifiedDefinition,
+    ConditionalComponents,
+    AlternateManpower,
+    AlternateNeed,
+    Manpower(PlacementFieldIssue),
+    Need(PlacementFieldIssue),
+    InvalidEquipmentToken(String),
+    DuplicateEquipmentToken(String),
+    InvalidEquipmentQuantity(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TemplateRequirementIssue {
+    Group {
+        group: RequirementSlotGroup,
+        issue: PlacementFieldIssue,
+    },
+    UnsupportedLayout {
+        path: Vec<usize>,
+    },
+    EmptyLayout,
+    ManpowerOverflow,
+    NeedOverflow {
+        token: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TemplateProjectionError {
+    ForeignPlacement,
+    InvalidTemplateSource,
+}
+
+/// Direct literal requirements for a single declared regiment/support slot.
+/// Independently missing components remain None. This is raw source data, not
+/// present strength, issued equipment, availability or an actual game unit.
+#[derive(Debug)]
+pub struct TemplateSlotRequirements<'a> {
+    pub group: RequirementSlotGroup,
+    pub path: Vec<usize>,
+    pub token: Option<&'a str>,
+    pub coordinate: Option<(u32, u32)>,
+    pub definition: Option<SubunitRequirementSource<'a>>,
+    pub declared_manpower: Option<u64>,
+    pub declared_need: Option<BTreeMap<String, u64>>,
+    pub issues: Vec<RequirementSlotIssue>,
+}
+
+/// Sums of explicitly declared slot requirements where every relevant source
+/// component is verified, with exact checked arithmetic. None is unresolved,
+/// not zero; per-slot observations remain visible. No effective variants,
+/// modifiers, replacement equipment, supply consumption or actual game formula
+/// is simulated.
+#[derive(Debug)]
+pub struct DivisionTemplateRequirements<'a> {
+    pub source: PlacementSource<'a>,
+    pub template_path: &'a [usize],
+    pub slots: Vec<TemplateSlotRequirements<'a>>,
+    pub issues: Vec<TemplateRequirementIssue>,
+    pub declared_manpower: Option<u64>,
+    pub declared_need: Option<BTreeMap<String, u64>>,
+}
+
+fn named_entry(e: &Entry) -> Option<&str> {
+    match e {
+        Entry::Assign { key, .. } => Some(key),
+        Entry::Bare(Value::Atom(key) | Value::Tagged(key, _)) => Some(key),
+        _ => None,
+    }
+}
+fn requirement_block<'a>(
+    entries: &'a [Entry],
+    field: &str,
+) -> Result<(usize, &'a [Entry]), PlacementFieldIssue> {
+    let mut found = None;
+    for (i, e) in entries.iter().enumerate() {
+        if named_entry(e) != Some(field) {
+            continue;
+        }
+        if found.is_some() {
+            return Err(PlacementFieldIssue::Ambiguous);
+        }
+        found = Some(
+            assignment_block(e)
+                .map(|(_, body)| (i, body))
+                .ok_or(PlacementFieldIssue::NonLiteral),
+        );
+    }
+    found.unwrap_or(Err(PlacementFieldIssue::Missing))
+}
+fn requirement_uint(atom: &str) -> Option<u64> {
+    (!atom.is_empty() && atom.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| atom.parse::<u64>().ok())
+        .flatten()
+}
+fn requirement_token(token: &str) -> bool {
+    token
+        .as_bytes()
+        .first()
+        .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+fn requirement_branch(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "if" | "else_if"
+            | "else"
+            | "random"
+            | "random_list"
+            | "switch"
+            | "limit"
+            | "conditional"
+            | "alternate"
+            | "alternative"
+    )
+}
+fn contains_requirement_key(e: &Entry, test: &impl Fn(&str) -> bool) -> bool {
+    named_entry(e).is_some_and(test)
+        || entry_body(e).is_some_and(|body| {
+            body.iter()
+                .any(|child| contains_requirement_key(child, test))
+        })
+}
+fn alternate_need_key(key: &str) -> bool {
+    key.starts_with("need_")
+        || matches!(
+            key,
+            "equipment_need" | "equipment_needs" | "replacement_equipment" | "replaces" | "replace"
+        )
+}
+
+#[derive(Debug, Clone, Default)]
+struct DefinitionRequirements<'a> {
+    source: Option<SubunitRequirementSource<'a>>,
+    manpower: Option<u64>,
+    need: Option<BTreeMap<String, u64>>,
+    issues: Vec<RequirementSlotIssue>,
+}
+impl<'a> DefinitionRequirements<'a> {
+    fn unresolved(issue: RequirementSlotIssue) -> Self {
+        Self {
+            issues: vec![issue],
+            ..Default::default()
+        }
+    }
+}
+
+fn direct_subunit_body<'a>(
+    file: &'a UnitFile,
+    d: &Declaration,
+    token: &str,
+) -> Option<&'a [Entry]> {
+    if d.conditional {
+        return None;
+    }
+    let [root, member] = d.path.as_slice() else {
+        return None;
+    };
+    let ("sub_units", entries) = assignment_block(file.raw.get(*root)?)? else {
+        return None;
+    };
+    let (key, body) = assignment_block(entries.get(*member)?)?;
+    if key != token {
+        return None;
+    }
+    let actual = declaration(
+        DeclarationKind::SubUnitDefinition,
+        key,
+        body,
+        &d.path,
+        false,
+        None,
+    );
+    (&actual == d).then_some(body)
+}
+
+// Independently count every same-token raw declaration in sub-unit lists,
+// including malformed entries inside recognized conditional/alternate wrappers.
+// Do not recurse into other subunit definition bodies (their stat/equipment
+// keys are not definition candidates).
+fn count_raw_subunit_candidates(entries: &[Entry], token: &str, in_subunits: bool) -> usize {
+    entries
+        .iter()
+        .map(|entry| {
+            let Some(key) = named_entry(entry) else {
+                return 0;
+            };
+            if in_subunits && key == token {
+                1
+            } else if !in_subunits && key == "sub_units" {
+                entry_body(entry).map_or(0, |body| count_raw_subunit_candidates(body, token, true))
+            } else if requirement_branch(key) {
+                entry_body(entry).map_or(0, |body| {
+                    count_raw_subunit_candidates(body, token, in_subunits)
+                })
+            } else {
+                0
+            }
+        })
+        .sum()
+}
+impl UnitsDataset {
+    fn stock_definition_catalog_incomplete(&self) -> bool {
+        self.definitions_attempted > self.definition_files.len()
+            || self.diagnostics.iter().any(|d| {
+                d.source
+                    .parent()
+                    .is_some_and(|parent| parent.ends_with(Path::new("common/units")))
+            })
+    }
+
+    fn declared_subunit_requirements<'a>(&'a self, token: &str) -> DefinitionRequirements<'a> {
+        if self.stock_definition_catalog_incomplete() {
+            return DefinitionRequirements::unresolved(
+                RequirementSlotIssue::IncompleteDefinitionCatalog,
+            );
+        }
+        let candidates = self.find_subunit(token);
+        // The normal index records only assignment blocks. A second malformed
+        // same-token direct assignment in the raw catalog must not disappear
+        // from the uniqueness test merely because it cannot be indexed.
+        let raw_count: usize = self
+            .definition_files
+            .values()
+            .map(|file| count_raw_subunit_candidates(&file.raw, token, false))
+            .sum();
+        let count = candidates.len().max(raw_count);
+        if count == 0 {
+            return DefinitionRequirements::unresolved(RequirementSlotIssue::MissingDefinition);
+        }
+        if count != 1 {
+            return DefinitionRequirements::unresolved(RequirementSlotIssue::AmbiguousDefinition {
+                candidates: count,
+            });
+        }
+        let [(file, d)] = candidates.as_slice() else {
+            return DefinitionRequirements::unresolved(RequirementSlotIssue::UnverifiedDefinition);
+        };
+        let Some(body) = direct_subunit_body(file, d, token) else {
+            return DefinitionRequirements::unresolved(RequirementSlotIssue::UnverifiedDefinition);
+        };
+        let mut result = DefinitionRequirements {
+            source: Some(SubunitRequirementSource {
+                file_path: &file.source,
+                declaration_path: &d.path,
+            }),
+            ..Default::default()
+        };
+        if body
+            .iter()
+            .any(|e| contains_requirement_key(e, &requirement_branch))
+        {
+            result
+                .issues
+                .push(RequirementSlotIssue::ConditionalComponents);
+            return result;
+        }
+        let alternate_manpower = body.iter().any(|e| {
+            named_entry(e).is_some_and(|key| key.starts_with("manpower_"))
+                || (named_entry(e) != Some("manpower")
+                    && named_entry(e) != Some("need")
+                    && entry_body(e).is_some_and(|b| {
+                        b.iter().any(|child| {
+                            contains_requirement_key(child, &|key| {
+                                key == "manpower" || key.starts_with("manpower_")
+                            })
+                        })
+                    }))
+        });
+        if alternate_manpower {
+            result.issues.push(RequirementSlotIssue::AlternateManpower);
+        } else {
+            match placement_atom(body, "manpower")
+                .and_then(|v| requirement_uint(v).ok_or(PlacementFieldIssue::InvalidLiteral))
+            {
+                Ok(v) => result.manpower = Some(v),
+                Err(issue) => result.issues.push(RequirementSlotIssue::Manpower(issue)),
+            }
+        }
+        let alternate_need = body.iter().any(|e| {
+            named_entry(e).is_some_and(alternate_need_key)
+                || (named_entry(e) != Some("need")
+                    && entry_body(e).is_some_and(|b| {
+                        b.iter().any(|child| {
+                            contains_requirement_key(child, &|key| {
+                                key == "need" || alternate_need_key(key)
+                            })
+                        })
+                    }))
+        });
+        if alternate_need {
+            result.issues.push(RequirementSlotIssue::AlternateNeed);
+        } else {
+            match requirement_block(body, "need") {
+                Err(issue) => result.issues.push(RequirementSlotIssue::Need(issue)),
+                Ok((_, entries)) => {
+                    let mut need = BTreeMap::new();
+                    let mut known = true;
+                    for entry in entries {
+                        let Entry::Assign {
+                            key,
+                            op,
+                            value: Value::Atom(atom),
+                        } = entry
+                        else {
+                            result
+                                .issues
+                                .push(RequirementSlotIssue::Need(PlacementFieldIssue::NonLiteral));
+                            known = false;
+                            continue;
+                        };
+                        if !requirement_token(key) {
+                            result
+                                .issues
+                                .push(RequirementSlotIssue::InvalidEquipmentToken(key.clone()));
+                            known = false;
+                            continue;
+                        }
+                        if op != "=" {
+                            result
+                                .issues
+                                .push(RequirementSlotIssue::Need(PlacementFieldIssue::NonLiteral));
+                            known = false;
+                            continue;
+                        }
+                        let Some(quantity) = requirement_uint(atom) else {
+                            result
+                                .issues
+                                .push(RequirementSlotIssue::InvalidEquipmentQuantity(key.clone()));
+                            known = false;
+                            continue;
+                        };
+                        if need.insert(key.clone(), quantity).is_some() {
+                            result
+                                .issues
+                                .push(RequirementSlotIssue::DuplicateEquipmentToken(key.clone()));
+                            known = false;
+                        }
+                    }
+                    if known {
+                        result.need = Some(need);
+                    }
+                }
+            }
+        }
+        result
+    }
+
+    /// Project the exact declared slot requirements of one uniquely resolved
+    /// placement template against this same source dataset's stock definitions.
+    /// An absent optional support group contributes no *declared slots*, never
+    /// an assertion about the game's actual support companies. Missing/malformed
+    /// regiments, empty or alternative layouts prevent complete totals.
+    pub fn project_template_requirements<'a>(
+        &'a self,
+        placement: &DivisionPlacement<'a>,
+    ) -> Result<DivisionTemplateRequirements<'a>, TemplateProjectionError> {
+        let source = placement.source();
+        let template = placement.template();
+        let file = self
+            .get_oob(source.oob_key)
+            .filter(|f| f.source.as_path() == source.file_path)
+            .ok_or(TemplateProjectionError::ForeignPlacement)?;
+        if !file.declarations.iter().any(|d| std::ptr::eq(d, template))
+            || !file
+                .declarations
+                .iter()
+                .any(|d| std::ptr::eq(d, placement.declaration()))
+        {
+            return Err(TemplateProjectionError::ForeignPlacement);
+        }
+        let [root] = template.path.as_slice() else {
+            return Err(TemplateProjectionError::InvalidTemplateSource);
+        };
+        let ("division_template", body) = file
+            .raw
+            .get(*root)
+            .and_then(assignment_block)
+            .ok_or(TemplateProjectionError::InvalidTemplateSource)?
+        else {
+            return Err(TemplateProjectionError::InvalidTemplateSource);
+        };
+        if template.conditional
+            || declaration(
+                DeclarationKind::DivisionTemplate,
+                "division_template",
+                body,
+                &template.path,
+                false,
+                None,
+            ) != *template
+        {
+            return Err(TemplateProjectionError::InvalidTemplateSource);
+        }
+        let mut result = DivisionTemplateRequirements {
+            source,
+            template_path: &template.path,
+            slots: Vec::new(),
+            issues: Vec::new(),
+            declared_manpower: None,
+            declared_need: None,
+        };
+        for (i, e) in body.iter().enumerate() {
+            if matches!(named_entry(e), Some("regiments" | "support")) {
+                continue;
+            }
+            if contains_requirement_key(e, &|key| {
+                requirement_branch(key) || matches!(key, "regiments" | "support")
+            }) {
+                let mut path = template.path.clone();
+                path.push(i);
+                result
+                    .issues
+                    .push(TemplateRequirementIssue::UnsupportedLayout { path });
+            }
+        }
+        for group in [
+            RequirementSlotGroup::Regiments,
+            RequirementSlotGroup::Support,
+        ] {
+            let (group_index, entries) = match requirement_block(body, group.key()) {
+                Ok(group) => group,
+                Err(PlacementFieldIssue::Missing) if group == RequirementSlotGroup::Support => {
+                    continue;
+                }
+                Err(issue) => {
+                    result
+                        .issues
+                        .push(TemplateRequirementIssue::Group { group, issue });
+                    continue;
+                }
+            };
+            for (i, entry) in entries.iter().enumerate() {
+                let mut path = template.path.clone();
+                path.extend([group_index, i]);
+                let mut slot = TemplateSlotRequirements {
+                    group,
+                    path,
+                    token: named_entry(entry),
+                    coordinate: None,
+                    definition: None,
+                    declared_manpower: None,
+                    declared_need: None,
+                    issues: Vec::new(),
+                };
+                if let Some((token, slot_body)) = assignment_block(entry)
+                    && requirement_token(token)
+                    && !requirement_branch(token)
+                    && slot_body
+                        .iter()
+                        .all(|e| matches!(named_entry(e), Some("x" | "y")))
+                {
+                    let coordinate = |axis| {
+                        placement_atom(slot_body, axis).and_then(|v| {
+                            requirement_uint(v)
+                                .and_then(|n| u32::try_from(n).ok())
+                                .ok_or(PlacementFieldIssue::InvalidLiteral)
+                        })
+                    };
+                    let x = coordinate("x");
+                    let y = coordinate("y");
+                    if let Err(issue) = x {
+                        slot.issues
+                            .push(RequirementSlotIssue::Coordinate { axis: "x", issue });
+                    }
+                    if let Err(issue) = y {
+                        slot.issues
+                            .push(RequirementSlotIssue::Coordinate { axis: "y", issue });
+                    }
+                    if let (Ok(x), Ok(y)) = (x, y) {
+                        slot.coordinate = Some((x, y));
+                    }
+                } else {
+                    slot.issues.push(RequirementSlotIssue::InvalidSlotShape);
+                }
+                result.slots.push(slot);
+            }
+        }
+        if result.slots.is_empty() && result.issues.is_empty() {
+            result.issues.push(TemplateRequirementIssue::EmptyLayout);
+        }
+        let mut counts = BTreeMap::new();
+        for slot in &result.slots {
+            if let Some(coordinate) = slot.coordinate {
+                *counts.entry((slot.group, coordinate)).or_insert(0usize) += 1;
+            }
+        }
+        let mut definitions = BTreeMap::new();
+        for slot in &mut result.slots {
+            if let Some(coordinate) = slot.coordinate
+                && counts[&(slot.group, coordinate)] > 1
+            {
+                slot.issues.push(RequirementSlotIssue::DuplicateCoordinate);
+            }
+            if !slot.issues.is_empty() {
+                continue;
+            }
+            let token = slot.token.expect("verified literal slot");
+            let definition = definitions
+                .entry(token)
+                .or_insert_with(|| self.declared_subunit_requirements(token));
+            slot.definition = definition.source;
+            slot.declared_manpower = definition.manpower;
+            slot.declared_need = definition.need.clone();
+            slot.issues.extend(definition.issues.iter().cloned());
+        }
+
+        // Any incomplete layout can hide additional slots. For a complete
+        // layout each component is aggregated independently, only when every
+        // slot supplies that component; no partial subtotal masquerades as a
+        // complete quantity.
+        if !result.issues.is_empty() {
+            return Ok(result);
+        }
+        if result.slots.iter().all(|s| s.declared_manpower.is_some()) {
+            match result.slots.iter().try_fold(0u64, |sum, s| {
+                sum.checked_add(s.declared_manpower.expect("complete manpower"))
+            }) {
+                Some(total) => result.declared_manpower = Some(total),
+                None => result
+                    .issues
+                    .push(TemplateRequirementIssue::ManpowerOverflow),
+            }
+        }
+        if result.slots.iter().all(|s| s.declared_need.is_some()) {
+            let mut total = BTreeMap::<String, u64>::new();
+            let mut overflow = None;
+            'sum: for slot in &result.slots {
+                for (token, &quantity) in slot.declared_need.as_ref().expect("complete need") {
+                    let current = total.entry(token.clone()).or_default();
+                    if let Some(sum) = current.checked_add(quantity) {
+                        *current = sum;
+                    } else {
+                        overflow = Some(token.clone());
+                        break 'sum;
+                    }
+                }
+            }
+            if let Some(token) = overflow {
+                result
+                    .issues
+                    .push(TemplateRequirementIssue::NeedOverflow { token });
+            } else {
+                result.declared_need = Some(total);
+            }
+        }
+        Ok(result)
+    }
+}

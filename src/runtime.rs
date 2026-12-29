@@ -1,12 +1,15 @@
 //! In-memory initial-state runtime for the supported explicit facts. No game saves/executable are modified.
 use crate::{
     country::{CountryDataset, CountrySnapshot},
-    effects::{ExecutionReport, HaltReason, RuntimeFacts, execute_with_global_flag_draft},
+    effects::{
+        ExecutionReport, HaltReason, RuntimeFacts, conditional_ladder,
+        execute_with_global_flag_draft,
+    },
     facts::{country_facts, state_facts},
     history::{Date, Snapshot, StateSnapshot},
     scheduler::DateLabel,
     script::{Entry, Value},
-    triggers::{Scope, Truth},
+    triggers::{GlobalFlagView, Scope, Truth, evaluate_with_runtime_flag_view},
 };
 use std::{
     collections::BTreeMap,
@@ -64,28 +67,6 @@ pub struct LiteralScopeError {
     pub reason: HaltReason,
 }
 
-#[derive(Clone, Copy)]
-struct ScopeSpan {
-    block: usize,
-    offset: usize,
-    wrapped: bool,
-}
-
-impl ScopeSpan {
-    fn error(self, mut path: Vec<usize>, reason: HaltReason) -> LiteralScopeError {
-        if self.wrapped || path.is_empty() {
-            path.insert(0, self.offset);
-        } else {
-            path[0] += self.offset;
-        }
-        LiteralScopeError {
-            block: self.block,
-            path,
-            reason,
-        }
-    }
-}
-
 fn literal_country_tag(tag: &str) -> bool {
     tag.len() == 3
         && tag
@@ -94,20 +75,13 @@ fn literal_country_tag(tag: &str) -> bool {
         && tag.bytes().any(|b| b.is_ascii_uppercase())
 }
 
-fn with_body<'a>(action: RuntimeAction<'a>, body: &'a [Entry]) -> RuntimeAction<'a> {
-    match action {
-        RuntimeAction::Country(tag, _) => RuntimeAction::Country(tag, body),
-        RuntimeAction::State(id, _) => RuntimeAction::State(id, body),
-    }
-}
-
 fn body_of(action: RuntimeAction<'_>) -> &[Entry] {
     match action {
         RuntimeAction::Country(_, body) | RuntimeAction::State(_, body) => body,
     }
 }
 
-/// Recognize only top-level literal route shapes. All other entries stay with
+/// Recognize literal route shapes in explicitly admitted effect lists. Other entries stay with
 /// the caller's active scope; the existing local executor decides their support.
 /// Numeric random-list weights and nested routing cannot reach this helper.
 fn literal_scope_entry(entry: &Entry) -> Option<Result<RuntimeAction<'_>, HaltReason>> {
@@ -139,6 +113,229 @@ fn literal_scope_entry(entry: &Entry) -> Option<Result<RuntimeAction<'_>, HaltRe
     })
 }
 
+/// Scope and branch transitions both consume depth. No dynamic scope frame or
+/// collection iteration is supported by this explicit transaction.
+const MAX_LITERAL_SCOPE_DEPTH: usize = 64;
+
+fn literal_scope_error(
+    block: usize,
+    parent: &[usize],
+    at: usize,
+    reason: HaltReason,
+) -> LiteralScopeError {
+    let mut path = parent.to_vec();
+    path.push(at);
+    LiteralScopeError {
+        block,
+        path,
+        reason,
+    }
+}
+
+struct LiteralScopeDraft<'w> {
+    base: &'w RuntimeWorld,
+    countries: BTreeMap<String, RuntimeFacts>,
+    states: BTreeMap<u32, RuntimeFacts>,
+    staged_globals: BTreeMap<String, bool>,
+    occurrence_date: Option<DateLabel>,
+}
+
+impl LiteralScopeDraft<'_> {
+    fn new(base: &RuntimeWorld, occurrence_date: Option<DateLabel>) -> LiteralScopeDraft<'_> {
+        LiteralScopeDraft {
+            base,
+            countries: BTreeMap::new(),
+            states: BTreeMap::new(),
+            staged_globals: BTreeMap::new(),
+            occurrence_date,
+        }
+    }
+
+    /// Clone each touched scope once; the base world is never changed while
+    /// guards/effects are being interpreted. A selected calendar date belongs
+    /// only to the transaction's drafts.
+    fn ensure(&mut self, action: RuntimeAction<'_>) -> Result<(), HaltReason> {
+        self.base
+            .validate_literal_scope(action, self.occurrence_date)?;
+        let date = self.occurrence_date;
+        match action {
+            RuntimeAction::Country(tag, _) => {
+                if !self.countries.contains_key(tag) {
+                    let mut facts = self.base.countries[tag].clone();
+                    if let Some(date) = date {
+                        facts.triggers.observed_date = Some(date);
+                    }
+                    self.countries.insert(tag.to_owned(), facts);
+                }
+            }
+            RuntimeAction::State(id, _) => {
+                if !self.states.contains_key(&id) {
+                    let mut facts = self.base.states[&id].clone();
+                    if let Some(date) = date {
+                        facts.triggers.observed_date = Some(date);
+                    }
+                    self.states.insert(id, facts);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn guard(&self, action: RuntimeAction<'_>, entries: &[Entry]) -> Truth {
+        let facts = match action {
+            RuntimeAction::Country(tag, _) => &self.countries[tag],
+            RuntimeAction::State(id, _) => &self.states[&id],
+        };
+        evaluate_with_runtime_flag_view(
+            entries,
+            &facts.triggers,
+            &facts.state_flags,
+            &facts.variables,
+            GlobalFlagView {
+                base: Some(&self.base.global_flags),
+                staged: Some(&self.staged_globals),
+            },
+        )
+    }
+
+    fn execute_entry<'a>(
+        &mut self,
+        action: RuntimeAction<'_>,
+        entry: &'a Entry,
+    ) -> ExecutionReport<'a> {
+        let facts = match action {
+            RuntimeAction::Country(tag, _) => self.countries.get_mut(tag),
+            RuntimeAction::State(id, _) => self.states.get_mut(&id),
+        }
+        .expect("ensured active scope");
+        execute_with_global_flag_draft(
+            std::slice::from_ref(entry),
+            facts,
+            &self.base.global_flags,
+            &mut self.staged_globals,
+        )
+    }
+
+    fn list<'a>(
+        &mut self,
+        action: RuntimeAction<'a>,
+        entries: &'a [Entry],
+        offset: usize,
+        allow_literal: bool,
+        block: usize,
+        parent: &mut Vec<usize>,
+        receipt: &mut LiteralScopeReceipt,
+    ) -> Result<(), LiteralScopeError> {
+        let mut i = 0;
+        while i < entries.len() {
+            let entry = &entries[i];
+            if matches!(entry, Entry::Assign { key, .. } if key == "if" || key == "IF") {
+                if parent.len() >= MAX_LITERAL_SCOPE_DEPTH {
+                    return Err(literal_scope_error(
+                        block,
+                        parent,
+                        offset + i,
+                        HaltReason::NestingLimit,
+                    ));
+                }
+                let (end, branches) = conditional_ladder(entries, i)
+                    .map_err(|reason| literal_scope_error(block, parent, offset + i, reason))?;
+                for (index, body, limit) in branches {
+                    match limit.map_or(Truth::True, |(_, predicate)| self.guard(action, predicate))
+                    {
+                        Truth::False => continue,
+                        Truth::Unknown => {
+                            return Err(literal_scope_error(
+                                block,
+                                parent,
+                                offset + index,
+                                HaltReason::UnknownCondition,
+                            ));
+                        }
+                        Truth::True => {
+                            receipt.selected_branches += 1;
+                            parent.push(offset + index);
+                            // Guard before both body fragments, then execute
+                            // their effects in order with the exact AST offsets.
+                            let result = if let Some((limit_index, _)) = limit {
+                                self.list(
+                                    action,
+                                    &body[..limit_index],
+                                    0,
+                                    true,
+                                    block,
+                                    parent,
+                                    receipt,
+                                )
+                                .and_then(|()| {
+                                    self.list(
+                                        action,
+                                        &body[limit_index + 1..],
+                                        limit_index + 1,
+                                        true,
+                                        block,
+                                        parent,
+                                        receipt,
+                                    )
+                                })
+                            } else {
+                                self.list(action, body, 0, true, block, parent, receipt)
+                            };
+                            parent.pop();
+                            result?;
+                            break;
+                        }
+                    }
+                }
+                i = end;
+                continue;
+            }
+
+            if allow_literal && let Some(target) = literal_scope_entry(entry) {
+                if parent.len() >= MAX_LITERAL_SCOPE_DEPTH {
+                    return Err(literal_scope_error(
+                        block,
+                        parent,
+                        offset + i,
+                        HaltReason::NestingLimit,
+                    ));
+                }
+                let target = target
+                    .map_err(|reason| literal_scope_error(block, parent, offset + i, reason))?;
+                self.ensure(target)
+                    .map_err(|reason| literal_scope_error(block, parent, offset + i, reason))?;
+                parent.push(offset + i);
+                // Direct second literal nesting remains unsupported. However,
+                // a supported selected IF/ELSE arm inside this scope is also
+                // an explicitly admitted effect-list position.
+                let result = self.list(target, body_of(target), 0, false, block, parent, receipt);
+                parent.pop();
+                result?;
+            } else {
+                let report = self.execute_entry(action, entry);
+                if let Some(halt) = report.halt {
+                    let mut path = parent.clone();
+                    let mut local = halt.path;
+                    if local.is_empty() {
+                        local.push(offset + i);
+                    } else {
+                        local[0] += offset + i;
+                    }
+                    path.extend(local);
+                    return Err(LiteralScopeError {
+                        block,
+                        path,
+                        reason: halt.reason,
+                    });
+                }
+                receipt.applied += report.applied;
+                receipt.selected_branches += report.selected_branches;
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+}
 impl RuntimeWorld {
     pub fn insert_country(&mut self, tag: &str, s: &CountrySnapshot) {
         self.countries.insert(
@@ -336,11 +533,12 @@ impl RuntimeWorld {
         self.global_flags.extend(staged_globals);
         Ok(reports)
     }
-    /// Explicitly opt into top-level literal country/state effect blocks.
+    /// Explicitly opt into literal country/state targets in root and selected branch bodies.
     /// Each input action supplies its own known root scope. Contiguous
     /// unwrapped entries execute in that root; direct literal target blocks
-    /// switch only for their immediate body. No nested/dynamic scope routing,
-    /// loops, owner/controller resolution or automatic dispatch is inferred.
+    /// switch for their body. Supported selected IF/ELSE arms may route literal
+    /// scopes again; directly nested target blocks, dynamic routing, loops,
+    /// owner/controller resolution and automatic dispatch remain unsupported.
     /// All input blocks form one atomic transaction.
     pub fn execute_literal_scoped_batch(
         &mut self,
@@ -354,72 +552,49 @@ impl RuntimeWorld {
         blocks: &[RuntimeAction<'a>],
         occurrence_date: Option<DateLabel>,
     ) -> Result<Vec<LiteralScopeReceipt>, LiteralScopeError> {
-        let mut actions = Vec::new();
-        let mut origins = Vec::new();
-        let mut receipts = vec![LiteralScopeReceipt::default(); blocks.len()];
-        for (block, root) in blocks.iter().copied().enumerate() {
-            self.validate_literal_scope(root, occurrence_date)
-                .map_err(|reason| LiteralScopeError {
+        let (receipts, countries, states, staged_globals) = {
+            let mut draft = LiteralScopeDraft::new(self, occurrence_date);
+            let mut receipts = Vec::with_capacity(blocks.len());
+            for (block, root) in blocks.iter().copied().enumerate() {
+                draft.ensure(root).map_err(|reason| LiteralScopeError {
                     block,
                     path: Vec::new(),
                     reason,
                 })?;
-            let body = body_of(root);
-            let mut start = 0;
-            for (index, entry) in body.iter().enumerate() {
-                let Some(candidate) = literal_scope_entry(entry) else {
-                    continue;
-                };
-                let origin = ScopeSpan {
+                let mut receipt = LiteralScopeReceipt::default();
+                draft.list(
+                    root,
+                    body_of(root),
+                    0,
+                    true,
                     block,
-                    offset: index,
-                    wrapped: true,
-                };
-                let target = candidate.map_err(|reason| origin.error(Vec::new(), reason))?;
-                self.validate_literal_scope(target, occurrence_date)
-                    .map_err(|reason| origin.error(Vec::new(), reason))?;
-                if start < index {
-                    actions.push(with_body(root, &body[start..index]));
-                    origins.push(ScopeSpan {
-                        block,
-                        offset: start,
-                        wrapped: false,
-                    });
-                }
-                actions.push(target);
-                origins.push(origin);
-                start = index + 1;
+                    &mut Vec::new(),
+                    &mut receipt,
+                )?;
+                receipts.push(receipt);
             }
-            if start < body.len() {
-                actions.push(with_body(root, &body[start..]));
-                origins.push(ScopeSpan {
-                    block,
-                    offset: start,
-                    wrapped: false,
-                });
+            (
+                receipts,
+                draft.countries,
+                draft.states,
+                draft.staged_globals,
+            )
+        };
+        // Every touched identity was checked before cloning it; no roster or
+        // shared global data changed while executing. Commit the whole draft.
+        for (tag, mut facts) in countries {
+            if occurrence_date.is_some() {
+                facts.triggers.observed_date = None;
             }
+            *self.countries.get_mut(&tag).expect("validated country") = facts;
         }
-
-        let reports = self
-            .execute_batch_at_date(&actions, occurrence_date)
-            .map_err(|failure| match failure {
-                RuntimeBatchError::MissingCountry { action_index, .. }
-                | RuntimeBatchError::MissingState { action_index, .. } => {
-                    origins[action_index].error(Vec::new(), HaltReason::WrongOrUnknownScope)
-                }
-                RuntimeBatchError::Halted {
-                    action_index,
-                    report,
-                } => {
-                    let halt = report.halt.expect("halted report contains source path");
-                    origins[action_index].error(halt.path, halt.reason)
-                }
-            })?;
-        for (origin, report) in origins.into_iter().zip(reports) {
-            let receipt = &mut receipts[origin.block];
-            receipt.applied += report.applied;
-            receipt.selected_branches += report.selected_branches;
+        for (id, mut facts) in states {
+            if occurrence_date.is_some() {
+                facts.triggers.observed_date = None;
+            }
+            *self.states.get_mut(&id).expect("validated state") = facts;
         }
+        self.global_flags.extend(staged_globals);
         Ok(receipts)
     }
 

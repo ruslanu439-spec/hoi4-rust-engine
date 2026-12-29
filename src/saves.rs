@@ -361,6 +361,12 @@ impl Default for RestoreOptions<'_> {
 /// include owner, category, cores and claims. Both scopes retain literal
 /// numeric variables. Unobserved facts stay unknown.
 ///
+/// Country manpower, fuel stock, fuel ratio, surrender progress and controlled
+/// division count remain unknown. The original trigger and dynamic variable
+/// documentation describes script queries, not their HOI4txt paths or units.
+/// Same-named saved variables stay in `RuntimeFacts::variables`. State manpower,
+/// partial unit lists and historical commands cannot establish these totals.
+///
 /// `world.global_flags` stays empty. The global flag encoding in HOI4txt
 /// has not been verified. Neither country flags nor script commands establish
 /// a global observation, including an explicit absence.
@@ -657,20 +663,19 @@ impl Projection<'_> {
                 Ok(())
             }
             Section::Country(tag) => {
+                // Only verified country ratios belong here. A new scalar must
+                // never fall through to war support just because it is numeric.
+                let country = &mut self.world.countries.get_mut(tag).unwrap().triggers.country;
+                let field = match key.as_str() {
+                    "stability" => &mut country.stability,
+                    "war_support" => &mut country.war_support,
+                    _ => return Ok(()),
+                };
                 let n = number()?;
                 if !(0.0..=1.0).contains(&n) {
                     return Err(malformed(line, "ratio outside 0..=1"));
                 }
-                let country = &mut self.world.countries.get_mut(tag).unwrap().triggers.country;
-                assign(
-                    if key == "stability" {
-                        &mut country.stability
-                    } else {
-                        &mut country.war_support
-                    },
-                    n,
-                    line,
-                )
+                assign(field, n, line)
             }
             Section::Politics(tag) => {
                 let facts = self.world.countries.get_mut(tag).unwrap();

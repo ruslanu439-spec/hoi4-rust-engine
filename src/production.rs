@@ -1590,3 +1590,461 @@ impl ProductionBook {
         })
     }
 }
+
+/// Literal caller-selected state and building identity for a construction
+/// observation. Neither the state nor building availability is inferred.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ConstructionKey {
+    pub state: u32,
+    pub building: String,
+}
+
+impl ConstructionKey {
+    fn valid(&self) -> bool {
+        self.state > 0
+            && !self.building.is_empty()
+            && self.building.trim() == self.building
+            && !self
+                .building
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '/' | '\\' | ':'))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConstructionCostBasis {
+    CallerObservedEffective,
+    CatalogRawBuilding {
+        id: String,
+        source_path: String,
+        raw_literal: String,
+    },
+}
+
+/// Fixed positive per-completion cost, labelled by its evidence source.
+/// Raw base-cost scenarios are not effective game costs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConstructionCost {
+    basis: ConstructionCostBasis,
+    unit_cost_milli: u64,
+}
+
+impl ConstructionCost {
+    pub fn from_observed_effective(unit_cost_milli: u64) -> Result<Self, ConstructionError> {
+        Self::new(
+            ConstructionCostBasis::CallerObservedEffective,
+            unit_cost_milli,
+        )
+    }
+
+    /// Accept a clean, unique direct building base-cost declaration only
+    /// when no direct per-level-extra field is declared. A present, ambiguous
+    /// or unresolved such field prevents a raw-only fixed-cost scenario.
+    /// The caller must instead provide an explicitly observed cost.
+    pub fn from_catalog_building_base(
+        catalog: &Catalog,
+        id: &str,
+    ) -> Result<Self, ConstructionError> {
+        if !catalog.errors.is_empty() {
+            return Err(ConstructionError::IncompleteCatalog);
+        }
+        let CostLookup::Literal(cost) = catalog.declared_cost(CostField::BuildingBase, id) else {
+            return Err(ConstructionError::UnavailableDeclaredCost);
+        };
+        if !matches!(
+            catalog.declared_cost(CostField::BuildingPerLevelExtra, id),
+            CostLookup::MissingField
+        ) {
+            return Err(ConstructionError::RawLevelExtraPresentOrUnresolved);
+        }
+        Self::new(
+            ConstructionCostBasis::CatalogRawBuilding {
+                id: cost.definition.id.clone(),
+                source_path: cost.source_path.to_owned(),
+                raw_literal: cost.raw.to_owned(),
+            },
+            cost.milli_units,
+        )
+    }
+
+    fn new(basis: ConstructionCostBasis, unit_cost_milli: u64) -> Result<Self, ConstructionError> {
+        if unit_cost_milli == 0 {
+            return Err(ConstructionError::ZeroCost);
+        }
+        Ok(Self {
+            basis,
+            unit_cost_milli,
+        })
+    }
+
+    pub fn basis(&self) -> &ConstructionCostBasis {
+        &self.basis
+    }
+    pub fn unit_cost_milli(&self) -> u64 {
+        self.unit_cost_milli
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConstructionError {
+    ZeroCost,
+    IncompleteCatalog,
+    UnavailableDeclaredCost,
+    RawLevelExtraPresentOrUnresolved,
+    InvalidKey {
+        key: ConstructionKey,
+    },
+    DuplicateCount {
+        key: ConstructionKey,
+    },
+    UnknownCount {
+        key: ConstructionKey,
+    },
+    InvalidLineName,
+    DuplicateLine {
+        line: String,
+    },
+    DuplicateTarget {
+        key: ConstructionKey,
+    },
+    InvalidTarget {
+        key: ConstructionKey,
+        current: u64,
+        target: u64,
+    },
+    CostIdentityMismatch {
+        line: String,
+    },
+    NonMonotonicHour {
+        previous_hour: u64,
+        end_hour: u64,
+    },
+    DuplicateAllocation {
+        line: String,
+    },
+    UnknownLine {
+        line: String,
+    },
+    MissingAllocation {
+        line: String,
+    },
+    TargetOvershoot {
+        line: String,
+        remaining_target_credit_milli: u128,
+    },
+    BudgetOverflow,
+    InsufficientBudget {
+        available_milli: u64,
+        requested_milli: u64,
+    },
+    CountOverflow {
+        key: ConstructionKey,
+    },
+    CreditFailed {
+        line: String,
+        error: CreditProgressError,
+    },
+}
+
+impl std::fmt::Display for ConstructionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+impl std::error::Error for ConstructionError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConstructionLine {
+    key: ConstructionKey,
+    initial_count: u64,
+    target_count: u64,
+    cost: ConstructionCost,
+    progress: CreditState,
+}
+
+impl ConstructionLine {
+    pub fn key(&self) -> &ConstructionKey {
+        &self.key
+    }
+    pub fn target_count(&self) -> u64 {
+        self.target_count
+    }
+    pub fn cost(&self) -> &ConstructionCost {
+        &self.cost
+    }
+    pub fn current_count(&self) -> u64 {
+        self.initial_count + self.progress.completed_quantity
+    }
+    pub fn residual_milli(&self) -> u64 {
+        self.progress.residual_milli
+    }
+
+    /// Exact credit still needed to reach the caller-selected target at the
+    /// selected fixed cost. Wider integer supports every u64 count/cost pair.
+    pub fn remaining_target_credit_milli(&self) -> u128 {
+        self.remaining_credit(self.current_count(), self.progress.residual_milli)
+    }
+
+    fn remaining_credit(&self, count: u64, residual: u64) -> u128 {
+        u128::from(self.target_count - count) * u128::from(self.cost.unit_cost_milli)
+            - u128::from(residual)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConstructionLineReceipt {
+    pub credit: CreditReceipt,
+    pub before_count: u64,
+    pub after_count: u64,
+    pub target_count: u64,
+    pub remaining_target_credit_milli: u128,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ConstructionSliceReceipt {
+    pub start_hour: u64,
+    pub end_hour: u64,
+    pub budget_before_milli: u64,
+    pub budget_used_milli: u64,
+    pub remaining_budget_milli: u64,
+    pub lines: BTreeMap<String, ConstructionLineReceipt>,
+}
+
+/// Explicit construction-accounting scenario. Counts, targets, available
+/// budget and every time-slice credit are supplied by the caller. The book never
+/// derives building slots, damage/repair, cost escalation, infrastructure
+/// multipliers, factory output, energy/resource state or game ticks. One
+/// active line per exact state/building key avoids ambiguous shared targets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConstructionBook {
+    hour: u64,
+    available_budget_milli: u64,
+    counts: BTreeMap<ConstructionKey, u64>,
+    lines: BTreeMap<String, ConstructionLine>,
+}
+
+impl ConstructionBook {
+    pub fn new(start_hour: u64, observed_budget_milli: u64) -> Self {
+        Self {
+            hour: start_hour,
+            available_budget_milli: observed_budget_milli,
+            counts: BTreeMap::new(),
+            lines: BTreeMap::new(),
+        }
+    }
+
+    /// Record a known count once. Missing is not zero.
+    pub fn observe_initial_count(
+        &mut self,
+        key: ConstructionKey,
+        count: u64,
+    ) -> Result<(), ConstructionError> {
+        if !key.valid() {
+            return Err(ConstructionError::InvalidKey { key });
+        }
+        if self.counts.contains_key(&key) {
+            return Err(ConstructionError::DuplicateCount { key });
+        }
+        self.counts.insert(key, count);
+        Ok(())
+    }
+
+    /// Create a new fixed-cost target at this book hour. Raw costs must
+    /// refer exactly to the building in the explicit key.
+    pub fn add_line(
+        &mut self,
+        name: &str,
+        key: ConstructionKey,
+        target_count: u64,
+        cost: ConstructionCost,
+    ) -> Result<(), ConstructionError> {
+        use ConstructionError::*;
+        if !key.valid() {
+            return Err(InvalidKey { key });
+        }
+        if name.is_empty() || name.trim() != name || name.chars().any(char::is_control) {
+            return Err(InvalidLineName);
+        }
+        if self.lines.contains_key(name) {
+            return Err(DuplicateLine {
+                line: name.to_owned(),
+            });
+        }
+        if self.lines.values().any(|line| line.key == key) {
+            return Err(DuplicateTarget { key });
+        }
+        let current = self
+            .counts
+            .get(&key)
+            .copied()
+            .ok_or_else(|| UnknownCount { key: key.clone() })?;
+        if target_count < current {
+            return Err(InvalidTarget {
+                key,
+                current,
+                target: target_count,
+            });
+        }
+        if let ConstructionCostBasis::CatalogRawBuilding { id, .. } = cost.basis() {
+            if id != &key.building {
+                return Err(CostIdentityMismatch {
+                    line: name.to_owned(),
+                });
+            }
+        }
+        self.lines.insert(
+            name.to_owned(),
+            ConstructionLine {
+                key,
+                initial_count: current,
+                target_count,
+                cost,
+                progress: CreditState {
+                    last_hour: self.hour,
+                    completed_quantity: 0,
+                    residual_milli: 0,
+                },
+            },
+        );
+        Ok(())
+    }
+
+    pub fn last_hour(&self) -> u64 {
+        self.hour
+    }
+    pub fn remaining_budget_milli(&self) -> u64 {
+        self.available_budget_milli
+    }
+    pub fn count(&self, key: &ConstructionKey) -> Option<u64> {
+        self.counts.get(key).copied()
+    }
+    pub fn line(&self, name: &str) -> Option<&ConstructionLine> {
+        self.lines.get(name)
+    }
+
+    /// Apply a single later time slice, with exactly one explicit allocation
+    /// (possibly zero) per active line. Credit beyond either the remaining
+    /// target cost or the explicitly supplied shared budget is rejected, not
+    /// spilled into another target. All arithmetic and identities are validated
+    /// before any count, credit residue, budget or hour changes.
+    pub fn apply_slice(
+        &mut self,
+        end_hour: u64,
+        allocations: &[LineCredit<'_>],
+    ) -> Result<ConstructionSliceReceipt, ConstructionError> {
+        use ConstructionError::*;
+        if end_hour <= self.hour {
+            return Err(NonMonotonicHour {
+                previous_hour: self.hour,
+                end_hour,
+            });
+        }
+        let mut credits = BTreeMap::new();
+        let mut budget_used_milli = 0u64;
+        for &allocation in allocations {
+            if !self.lines.contains_key(allocation.line) {
+                return Err(UnknownLine {
+                    line: allocation.line.to_owned(),
+                });
+            }
+            if credits
+                .insert(allocation.line, allocation.credit_milli)
+                .is_some()
+            {
+                return Err(DuplicateAllocation {
+                    line: allocation.line.to_owned(),
+                });
+            }
+            budget_used_milli = budget_used_milli
+                .checked_add(allocation.credit_milli)
+                .ok_or(BudgetOverflow)?;
+        }
+        let budget_before_milli = self.available_budget_milli;
+        let remaining_budget_milli =
+            budget_before_milli
+                .checked_sub(budget_used_milli)
+                .ok_or(InsufficientBudget {
+                    available_milli: budget_before_milli,
+                    requested_milli: budget_used_milli,
+                })?;
+        let mut drafts = Vec::with_capacity(self.lines.len());
+        let mut line_receipts = BTreeMap::new();
+        for (name, line) in &self.lines {
+            let credit_milli = credits
+                .get(name.as_str())
+                .copied()
+                .ok_or_else(|| MissingAllocation { line: name.clone() })?;
+            let before_count = self
+                .counts
+                .get(&line.key)
+                .copied()
+                .ok_or_else(|| UnknownCount {
+                    key: line.key.clone(),
+                })?;
+            let remaining_target_credit_milli = line.remaining_target_credit_milli();
+            if u128::from(credit_milli) > remaining_target_credit_milli {
+                return Err(TargetOvershoot {
+                    line: name.clone(),
+                    remaining_target_credit_milli,
+                });
+            }
+            let (state, credit) = CreditProgress::project_slice(
+                line.cost.unit_cost_milli,
+                line.progress,
+                CreditSlice {
+                    end_hour,
+                    credit_milli,
+                },
+            )
+            .map_err(|error| CreditFailed {
+                line: name.clone(),
+                error,
+            })?;
+            let after_count = before_count
+                .checked_add(credit.completed_in_slice)
+                .ok_or_else(|| CountOverflow {
+                    key: line.key.clone(),
+                })?;
+            if after_count > line.target_count {
+                return Err(TargetOvershoot {
+                    line: name.clone(),
+                    remaining_target_credit_milli,
+                });
+            }
+            let remaining_target_credit_milli =
+                line.remaining_credit(after_count, state.residual_milli);
+            drafts.push((name.clone(), state, line.key.clone(), after_count));
+            line_receipts.insert(
+                name.clone(),
+                ConstructionLineReceipt {
+                    credit,
+                    before_count,
+                    after_count,
+                    target_count: line.target_count,
+                    remaining_target_credit_milli,
+                },
+            );
+        }
+        let start_hour = self.hour;
+        for (name, state, key, count) in drafts {
+            self.lines
+                .get_mut(&name)
+                .expect("validated construction line")
+                .progress = state;
+            *self
+                .counts
+                .get_mut(&key)
+                .expect("validated construction count") = count;
+        }
+        self.available_budget_milli = remaining_budget_milli;
+        self.hour = end_hour;
+        Ok(ConstructionSliceReceipt {
+            start_hour,
+            end_hour,
+            budget_before_milli,
+            budget_used_milli,
+            remaining_budget_milli,
+            lines: line_receipts,
+        })
+    }
+}

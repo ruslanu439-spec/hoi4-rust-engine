@@ -150,3 +150,15 @@ Optional `routing literal` may be the first non-comment line in a calendar pulse
 Explicit headless primitives also support multiple caller-specified production-credit lines and known starting numeric inventories, observed rail capacities with prevalidated timed dispatch and final-only delivery receipts, and multiple declared-unit route movements merged by arrival hour/caller order. These consume caller-supplied observations, not inferred real game rates, capacity, speed, occupancy, or combat. Selected scripted-effect expansion is a separate static bounded operation with explicit file/name bindings, preserved provenance and conservative rejection of parameters, ambiguous names, malformed ladders and cycles. It is not yet automatic in the pulse runner.
 
 Optional `scripted_effect NAME FILENAME.txt` lines before observations/selections explicitly bind a literal scripted-effect name to one exact file basename from the installed `common/scripted_effects` directory (quote an existing basename with spaces). No path traversal, ambiguous binding, late directive, automatic source choice, parameter substitution or opaque-scope expansion. Selected pulse blocks are expanded once before advancing, aggregate budgets are enforced, and failure reports preserve source provenance. Legacy plans with no mappings still use the original local/scoped path. Unknown predicates and unsupported effects remain halt conditions; this does not simulate original complete scripted-effect dispatch.
+
+## Explicit event calls
+
+```powershell
+cargo run --release --locked --offline -- 'C:\Program Files (x86)\Steam\steamapps\common\Hearts of Iron IV' --event-list 0 20
+cargo run --release --locked --offline -- 'C:\Program Files (x86)\Steam\steamapps\common\Hearts of Iron IV' --event-inspect 0 DEN 1936.1.1
+cargo run --release --locked --offline -- '<installation>' --event-run <index> <tag> <epoch> <start-hour> <through-hour> confirmed [option-index]
+```
+
+Event CLI does not infer that an original event call is reached. The `confirmed` token explicitly asserts the caller's observation, scopes and delay must validate, unknown/false gates block execution, random delays without required observations are rejected, and no option is chosen automatically. Read-only original call 0 points to `denmark_political_events.2`, deterministic 24-hour delay with five options; this inspection is not original event execution.
+
+Opt-in literal routing additionally handles exact country/state scope blocks reached inside a supported selected IF/ELSE ladder, using one atomic world draft. Unknown conditions or unsupported nested/dynamic scope/loop still halt without committing. Independently selected scripted trigger definitions may be projected using explicit same-scope AND grouping; no automatic dispatch or opaque scope evaluation.

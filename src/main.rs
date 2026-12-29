@@ -1,6 +1,7 @@
 use hoi4_data_engine::{WorldMap, script::audit_original_scripts, topology::Topology};
 use std::{path::PathBuf, process::ExitCode, time::Instant};
 const PULSE_PLAN_USAGE: &str = "Usage: hoi4-data-engine <installation> --pulse-plan-calendar <plan.txt> <epoch YYYY.M.D> <gregorian|noleap>\nPlan lines: <declaration_index> <TAG> <first_hour> <interval_hours> <last_hour>. Optional first directive: routing literal (explicit top-level country/state wrappers; default local-only; nested/dynamic scopes unsupported). Optional explicit scripted_effect NAME FILENAME mappings before observations/selections (exact direct .txt basename in common/scripted_effects; quote a basename containing spaces, no implicit name resolution). Optional caller observations BEFORE selections: global_flag NAME yes|no; country_flag TAG NAME yes|no; country_surrender TAG DECIMAL (0..1); country_variable TAG NAME DECIMAL (signed, abs<=999999.999). Decimal values use an integer part and at most 3 fractional digits; do not infer missing observations or override known history. Zero interval requires equal first/last (one shot); blank and # comment lines allowed. Explicit caller order for ties; no original dispatch inferred. Limits: 1 MiB plan, 1024 scripted-effect mappings, 4096 observations, 4096 selections, 1000000 occurrences; receipt batches <= 4096.";
+const EVENT_CLI_USAGE: &str = "Usage: hoi4-data-engine <installation> --event-list <offset> <limit 1..256> | --event-inspect <call-index> <TAG> <history-epoch YYYY.M.D> | --event-run <call-index> <TAG> <history-epoch YYYY.M.D> <start-hour> <through-hour> confirmed [option-ordinal]\nThe literal confirmed token declares that the caller reached the exact indexed invocation in this country scope. Explicit hours only, no random draws, automatic dispatch, or automatic option choice. Epoch loads history; no runtime calendar or date observation inferred. Options are zero-based and require an observed true gate.";
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
     let Some(arg) = args.next() else {
@@ -8,9 +9,32 @@ fn main() -> ExitCode {
             "Usage: hoi4-data-engine <original HOI4 installation directory> [--all | --catalogs | --snapshot | --country-history | --characters | --audit-scripts | --runtime-check | --map-preview <new.bmp> | --save-info <save> | --save-scan <save> [max_bytes] | --save-observe <save> | --timeline-save <save> <script> <hour> | --timeline <script> <hour> | --timeline-layered <script> <hour> --layer <root> <descriptor> ... | --pulse-catalog | --pulse-run <index> <tag> <first> <interval> <last> | --pulse-run-save <save> <index> <tag> <first> <interval> <last> | --pulse-run-calendar <index> <tag> <epoch> <gregorian|noleap> <first> <interval> <last> | --pulse-plan-calendar <plan.txt> <epoch> <gregorian|noleap>]"
         );
         eprintln!("{PULSE_PLAN_USAGE}");
+        eprintln!("{EVENT_CLI_USAGE}");
         return ExitCode::from(2);
     };
     let flags: Vec<_> = args.collect();
+    if flags
+        .iter()
+        .any(|a| a == "--event-list" || a == "--event-inspect" || a == "--event-run")
+    {
+        let valid = match flags.first().and_then(|v| v.to_str()) {
+            Some("--event-list") => flags.len() == 3,
+            Some("--event-inspect") => flags.len() == 4,
+            Some("--event-run") => matches!(flags.len(), 7 | 8) && flags[6] == "confirmed",
+            _ => false,
+        };
+        if !valid {
+            eprintln!("{EVENT_CLI_USAGE}");
+            return ExitCode::from(2);
+        }
+        match run_event_cli(std::path::Path::new(&arg), &flags) {
+            Ok(()) => return ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("Event CLI failed: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     if flags.iter().any(|a| a == "--pulse-plan-calendar") {
         if flags.len() != 4 || flags[0] != "--pulse-plan-calendar" {
             eprintln!("{PULSE_PLAN_USAGE}");
@@ -1695,6 +1719,288 @@ fn run_pulse_plan_cli(root: &std::path::Path, flags: &[std::ffi::OsString]) -> R
     print_pulse_plan_stats(&rows, &stats, &runner)?;
     println!(
         "Explicit caller schedule and modeled local effects only. No original game tick equivalence or autonomous hook dispatch."
+    );
+    Ok(())
+}
+
+fn event_number<T: std::str::FromStr>(arg: &std::ffi::OsStr, label: &str) -> Result<T, String> {
+    let value = arg.to_str().ok_or_else(|| format!("invalid {label}"))?;
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!(
+            "invalid {label}; expected nonnegative whole number"
+        ));
+    }
+    value
+        .parse()
+        .map_err(|_| format!("invalid or overflowing {label}"))
+}
+fn event_epoch(arg: &std::ffi::OsStr) -> Result<hoi4_data_engine::history::Date, String> {
+    use hoi4_data_engine::{
+        history::Date,
+        scheduler::{CivilCalendar, DateLabel, LeapPolicy},
+    };
+    let text = arg.to_str().ok_or("invalid history epoch")?;
+    let parts: Vec<_> = text.split('.').collect();
+    if parts.len() != 3
+        || parts
+            .iter()
+            .any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err("history epoch must be YYYY.M.D".into());
+    }
+    let year = parts[0]
+        .parse::<u32>()
+        .map_err(|_| "invalid history epoch year")?;
+    let month = parts[1]
+        .parse::<u8>()
+        .map_err(|_| "invalid history epoch month")?;
+    let day = parts[2]
+        .parse::<u8>()
+        .map_err(|_| "invalid history epoch day")?;
+    // Validate the explicit civil label only, not an engine/calendar policy.
+    CivilCalendar::new(DateLabel::new(year, month, day), LeapPolicy::Gregorian)
+        .map_err(|e| format!("invalid history epoch: {e:?}"))?;
+    Ok(Date(year, u32::from(month), u32::from(day)))
+}
+fn event_source(
+    catalog: &hoi4_data_engine::events::Catalog,
+    source: &hoi4_data_engine::events::SourceRef,
+) -> Result<String, String> {
+    let file = catalog
+        .files
+        .get(source.file)
+        .ok_or("indexed event source file missing")?;
+    Ok(format!(
+        "{} AST {:?}",
+        file.path.display(),
+        source.entry_path
+    ))
+}
+fn print_event_call(
+    catalog: &hoi4_data_engine::events::Catalog,
+    index: usize,
+) -> Result<(), String> {
+    let call = catalog.event_calls.get(index).ok_or("MissingCall")?;
+    println!(
+        "Event call {index}: kind={:?}; target={:?}; source={}; base_hours={:?}; random_hours_exclusive={:?}; random_days_hours_exclusive={:?}; timing uncertainties={}",
+        call.kind,
+        call.target,
+        event_source(catalog, &call.source)?,
+        call.delay.base_hours,
+        call.delay.random_hours_exclusive,
+        call.delay.random_days_hours_exclusive,
+        call.delay.uncertainties.len()
+    );
+    Ok(())
+}
+fn print_event_report(phase: &str, report: &hoi4_data_engine::effects::ExecutionReport<'_>) {
+    println!(
+        "{phase}: primitive effects applied: {}; selected branches: {}",
+        report.applied, report.selected_branches
+    );
+    if let Some(halt) = &report.halt {
+        println!(
+            "{phase} halted: {:?} at AST {:?}; pending entries {}; enclosing continuation blocks {}. Supported prefix retained in memory; not rolled back, replayed or persisted.",
+            halt.reason,
+            halt.path,
+            halt.pending.len(),
+            halt.continuations.len()
+        );
+    }
+}
+fn run_event_cli(root: &std::path::Path, flags: &[std::ffi::OsString]) -> Result<(), String> {
+    use hoi4_data_engine::{
+        event_runtime::{EventRuntime, EventScope, Step},
+        events::Catalog,
+        focus_rules::FocusProgress,
+        runtime::RuntimeWorld,
+        scheduler::GameHour,
+        triggers::{Scope, Truth},
+    };
+    let list = flags[0] == "--event-list";
+    let inspect = flags[0] == "--event-inspect";
+    let index_or_offset: usize =
+        event_number(&flags[1], if list { "offset" } else { "call index" })?;
+    let limit = if list {
+        let n: usize = event_number(&flags[2], "list limit")?;
+        if !(1..=256).contains(&n) {
+            return Err("event list limit must be 1..256".into());
+        }
+        n
+    } else {
+        0
+    };
+    let catalog = Catalog::load(root)?;
+    println!(
+        "Indexed event calls: {}; parsed files: {}; diagnostics: {}",
+        catalog.event_calls.len(),
+        catalog.files.len(),
+        catalog.diagnostics.len()
+    );
+    if list {
+        if index_or_offset > catalog.event_calls.len() {
+            return Err("event list offset exceeds call count".into());
+        }
+        let end = index_or_offset
+            .saturating_add(limit)
+            .min(catalog.event_calls.len());
+        for index in index_or_offset..end {
+            print_event_call(&catalog, index)?;
+        }
+        println!(
+            "Listed calls {index_or_offset}..{end} (exclusive); no implicit lookup or invocation."
+        );
+        return Ok(());
+    }
+    let index = index_or_offset;
+    let tag = flags[2].to_str().ok_or("invalid country tag")?;
+    if !pulse_plan_tag(tag) {
+        return Err("expected a three-character uppercase country tag".into());
+    }
+    let epoch = event_epoch(&flags[3])?;
+    let (start, through, option) = if inspect {
+        (GameHour(0), GameHour(0), None)
+    } else {
+        let start = GameHour(event_number(&flags[4], "start hour")?);
+        let through = GameHour(event_number(&flags[5], "through hour")?);
+        if through < start {
+            return Err("through hour precedes start hour".into());
+        }
+        let option = flags
+            .get(7)
+            .map(|v| event_number(v, "zero-based option ordinal"))
+            .transpose()?;
+        (start, through, option)
+    };
+    let mut world = RuntimeWorld::load(root, epoch)?;
+    let facts = world
+        .countries
+        .get(tag)
+        .ok_or_else(|| format!("unknown country {tag}"))?;
+    if facts.triggers.scope != Scope::Country || facts.triggers.country.tag.as_deref() != Some(tag)
+    {
+        return Err(format!("unverified country scope {tag}"));
+    }
+    println!(
+        "Explicit country scope {tag}; initialized history epoch {}.{}.{}; queue hours do not infer runtime dates or simulation ticks.",
+        epoch.0, epoch.1, epoch.2
+    );
+    let scope = EventScope::Country(tag.to_owned());
+    let mut runtime = EventRuntime::new(&catalog);
+    print_event_call(&catalog, index)?;
+    let info = runtime
+        .inspect_call(index, &scope)
+        .map_err(|e| format!("call inspection rejected: {e:?}"))?;
+    let defs = catalog.events.get(&info.event_id).ok_or("MissingEvent")?;
+    let [definition] = defs.as_slice() else {
+        return Err("AmbiguousEvent".into());
+    };
+    println!(
+        "Verified call index {} event {}: definition={}; delay_hours={}; options={}",
+        info.call_index,
+        info.event_id,
+        event_source(&catalog, &definition.source)?,
+        info.delay_hours,
+        info.option_count
+    );
+    if inspect {
+        println!(
+            "Read-only call inspection; does not establish caller reachability or event eligibility."
+        );
+        return Ok(());
+    }
+    println!(
+        "Caller explicitly confirmed this indexed invocation was reached; scheduling only that call, no automatic dispatch or option selection."
+    );
+    let invocation = runtime
+        .enqueue_verified(start, index, scope, Truth::True)
+        .map_err(|e| format!("event scheduling rejected: {e:?}"))?;
+    println!(
+        "Explicit schedule: start_hour={}; due_hour={}; through_hour={}; sequence={}",
+        start.0, invocation.due.0, through.0, invocation.sequence
+    );
+    let progress = FocusProgress::default();
+    let step = runtime
+        .run_due(through, &mut world, &progress)
+        .map_err(|e| format!("event projection rejected: {e:?}"))?;
+    match step {
+        None => {
+            println!(
+                "Event not due; no effects applied. In-memory pending invocation is not persisted."
+            );
+            if option.is_some() {
+                return Err("option ordinal not applicable before event is due".into());
+            }
+        }
+        Some(Step::Blocked { issue, .. }) => {
+            println!("Event gate blocked; no effects applied.");
+            return Err(format!("event gate blocked: {issue:?}"));
+        }
+        Some(Step::Halted { phase, report, .. }) => {
+            print_event_report(&format!("{phase:?}"), &report);
+            return Err("event halted; supported prefix retained only in memory".into());
+        }
+        Some(Step::Complete { phase, report, .. }) => {
+            print_event_report(&format!("{phase:?}"), &report);
+            println!(
+                "Event completed without a pending option; total primitive effects: {}",
+                report.applied
+            );
+            if option.is_some() {
+                return Err("option ordinal not applicable to completed event".into());
+            }
+        }
+        Some(Step::AwaitingOption {
+            option_count,
+            immediate,
+            ..
+        }) => {
+            print_event_report("Immediate", &immediate);
+            println!(
+                "Awaiting explicit option; {} available ordinals. No option effects applied yet.",
+                option_count
+            );
+            let Some(ordinal) = option else {
+                println!(
+                    "No option ordinal supplied; event remains incomplete, pending choice not persisted."
+                );
+                return Ok(());
+            };
+            let gate=runtime.check_option_with_progress(ordinal,&world,&progress).map_err(|e|format!("explicit option {ordinal} rejected: {e:?}; immediate prefix retained only in memory"))?;
+            if gate != Truth::True {
+                return Err(format!(
+                    "explicit option {ordinal} blocked: OptionGate({gate:?}); immediate prefix retained only in memory, no option effects"
+                ));
+            }
+            println!("Explicit option {ordinal} has observed true gate.");
+            match runtime
+                .choose_option_with_progress(ordinal, &mut world, &progress)
+                .map_err(|e| format!("explicit option {ordinal} rejected: {e:?}"))?
+            {
+                Step::Complete { phase, report, .. } => {
+                    print_event_report(&format!("{phase:?}"), &report);
+                    let total = immediate
+                        .applied
+                        .checked_add(report.applied)
+                        .ok_or("event effect count overflow")?;
+                    println!(
+                        "Event completed with explicit option {ordinal}; total primitive effects: {total}"
+                    );
+                }
+                Step::Halted { phase, report, .. } => {
+                    print_event_report(&format!("{phase:?}"), &report);
+                    return Err(format!(
+                        "explicit option {ordinal} halted; immediate and supported option prefix retained only in memory"
+                    ));
+                }
+                _ => {
+                    return Err("unexpected event option phase; no further action attempted".into());
+                }
+            }
+        }
+    }
+    println!(
+        "In-memory event projection only; no original game files changed, no automatic game ticks or campaign equivalence."
     );
     Ok(())
 }

@@ -126,9 +126,9 @@ fn scope_shape_identity_and_nested_errors_report_source_path_and_discard_everyth
             HaltReason::UnsupportedEffect,
         ),
         (
-            "set_global_flag=prefix if={limit={always=yes} FRA={set_country_flag=nested}}",
+            "set_global_flag=prefix if={limit={always=yes} ZZZ={set_country_flag=nested}}",
             vec![1, 1],
-            HaltReason::UnsupportedEffect,
+            HaltReason::WrongOrUnknownScope,
         ),
         (
             "FRA={set_country_flag=nope} unsupported_fixture=yes",

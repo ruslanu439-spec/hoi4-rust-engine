@@ -1,8 +1,9 @@
 //! Original HOI4 decision definitions. This is a read-only catalog, not a
 //! simulation of activation, targeting, or mission scheduling. An explicit
-//! zero-cost complete-effect preview projects a bounded subset on cloned facts.
+//! zero-cost and caller-confirmed political-power cost previews project a
+//! bounded subset on cloned facts.
 use crate::{
-    effects::{HaltReason, RuntimeFacts, execute},
+    effects::{HaltReason, RuntimeFacts, execute, execute_with_global_flags},
     script::{Entry, Value, parse},
     triggers::{Scope, TriggerFacts, Truth, evaluate},
 };
@@ -255,6 +256,130 @@ pub struct DecisionEffectPreview<'a> {
     pub projected_facts: RuntimeFacts,
     pub applied: usize,
     pub selected_branches: usize,
+}
+
+/// A caller-confirmed political-power charge, never computed from modifiers.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PoliticalPowerCharge {
+    Unknown,
+    /// Caller observed the effective charge equals the literal declaration.
+    ConfirmedDeclared,
+    /// Caller explicitly observed the actual effective charge in points.
+    Observed(f64),
+}
+
+/// Caller observation of eligibility, immediate untargeted operation, and
+/// payment in political power alone. Unknown restrictions cannot be inferred.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PaidActivationObservation {
+    Unconfirmed,
+    ConfirmedImmediateUntargetedPoliticalPower { charge: PoliticalPowerCharge },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PaidPreviewError {
+    Preview(PreviewError),
+    UnknownEffectiveCost,
+    InvalidEffectiveCost,
+    MissingPoliticalPower,
+    InvalidPoliticalPower,
+    InsufficientPoliticalPower {
+        available_milli: i64,
+        required_milli: i64,
+    },
+    PaymentHalted(HaltReason),
+}
+
+impl From<PreviewError> for PaidPreviewError {
+    fn from(value: PreviewError) -> Self {
+        Self::Preview(value)
+    }
+}
+
+/// Exact thousandths of political-power points, distinct from the final
+/// projected facts after complete_effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PoliticalPowerPayment {
+    pub declared_cost_milli: i64,
+    pub effective_cost_milli: i64,
+    pub before_payment_milli: i64,
+    pub after_payment_milli: i64,
+}
+
+/// Hypothetical payment and bounded effects on cloned facts. Never activates
+/// a game decision, charges the caller, or updates global observations.
+#[derive(Debug)]
+pub struct PaidDecisionEffectPreview<'a> {
+    pub category: &'a CategoryDefinition,
+    pub decision: &'a DecisionDefinition,
+    pub gates: GateReport,
+    pub effect_entries: &'a [Entry],
+    pub payment: PoliticalPowerPayment,
+    pub projected_facts: RuntimeFacts,
+    /// Supported complete_effect primitives only, not the payment projection.
+    pub applied: usize,
+    pub selected_branches: usize,
+}
+
+// Same deliberately bounded, exact thousandths representation used by
+// the existing effects executor. Positive declarations require literal
+// digits, never an exponent or a fractional value rounded by f64.
+fn positive_declared_cost_milli(entries: &[Entry]) -> Option<i64> {
+    let mut items = fields(entries, "cost");
+    let (Some(("=", Value::Atom(value))), None) = (items.next(), items.next()) else {
+        return None;
+    };
+    let (whole, fraction) = match value.split_once('.') {
+        Some((whole, fraction)) if !fraction.is_empty() => (whole, fraction),
+        Some(_) => return None,
+        None => (value.as_str(), ""),
+    };
+    if whole.is_empty()
+        || whole.len() > 6
+        || fraction.len() > 3
+        || !whole.bytes().all(|b| b.is_ascii_digit())
+        || !fraction.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let whole = whole.parse::<i64>().ok()?;
+    let fraction_milli =
+        fraction.parse::<i64>().unwrap_or(0) * 10_i64.pow(3 - fraction.len() as u32);
+    let milli = whole * 1000 + fraction_milli;
+    (milli > 0).then_some(milli)
+}
+
+fn observed_milli(value: f64) -> Option<i64> {
+    let milli = (value * 1000.0).round() as i64;
+    (value.is_finite() && milli.unsigned_abs() <= 999_999_999 && milli as f64 / 1000.0 == value)
+        .then_some(milli)
+}
+
+/// Use the existing checked stock political-power arithmetic instead of
+/// duplicating its game bounds or adding a second payment arithmetic model.
+fn pp_effect(milli: i64) -> Entry {
+    let absolute = milli.unsigned_abs();
+    let sign = if milli < 0 { "-" } else { "" };
+    Entry::Assign {
+        key: "add_political_power".to_owned(),
+        op: "=".to_owned(),
+        value: Value::Atom(format!("{sign}{}.{:03}", absolute / 1000, absolute % 1000)),
+    }
+}
+
+fn observed_gate(
+    gate: GateDeclaration<'_>,
+    facts: &RuntimeFacts,
+    global_flags: Option<&BTreeMap<String, bool>>,
+) -> Truth {
+    match gate {
+        GateDeclaration::Absent => Truth::True,
+        GateDeclaration::Unresolved => Truth::Unknown,
+        GateDeclaration::Block(entries) => match global_flags {
+            Some(observations) => facts.evaluate_with_global_flags(entries, observations),
+            None => facts.evaluate(entries),
+        },
+    }
 }
 
 fn explicitly_zero_cost(entries: &[Entry]) -> bool {
@@ -515,6 +640,144 @@ impl Catalog {
             decision,
             gates,
             effect_entries: entries,
+            projected_facts,
+            applied: report.applied,
+            selected_branches: report.selected_branches,
+        })
+    }
+
+    /// Read-only preview of an explicitly confirmed immediate, untargeted
+    /// decision whose only effective charge is political power. The stock
+    /// tutorial/generic decision UI describe political-power cost, but custom
+    /// currencies/cost triggers, timing, modifiers, targeting, AI choices
+    /// and completion tracking are outside this bounded subset.
+    ///
+    /// Recheck the five gates against current explicit runtime observations;
+    /// global flags, if supplied, are borrowed read-only. Verify a positive
+    /// literal declaration and the caller-observed effective charge. Validate
+    /// stock point bounds and affordability, debit a clone, then interpret
+    /// supported complete_effect commands. Any halt discards the clone.
+    pub fn preview_paid_complete_effects<'a>(
+        &'a self,
+        category_id: &str,
+        decision_id: &str,
+        facts: &RuntimeFacts,
+        observation: PaidActivationObservation,
+        global_flags: Option<&BTreeMap<String, bool>>,
+    ) -> Result<PaidDecisionEffectPreview<'a>, PaidPreviewError> {
+        let PaidActivationObservation::ConfirmedImmediateUntargetedPoliticalPower { charge } =
+            observation
+        else {
+            return Err(PreviewError::UnconfirmedActivation.into());
+        };
+        if facts.triggers.scope != Scope::Country {
+            return Err(PreviewError::WrongScope.into());
+        }
+        if !facts.triggers.country.tag.as_deref().is_some_and(|tag| {
+            tag.len() == 3
+                && tag
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        }) {
+            return Err(PreviewError::MissingCountryIdentity.into());
+        }
+        let category = match self.categories.get(category_id).map(Vec::as_slice) {
+            Some([definition]) => definition,
+            Some(_) => return Err(PreviewError::AmbiguousCategory.into()),
+            None => return Err(PreviewError::MissingCategory.into()),
+        };
+        let decision = match self
+            .decisions_in(category_id)
+            .get(decision_id)
+            .map(Vec::as_slice)
+        {
+            Some([definition]) => definition,
+            Some(_) => return Err(PreviewError::AmbiguousDecision.into()),
+            None => return Err(PreviewError::MissingDecision.into()),
+        };
+        let gates = GateReport {
+            category_allowed: observed_gate(category.gate(Gate::Allowed), facts, global_flags),
+            category_visible: observed_gate(category.gate(Gate::Visible), facts, global_flags),
+            decision_allowed: observed_gate(decision.gate(Gate::Allowed), facts, global_flags),
+            decision_visible: observed_gate(decision.gate(Gate::Visible), facts, global_flags),
+            decision_available: observed_gate(decision.gate(Gate::Available), facts, global_flags),
+        };
+        if gates.combined_explicit() != Truth::True {
+            return Err(PreviewError::GateNotTrue(gates).into());
+        }
+        let declared_milli =
+            positive_declared_cost_milli(&decision.entries).ok_or(PreviewError::UnsupportedCost)?;
+        let effective_milli = match charge {
+            PoliticalPowerCharge::Unknown => return Err(PaidPreviewError::UnknownEffectiveCost),
+            PoliticalPowerCharge::ConfirmedDeclared => declared_milli,
+            PoliticalPowerCharge::Observed(value) => observed_milli(value)
+                .filter(|milli| *milli > 0)
+                .ok_or(PaidPreviewError::InvalidEffectiveCost)?,
+        };
+        let mut effect_fields = decision.fields("complete_effect");
+        let entries = match (effect_fields.next(), effect_fields.next()) {
+            (Some(("=", Value::Block(entries))), None) => entries.as_slice(),
+            _ => return Err(PreviewError::InvalidEffectBlock.into()),
+        };
+        validate_fields(&category.entries, true)?;
+        validate_fields(&decision.entries, false)?;
+
+        let before_milli = observed_milli(
+            facts
+                .country_political_power
+                .ok_or(PaidPreviewError::MissingPoliticalPower)?,
+        )
+        .ok_or(PaidPreviewError::InvalidPoliticalPower)?;
+        let mut projected_facts = facts.clone();
+        // A checked zero delta validates the same existing stock-cap bounds
+        // even for an otherwise unaffordable observation. No caller mutation.
+        let verify_bounds = pp_effect(0);
+        if !execute(std::slice::from_ref(&verify_bounds), &mut projected_facts).complete() {
+            return Err(PaidPreviewError::InvalidPoliticalPower);
+        }
+        if before_milli < effective_milli {
+            return Err(PaidPreviewError::InsufficientPoliticalPower {
+                available_milli: before_milli,
+                required_milli: effective_milli,
+            });
+        }
+        // Submit a synthetic, exact debit to the shared effect executor;
+        // this is separate from source complete_effect counts/paths.
+        let debit = pp_effect(-effective_milli);
+        if let Some(halt) = execute(std::slice::from_ref(&debit), &mut projected_facts).halt {
+            return Err(PaidPreviewError::PaymentHalted(halt.reason));
+        }
+        let after_milli = projected_facts
+            .country_political_power
+            .and_then(observed_milli)
+            .ok_or(PaidPreviewError::InvalidPoliticalPower)?;
+        if after_milli != before_milli - effective_milli {
+            return Err(PaidPreviewError::InvalidPoliticalPower);
+        }
+        let report = match global_flags {
+            Some(observations) => {
+                execute_with_global_flags(entries, &mut projected_facts, observations)
+            }
+            None => execute(entries, &mut projected_facts),
+        };
+        if let Some(halt) = report.halt {
+            return Err(PreviewError::EffectHalted {
+                reason: halt.reason,
+                path: halt.path,
+            }
+            .into());
+        }
+        Ok(PaidDecisionEffectPreview {
+            category,
+            decision,
+            gates,
+            effect_entries: entries,
+            payment: PoliticalPowerPayment {
+                declared_cost_milli: declared_milli,
+                effective_cost_milli: effective_milli,
+                before_payment_milli: before_milli,
+                after_payment_milli: after_milli,
+            },
             projected_facts,
             applied: report.applied,
             selected_branches: report.selected_branches,

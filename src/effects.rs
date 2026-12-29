@@ -228,64 +228,10 @@ fn sequence<'a>(
             if parent.len() >= MAX_BRANCH_DEPTH {
                 return pending(HaltReason::NestingLimit, i);
             }
-            let mut end = i + 1;
-            while entries
-                .get(end)
-                .and_then(assign)
-                .is_some_and(|(key, _, _)| matches!(control_key(key), "else_if" | "else"))
-            {
-                end += 1;
-            }
-            let mut branches = Vec::new();
-            for index in i..end {
-                let (key, op, value) = assign(&entries[index]).unwrap();
-                let key = control_key(key);
-                // Do not execute anything in a syntactically invalid ladder.
-                if op != "=" || (key == "else" && index + 1 != end) {
-                    return pending(HaltReason::InvalidShape, i);
-                }
-                let Value::Block(body) = value else {
-                    return pending(HaltReason::InvalidShape, i);
-                };
-                // Stock files also contain legacy-looking embedded ELSE
-                // blocks. Do not infer that layout as a sibling ladder, or
-                // silently skip it if the parent guard is false. A proper
-                // child IF + adjacent alternatives remains supported.
-                if has_orphan_alternative(body)
-                    || body
-                        .iter()
-                        .any(|entry| assign(entry).is_some_and(|(name, _, _)| name == "LIMIT"))
-                {
-                    return pending(HaltReason::InvalidShape, i);
-                }
-                if key == "else" {
-                    if body.iter().any(is_limit) {
-                        return pending(HaltReason::InvalidShape, i);
-                    }
-                    branches.push((index, body.as_slice(), None));
-                } else {
-                    let mut limits = body.iter().enumerate().filter(|(_, entry)| is_limit(entry));
-                    let Some((
-                        limit_index,
-                        Entry::Assign {
-                            op,
-                            value: Value::Block(limit),
-                            ..
-                        },
-                    )) = limits.next()
-                    else {
-                        return pending(HaltReason::InvalidShape, i);
-                    };
-                    if op != "=" || limits.next().is_some() {
-                        return pending(HaltReason::InvalidShape, i);
-                    }
-                    branches.push((
-                        index,
-                        body.as_slice(),
-                        Some((limit_index, limit.as_slice())),
-                    ));
-                }
-            }
+            let (end, branches) = match conditional_ladder(entries, i) {
+                Ok(ladder) => ladder,
+                Err(reason) => return pending(reason, i),
+            };
 
             let mut selected = None;
             for (index, body, limit) in branches {
@@ -345,6 +291,77 @@ fn sequence<'a>(
         }
     }
     None
+}
+
+/// The exact structural ladder accepted by the local effect interpreter.
+/// Scoped execution reuses this shape check but evaluates the guards against
+/// its own currently staged observations.
+pub(crate) type ConditionalBranch<'a> = (usize, &'a [Entry], Option<(usize, &'a [Entry])>);
+
+pub(crate) fn conditional_ladder(
+    entries: &[Entry],
+    start: usize,
+) -> Result<(usize, Vec<ConditionalBranch<'_>>), HaltReason> {
+    if !matches!(entries.get(start).and_then(assign), Some((key, "=", Value::Block(_))) if control_key(key) == "if")
+    {
+        return Err(HaltReason::InvalidShape);
+    }
+    let mut end = start + 1;
+    while entries
+        .get(end)
+        .and_then(assign)
+        .is_some_and(|(key, _, _)| matches!(control_key(key), "else_if" | "else"))
+    {
+        end += 1;
+    }
+    let mut branches = Vec::new();
+    for index in start..end {
+        let (key, op, value) = assign(&entries[index]).ok_or(HaltReason::InvalidShape)?;
+        let key = control_key(key);
+        if op != "=" || (key == "else" && index + 1 != end) {
+            return Err(HaltReason::InvalidShape);
+        }
+        let Value::Block(body) = value else {
+            return Err(HaltReason::InvalidShape);
+        };
+        // Preserve the existing rejection of orphan alternatives and uppercase
+        // LIMIT even when an earlier predicate would make this arm unreachable.
+        if has_orphan_alternative(body)
+            || body
+                .iter()
+                .any(|entry| assign(entry).is_some_and(|(name, _, _)| name == "LIMIT"))
+        {
+            return Err(HaltReason::InvalidShape);
+        }
+        if key == "else" {
+            if body.iter().any(is_limit) {
+                return Err(HaltReason::InvalidShape);
+            }
+            branches.push((index, body.as_slice(), None));
+        } else {
+            let mut limits = body.iter().enumerate().filter(|(_, entry)| is_limit(entry));
+            let Some((
+                limit_index,
+                Entry::Assign {
+                    op,
+                    value: Value::Block(limit),
+                    ..
+                },
+            )) = limits.next()
+            else {
+                return Err(HaltReason::InvalidShape);
+            };
+            if op != "=" || limits.next().is_some() {
+                return Err(HaltReason::InvalidShape);
+            }
+            branches.push((
+                index,
+                body.as_slice(),
+                Some((limit_index, limit.as_slice())),
+            ));
+        }
+    }
+    Ok((end, branches))
 }
 
 fn assign(entry: &Entry) -> Option<(&str, &str, &Value)> {

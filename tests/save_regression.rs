@@ -762,3 +762,119 @@ fn limits_apply_to_selected_facts_only_and_ignore_random_blocks() {
     assert!(!save.world.states.contains_key(&4));
     assert!(!save.world.countries.contains_key("FRA"));
 }
+
+fn assert_unknown_country_observations(save: &hoi4_data_engine::saves::RestoredSave) {
+    let world = &save.world;
+    let country = &world.countries["GER"].triggers.country;
+    assert_eq!(country.manpower, None);
+    assert_eq!(country.fuel, None);
+    assert_eq!(country.fuel_ratio, None);
+    assert_eq!(country.surrender_progress, None);
+    assert_eq!(country.divisions, None);
+
+    // The original country predicates are supported, but each needs its own observation.
+    for predicate in [
+        "has_manpower < 49999",
+        "has_fuel < 60000",
+        "fuel_ratio < 0.9",
+        "surrender_progress < 0.5",
+        "num_divisions > 15",
+    ] {
+        let entries = script::parse(predicate).unwrap();
+        assert_eq!(
+            world.eval_country("GER", &entries),
+            Truth::Unknown,
+            "{predicate}"
+        );
+    }
+}
+
+#[test]
+fn same_named_variables_remain_literal_in_streams_and_zip() {
+    let input = b"HOI4txt\ncountries={GER={stability=0.75 variables={manpower=0 fuel=60000.5 fuel_k=60 fuel_ratio=0.9 surrender_progress=0.5 num_divisions=17}}}";
+    let options = RestoreOptions {
+        max_facts: 6,
+        max_text_bytes: input.len(),
+        ..Default::default()
+    };
+    // CRC32 of this synthetic plaintext, computed independently with zlib.
+    let zip = archive(b"gamestate", input, 0, input.len() as u32, 0x331e1f99);
+    for save in [
+        restore_text_save_reader(ShortReads(input.as_slice(), 1), &options).unwrap(),
+        restore_save_reader(Cursor::new(zip), &options).unwrap(),
+    ] {
+        assert_unknown_country_observations(&save);
+        let facts = &save.world.countries["GER"];
+        assert_eq!(facts.triggers.country.stability, Some(0.75));
+        for (name, value) in [
+            ("manpower", 0.0),
+            ("fuel", 60000.5),
+            ("fuel_k", 60.0),
+            ("fuel_ratio", 0.9),
+            ("surrender_progress", 0.5),
+            ("num_divisions", 17.0),
+        ] {
+            assert_eq!(facts.variables[name], value);
+        }
+    }
+    let limited = RestoreOptions {
+        max_facts: 5,
+        ..options
+    };
+    assert!(matches!(
+        restore_text_save_reader(input.as_slice(), &limited),
+        Err(SaveError::RestoreLimit(_))
+    ));
+}
+
+#[test]
+fn partial_blocks_and_script_names_do_not_supply_country_totals() {
+    // Deliberate lookalikes, not a proposed HOI4txt schema.
+    let data = br#"HOI4txt
+        states={1={owner=GER manpower=322900}}
+        countries={
+            GER={
+                war_support=0.4 set_fuel_ratio=0.8
+                manpower={available=10} fuel={amount=5 capacity=10}
+                units={division={name="sample"}}
+                history={surrender_progress=1 num_divisions=1}
+                has_manpower>100 has_fuel<500 fuel_ratio>0.5
+                surrender_progress<0.5 num_divisions>15
+            }
+            FRA={variables={fuel=1 fuel=2}}
+        }
+    "#;
+    let options = RestoreOptions {
+        countries: Some(&["GER"]),
+        max_records: 2,
+        max_facts: 0,
+        max_scalar_bytes: 3,
+        ..Default::default()
+    };
+    let save = restore_text_save_reader(data.as_slice(), &options).unwrap();
+    assert_eq!(save.world.countries.len(), 1);
+    assert_eq!(
+        save.world.countries["GER"].triggers.country.war_support,
+        Some(0.4)
+    );
+    assert_eq!(
+        save.world.states[&1].triggers.state.owner.as_deref(),
+        Some("GER")
+    );
+    assert_unknown_country_observations(&save);
+
+    let err = restore_text_save_reader(data.as_slice(), &Default::default()).unwrap_err();
+    assert!(
+        matches!(err, SaveError::MalformedText(msg) if msg.contains("duplicate numeric variable"))
+    );
+}
+
+#[test]
+fn unverified_country_keys_do_not_alias_verified_ratios() {
+    let data = b"HOI4txt\ncountries={GER={manpower=100 fuel=8 fuel_ratio=0.7 surrender_progress=0.1 num_divisions=5 stability=0.6 war_support=0.2}}";
+    let save = restore_text_save_reader(data.as_slice(), &Default::default()).unwrap();
+    let country = &save.world.countries["GER"].triggers.country;
+    assert_eq!(country.stability, Some(0.6));
+    assert_eq!(country.war_support, Some(0.2));
+    assert_unknown_country_observations(&save);
+}

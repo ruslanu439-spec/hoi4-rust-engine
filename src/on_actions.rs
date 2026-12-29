@@ -660,7 +660,7 @@ impl<'a> PulseRunner<'a> {
         runner.calendar = Some(calendar);
         Ok(runner)
     }
-    /// Opt into literal top-level country/tag and state-ID blocks within an
+    /// Opt into literal country/tag and state-ID blocks in selected effect lists within an
     /// occurrence. The caller still supplies the actual hook and root scope.
     /// Legacy previews and default runners do not route these blocks.
     pub fn with_literal_scope_blocks(mut self) -> Self {
