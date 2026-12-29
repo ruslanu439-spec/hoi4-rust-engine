@@ -118,6 +118,9 @@ pub struct CountryFacts {
     pub flags: BTreeMap<String, bool>,
     pub ideas: BTreeMap<String, bool>,
     pub technologies: BTreeMap<String, bool>,
+    /// Explicit untargeted dynamic-modifier membership of this country.
+    /// Missing identifiers are unknown, not inactive or absent.
+    pub dynamic_modifiers: BTreeMap<String, bool>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -128,6 +131,9 @@ pub struct StateFacts {
     pub category: Option<String>,
     pub cores: BTreeMap<String, bool>,
     pub claims: BTreeMap<String, bool>,
+    /// Explicit untargeted dynamic-modifier membership of this state,
+    /// independent of the owning country. No magnitude or duration modeled.
+    pub dynamic_modifiers: BTreeMap<String, bool>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -174,6 +180,54 @@ pub(crate) fn literal_symbol(name: &str) -> bool {
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+// Both documented literal query forms refer to observed untargeted
+// membership in exactly the active scope. The optional target/scope field
+// selects a different instance and is deliberately not interpreted.
+fn dynamic_modifier_presence(facts: &TriggerFacts, op: &str, value: &Value) -> Truth {
+    if op != "=" {
+        return Truth::Unknown;
+    }
+    let name = match value {
+        Value::Atom(name) => name,
+        Value::Block(fields) => match fields.as_slice() {
+            [
+                Entry::Assign {
+                    key,
+                    op,
+                    value: Value::Atom(name),
+                },
+            ] if key == "modifier" && op == "=" => name,
+            _ => return Truth::Unknown,
+        },
+        Value::Tagged(_, _) => return Truth::Unknown,
+    };
+    if !literal_symbol(name)
+        || [
+            "THIS",
+            "ROOT",
+            "PREV",
+            "FROM",
+            "OWNER",
+            "CONTROLLER",
+            "OCCUPIED",
+            "CAPITAL",
+            "RANDOM",
+            "GLOBAL",
+            "VAR",
+            "EVENT_TARGET",
+        ]
+        .iter()
+        .any(|reserved| name.eq_ignore_ascii_case(reserved))
+    {
+        return Truth::Unknown;
+    }
+    match facts.scope {
+        Scope::Country => membership(&facts.country.dynamic_modifiers, name),
+        Scope::State => membership(&facts.state.dynamic_modifiers, name),
+        Scope::Unknown => Truth::Unknown,
+    }
 }
 
 fn literal_focus_id(id: &str) -> bool {
@@ -546,6 +600,9 @@ fn eval_entry(
     let Entry::Assign { key, op, value } = entry else {
         return Truth::Unknown;
     };
+    if key == "has_dynamic_modifier" {
+        return dynamic_modifier_presence(facts, op, value);
+    }
     if let Value::Block(entries) = value {
         if op != "=" {
             return Truth::Unknown;
@@ -780,6 +837,7 @@ mod tests {
                 category: Some("town".into()),
                 cores: BTreeMap::from([("POL".into(), true), ("GER".into(), false)]),
                 claims: BTreeMap::from([("GER".into(), true)]),
+                ..Default::default()
             },
             ..Default::default()
         };

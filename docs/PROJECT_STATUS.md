@@ -2,7 +2,7 @@
 
 Independent Rust compatibility research for data files from a locally installed, legitimate Hearts of Iron IV copy. This repository contains original Rust implementation, synthetic fixtures, and tests. It does not distribute original game binaries/assets, saved games, extracted/decompiled code, or local analysis artifacts.
 
-At the verified 2026-12-29 checkpoint: 464 release tests passed, comprising 373 ordinary and 91 optional tests. The optional tests require local original installation files; point `HOI4_DIR`, `HOI4_INSTALL`, and `HOI4_ROOT` at your own installation.
+At the verified 2026-12-29 checkpoint: 489 release tests passed, comprising 392 ordinary and 97 optional tests. The optional tests require local original installation files; point `HOI4_DIR`, `HOI4_INSTALL`, and `HOI4_ROOT` at your own installation.
 
 Implemented bounded capabilities:
 - State/map extraction, explicit history and country facts, strict diagnostic for the incomplete future-dated NOR block (safe 1936 prefix only).
@@ -25,3 +25,5 @@ The next checkpoint integrates optional literal top-level country/state effect r
 Explicit scripted-effect plan bindings now prepare and cache bounded expansions before advancing; aggregate limits and source error ancestry retained, no automatic definition selection. An isolated stock ROM definition produced three primitive effects with deliberately supplied synthetic observations, not a full original campaign or hook.
 
 Additional bounded primitives: explicit known literal scopes inside selected IF branches; selected-source scripted trigger catalogue; caller-confirmed event CLI, read-only original call inspection; exact caller-confirmed paid decision preview; construction book on observed credits and costs; exact raw template manpower/equipment needs from direct stock definitions. These preserve Unknown on missing observations and do not infer actual game activation, modifiers, reinforcement, generation, calendar or AI.
+
+The latest checkpoint adds combined selected scripted-effect/trigger preparation with exact IF-ladder limits, provenance, cached bounded plan and atomic failure; explicit untargeted dynamic-modifier membership observations; a selected event CLI with bounded observation inputs; typed exact equipment-variant mapping and atomic declared-needs reservation. Original event call 30 (DEN), tested with a deliberately synthetic flag observation, applied one effect at hour 48. Original ARG declared 9,000 manpower and 900 infantry equipment; caller-selected 400/500 concrete variants were validated and reserved against synthetic explicitly observed budgets. These are isolated arithmetic and script projections, not actual stock, reinforcement, campaign or engine equivalence.

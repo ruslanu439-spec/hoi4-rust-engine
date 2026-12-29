@@ -1,0 +1,3 @@
+# Deliberately synthetic caller observation for the verified stock call 30.
+# This file is not a game save or a claim that the event actually fired.
+country_flag DEN DEN_has_foreign_support_flag yes

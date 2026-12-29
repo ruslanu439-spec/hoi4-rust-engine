@@ -3,7 +3,8 @@
 use crate::{
     script::{self, Entry, Value},
     scripted_effects::{
-        ExpansionLimit, ExpansionLimits, ExpansionLocation, ExpansionUsage, OriginTree,
+        ExpandedEffects, ExpansionLimit, ExpansionLimits, ExpansionLocation, ExpansionUsage,
+        Invocation as EffectInvocation, OriginTree,
     },
 };
 use std::{
@@ -152,6 +153,7 @@ fn reserved_name(key: &str) -> bool {
             | "is_claimed_by"
             | "has_state_flag"
             | "has_state_category"
+            | "has_dynamic_modifier"
     )
 }
 
@@ -381,6 +383,26 @@ pub enum TriggerExpansionError {
     },
 }
 
+/// Failure provenance is owned; no partial logical AST is returned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TriggerExpansionFailure {
+    pub error: TriggerExpansionError,
+    pub invocations: Vec<TriggerInvocation>,
+    pub active_invocations: Vec<usize>,
+    pub usage: ExpansionUsage,
+}
+
+impl From<TriggerExpansionError> for TriggerExpansionFailure {
+    fn from(error: TriggerExpansionError) -> Self {
+        Self {
+            error,
+            invocations: Vec::new(),
+            active_invocations: Vec::new(),
+            usage: ExpansionUsage::default(),
+        }
+    }
+}
+
 fn limits_valid(limits: ExpansionLimits) -> bool {
     (1..=1024).contains(&limits.max_calls)
         && (1..=32).contains(&limits.max_call_depth)
@@ -423,8 +445,18 @@ impl ScriptedTriggerCatalog {
         selections: &BTreeMap<String, PathBuf>,
         limits: ExpansionLimits,
     ) -> Result<ExpandedTriggers, TriggerExpansionError> {
+        self.expand_with_diagnostics(entries, selections, limits)
+            .map_err(|failure| failure.error)
+    }
+
+    pub fn expand_with_diagnostics(
+        &self,
+        entries: &[Entry],
+        selections: &BTreeMap<String, PathBuf>,
+        limits: ExpansionLimits,
+    ) -> Result<ExpandedTriggers, TriggerExpansionFailure> {
         if !limits_valid(limits) || selections.len() > 1024 {
-            return Err(TriggerExpansionError::InvalidLimits);
+            return Err(TriggerExpansionError::InvalidLimits.into());
         }
         let mut selected = BTreeMap::new();
         for (name, path) in selections {
@@ -451,13 +483,20 @@ impl ScriptedTriggerCatalog {
             active: Vec::new(),
             origins: BTreeMap::new(),
         };
-        let entries = expansion.list(entries, OriginTree::Input, &[], &[], true)?;
-        Ok(ExpandedTriggers {
-            entries,
-            invocations: expansion.invocations,
-            origins: expansion.origins,
-            usage: expansion.usage,
-        })
+        match expansion.list(entries, OriginTree::Input, &[], &[], true) {
+            Ok(entries) => Ok(ExpandedTriggers {
+                entries,
+                invocations: expansion.invocations,
+                origins: expansion.origins,
+                usage: expansion.usage,
+            }),
+            Err(error) => Err(TriggerExpansionFailure {
+                error,
+                invocations: expansion.invocations,
+                active_invocations: expansion.active,
+                usage: expansion.usage,
+            }),
+        }
     }
 }
 
@@ -668,5 +707,376 @@ impl Expansion<'_> {
             op: "=".into(),
             value: Value::Block(body),
         })
+    }
+}
+
+/// Provenance for one transformed IF/ELSE_IF predicate list. Invocation IDs
+/// are local to this limit. Input origins are relative to the original limit
+/// list; prefix them with limit_path to recover the effect-side origin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedLimit {
+    pub limit_path: Vec<usize>,
+    pub invocations: Vec<TriggerInvocation>,
+    pub usage: ExpansionUsage,
+    origins: BTreeMap<Vec<usize>, ExpansionLocation>,
+}
+
+impl PreparedLimit {
+    pub fn origin_at(&self, relative_path: &[usize]) -> Option<&ExpansionLocation> {
+        self.origins.get(relative_path)
+    }
+}
+
+/// The original effect expansion is owned and only its limit predicate bodies
+/// have been replaced one-for-one. Existing effect provenance and construction
+/// usage stay untouched. Usage here is the conservative combined budget:
+/// original charges plus each predicate re-clone/expansion.
+#[derive(Debug)]
+pub struct PreparedEffectLimits {
+    pub expanded: ExpandedEffects,
+    pub predicates: Vec<PreparedLimit>,
+    pub usage: ExpansionUsage,
+}
+
+impl PreparedEffectLimits {
+    pub fn predicate_at(&self, output_path: &[usize]) -> Option<&PreparedLimit> {
+        self.predicates
+            .iter()
+            .find(|limit| output_path.starts_with(&limit.limit_path))
+    }
+
+    pub fn predicate_for_branch(&self, branch_path: &[usize]) -> Option<&PreparedLimit> {
+        self.predicates.iter().find(|limit| {
+            limit.limit_path.len() == branch_path.len() + 1
+                && limit.limit_path.starts_with(branch_path)
+        })
+    }
+
+    pub fn trigger_origin_at(
+        &self,
+        output_path: &[usize],
+    ) -> Option<(&PreparedLimit, &ExpansionLocation)> {
+        let limit = self.predicate_at(output_path)?;
+        let origin = limit.origin_at(&output_path[limit.limit_path.len()..])?;
+        Some((limit, origin))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PredicatePrepareError {
+    InvalidLimits,
+    MalformedControl {
+        path: Vec<usize>,
+    },
+    MissingEffectOrigin {
+        path: Vec<usize>,
+    },
+    Selection {
+        failure: TriggerExpansionFailure,
+    },
+    TriggerExpansion {
+        limit_path: Vec<usize>,
+        failure: TriggerExpansionFailure,
+    },
+    LimitExceeded {
+        limit: ExpansionLimit,
+        limit_path: Vec<usize>,
+    },
+}
+
+fn effect_control(entry: &Entry) -> Option<&str> {
+    let Entry::Assign { key, .. } = entry else {
+        return None;
+    };
+    Some(match key.as_str() {
+        "IF" => "if",
+        "ELSE_IF" => "else_if",
+        "ELSE" => "else",
+        key => key,
+    })
+}
+
+fn effect_assignment(entry: &Entry) -> Option<(&str, &str, &Value)> {
+    match entry {
+        Entry::Assign { key, op, value } => Some((key, op, value)),
+        _ => None,
+    }
+}
+
+fn validate_effect_ladder(
+    entries: &[Entry],
+    parent: &[usize],
+    offset: usize,
+) -> Result<(), PredicatePrepareError> {
+    let error = |index| PredicatePrepareError::MalformedControl {
+        path: child(parent, offset + index),
+    };
+    let mut i = 0;
+    while i < entries.len() {
+        match effect_control(&entries[i]) {
+            Some("if") => {
+                let mut end = i + 1;
+                while entries
+                    .get(end)
+                    .and_then(effect_control)
+                    .is_some_and(|kind| matches!(kind, "else_if" | "else"))
+                {
+                    end += 1;
+                }
+                for (index, branch) in entries.iter().enumerate().take(end).skip(i) {
+                    let Some((_, "=", Value::Block(body))) = effect_assignment(branch) else {
+                        return Err(error(index));
+                    };
+                    let is_else = effect_control(branch) == Some("else");
+                    if is_else && index + 1 != end {
+                        return Err(error(index));
+                    }
+                    let mut limits = 0;
+                    for entry in body {
+                        match effect_assignment(entry) {
+                            Some(("LIMIT", ..)) => return Err(error(index)),
+                            Some(("limit", "=", Value::Block(_))) => limits += 1,
+                            Some(("limit", ..)) => return Err(error(index)),
+                            _ => {}
+                        }
+                    }
+                    if (is_else && limits != 0) || (!is_else && limits != 1) {
+                        return Err(error(index));
+                    }
+                }
+                i = end;
+            }
+            Some("else_if" | "else" | "limit" | "LIMIT") => return Err(error(i)),
+            _ => i += 1,
+        }
+    }
+    Ok(())
+}
+
+fn check_combined(
+    usage: ExpansionUsage,
+    limits: ExpansionLimits,
+    path: &[usize],
+) -> Result<(), PredicatePrepareError> {
+    for (used, max, limit) in [
+        (usage.calls, limits.max_calls, ExpansionLimit::Calls),
+        (usage.entries, limits.max_entries, ExpansionLimit::Entries),
+        (
+            usage.text_bytes,
+            limits.max_text_bytes,
+            ExpansionLimit::TextBytes,
+        ),
+        (
+            usage.max_call_depth,
+            limits.max_call_depth,
+            ExpansionLimit::CallDepth,
+        ),
+        (
+            usage.max_ast_depth,
+            limits.max_ast_depth,
+            ExpansionLimit::AstDepth,
+        ),
+    ] {
+        if used > max {
+            return Err(PredicatePrepareError::LimitExceeded {
+                limit,
+                limit_path: path.to_vec(),
+            });
+        }
+    }
+    Ok(())
+}
+
+struct LimitPreparation<'a> {
+    catalog: &'a ScriptedTriggerCatalog,
+    selections: &'a BTreeMap<String, PathBuf>,
+    limits: ExpansionLimits,
+    usage: ExpansionUsage,
+    effect_origins: BTreeMap<&'a [usize], &'a ExpansionLocation>,
+    effects: &'a [EffectInvocation],
+    predicates: Vec<PreparedLimit>,
+}
+
+impl ScriptedTriggerCatalog {
+    /// Stage trigger-only expansion inside exact supported IF/ELSE_IF limit
+    /// members of a fresh owned scripted-effect expansion. Revalidate the
+    /// effect-list control shapes even though normal expansion already does.
+    /// Unknown scope/operand blocks remain untouched. Any failure consumes the
+    /// candidate without returning a partially modified AST.
+    pub fn expand_effect_limits(
+        &self,
+        mut expanded: ExpandedEffects,
+        selections: &BTreeMap<String, PathBuf>,
+        total_limits: ExpansionLimits,
+    ) -> Result<PreparedEffectLimits, PredicatePrepareError> {
+        if !limits_valid(total_limits) {
+            return Err(PredicatePrepareError::InvalidLimits);
+        }
+        let initial = expanded.usage();
+        check_combined(initial, total_limits, &[])?;
+        // Validate explicit selection even for an effect containing no limits.
+        self.expand_with_diagnostics(&[], selections, total_limits)
+            .map_err(|failure| PredicatePrepareError::Selection { failure })?;
+        let (predicates, usage) = {
+            let origins = expanded
+                .origins
+                .iter()
+                .map(|origin| (origin.output_path.as_slice(), &origin.source))
+                .collect();
+            let mut preparation = LimitPreparation {
+                catalog: self,
+                selections,
+                limits: total_limits,
+                usage: initial,
+                effect_origins: origins,
+                effects: &expanded.invocations,
+                predicates: Vec::new(),
+            };
+            preparation.list(&mut expanded.entries, &[], 0)?;
+            (preparation.predicates, preparation.usage)
+        };
+        Ok(PreparedEffectLimits {
+            expanded,
+            predicates,
+            usage,
+        })
+    }
+}
+
+impl LimitPreparation<'_> {
+    fn effect_call_depth(&self, path: &[usize]) -> Result<usize, PredicatePrepareError> {
+        let error = || PredicatePrepareError::MissingEffectOrigin {
+            path: path.to_vec(),
+        };
+        let mut tree = self.effect_origins.get(path).ok_or_else(error)?.tree;
+        for depth in 0..=self.effects.len() {
+            match tree {
+                OriginTree::Input => return Ok(depth),
+                OriginTree::Invocation(id) => {
+                    tree = self.effects.get(id).ok_or_else(error)?.site.tree
+                }
+            }
+        }
+        Err(error())
+    }
+
+    fn list(
+        &mut self,
+        entries: &mut [Entry],
+        parent: &[usize],
+        offset: usize,
+    ) -> Result<(), PredicatePrepareError> {
+        validate_effect_ladder(entries, parent, offset)?;
+        for (index, entry) in entries.iter_mut().enumerate() {
+            let kind = match effect_control(entry) {
+                Some("if" | "else_if") => 1,
+                Some("else") => 2,
+                _ => continue,
+            };
+            let path = child(parent, offset + index);
+            let Entry::Assign {
+                value: Value::Block(body),
+                ..
+            } = entry
+            else {
+                return Err(PredicatePrepareError::MalformedControl { path });
+            };
+            if kind == 2 {
+                self.list(body, &path, 0)?;
+            } else {
+                let limit_index = body
+                    .iter()
+                    .position(|entry| {
+                        matches!(
+                            effect_assignment(entry),
+                            Some(("limit", "=", Value::Block(_)))
+                        )
+                    })
+                    .ok_or_else(|| PredicatePrepareError::MalformedControl {
+                        path: path.clone(),
+                    })?;
+                let (before, rest) = body.split_at_mut(limit_index);
+                let (limit, after) = rest.split_first_mut().ok_or_else(|| {
+                    PredicatePrepareError::MalformedControl { path: path.clone() }
+                })?;
+                self.list(before, &path, 0)?;
+                let limit_path = child(&path, limit_index);
+                let Entry::Assign {
+                    value: Value::Block(predicates),
+                    ..
+                } = limit
+                else {
+                    return Err(PredicatePrepareError::MalformedControl { path: limit_path });
+                };
+                self.prepare_limit(predicates, limit_path)?;
+                self.list(after, &path, limit_index + 1)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn prepare_limit(
+        &mut self,
+        predicates: &mut Vec<Entry>,
+        path: Vec<usize>,
+    ) -> Result<(), PredicatePrepareError> {
+        let effect_depth = self.effect_call_depth(&path)?;
+        // Individual expansion requires positive limits. Zero remaining budget
+        // can admit only truly zero consumption (checked below), never a
+        // further charge. Depth is absolute in the prepared effect AST.
+        let remaining = ExpansionLimits {
+            max_calls: self
+                .limits
+                .max_calls
+                .saturating_sub(self.usage.calls)
+                .max(1),
+            max_entries: self
+                .limits
+                .max_entries
+                .saturating_sub(self.usage.entries)
+                .max(1),
+            max_text_bytes: self
+                .limits
+                .max_text_bytes
+                .saturating_sub(self.usage.text_bytes)
+                .max(1),
+            max_call_depth: self
+                .limits
+                .max_call_depth
+                .saturating_sub(effect_depth)
+                .max(1),
+            max_ast_depth: self.limits.max_ast_depth.saturating_sub(path.len()).max(1),
+        };
+        let expanded = self
+            .catalog
+            .expand_with_diagnostics(predicates, self.selections, remaining)
+            .map_err(|failure| PredicatePrepareError::TriggerExpansion {
+                limit_path: path.clone(),
+                failure,
+            })?;
+        let used = expanded.usage();
+        let combined = ExpansionUsage {
+            calls: self.usage.calls.saturating_add(used.calls),
+            entries: self.usage.entries.saturating_add(used.entries),
+            text_bytes: self.usage.text_bytes.saturating_add(used.text_bytes),
+            max_call_depth: self
+                .usage
+                .max_call_depth
+                .max(effect_depth.saturating_add(used.max_call_depth)),
+            max_ast_depth: self
+                .usage
+                .max_ast_depth
+                .max(path.len().saturating_add(used.max_ast_depth)),
+        };
+        check_combined(combined, self.limits, &path)?;
+        *predicates = expanded.entries;
+        self.predicates.push(PreparedLimit {
+            limit_path: path,
+            invocations: expanded.invocations,
+            usage: used,
+            origins: expanded.origins,
+        });
+        self.usage = combined;
+        Ok(())
     }
 }

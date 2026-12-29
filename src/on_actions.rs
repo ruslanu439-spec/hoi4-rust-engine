@@ -9,6 +9,7 @@ use crate::{
         ExpandedEffects, ExpansionFailure, ExpansionLimit, ExpansionLimits, ExpansionLocation,
         ExpansionUsage, Invocation as ScriptedInvocation, OriginTree, ScriptedEffectCatalog,
     },
+    scripted_triggers::{PredicatePrepareError, PreparedLimit, ScriptedTriggerCatalog},
     triggers::Scope,
 };
 use std::{
@@ -515,6 +516,17 @@ pub enum PulseRunIssue {
         origin: Option<ExpansionLocation>,
         invocation_chain: Vec<ScriptedInvocation>,
     },
+    /// A branch guard halted after selected same-scope predicate expansion.
+    /// The complete expanded limit is a witness, not attribution to one predicate.
+    ScriptedTriggerHalt {
+        effect: usize,
+        member: usize,
+        expanded_path: Vec<usize>,
+        reason: HaltReason,
+        origin: Option<ExpansionLocation>,
+        invocation_chain: Vec<ScriptedInvocation>,
+        limit: Box<PreparedLimit>,
+    },
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PulseFailure {
@@ -555,6 +567,13 @@ pub enum ScriptedPulsePrepareError {
         source: SourceRef,
         failure: Box<ExpansionFailure>,
     },
+    PredicateExpansion {
+        declaration: usize,
+        effect: usize,
+        member: usize,
+        source: SourceRef,
+        failure: Box<PredicatePrepareError>,
+    },
     AggregateLimit {
         declaration: usize,
         effect: usize,
@@ -568,17 +587,24 @@ const MAX_PREPARED_EFFECT_BLOCKS: usize = 1024;
 
 #[derive(Debug)]
 struct PreparedScriptedPulses {
-    blocks: BTreeMap<usize, Vec<ExpandedEffects>>,
+    blocks: BTreeMap<usize, Vec<PreparedScriptedBlock>>,
     usage: ExpansionUsage,
+}
+
+#[derive(Debug)]
+struct PreparedScriptedBlock {
+    expanded: ExpandedEffects,
+    predicates: Option<Vec<PreparedLimit>>,
 }
 
 fn scripted_halt(
     effect: usize,
     member: usize,
-    expanded: &ExpandedEffects,
+    block: &PreparedScriptedBlock,
     path: Vec<usize>,
     reason: HaltReason,
 ) -> PulseRunIssue {
+    let expanded = &block.expanded;
     let origin = expanded.origin_at(&path).cloned();
     let mut invocation_chain = Vec::new();
     let mut tree = origin.as_ref().map(|location| location.tree);
@@ -595,6 +621,25 @@ fn scripted_halt(
         tree = Some(invocation.site.tree);
     }
     invocation_chain.reverse();
+    if reason == HaltReason::UnknownCondition {
+        if let Some(limit) = block.predicates.as_ref().and_then(|limits| {
+            limits.iter().find(|limit| {
+                limit.limit_path.len() == path.len() + 1
+                    && limit.limit_path.starts_with(&path)
+                    && !limit.invocations.is_empty()
+            })
+        }) {
+            return PulseRunIssue::ScriptedTriggerHalt {
+                effect,
+                member,
+                expanded_path: path,
+                reason,
+                origin,
+                invocation_chain,
+                limit: Box::new(limit.clone()),
+            };
+        }
+    }
     PulseRunIssue::ScriptedHalt {
         effect,
         member,
@@ -679,6 +724,30 @@ impl<'a> PulseRunner<'a> {
         mapping: &BTreeMap<String, PathBuf>,
         limits: ExpansionLimits,
     ) -> Result<(), ScriptedPulsePrepareError> {
+        self.prepare_scripted(scripted, mapping, None, limits)
+    }
+
+    /// Prepare explicitly selected effect calls and same-scope trigger calls
+    /// inside eligible IF/ELSE_IF limits. Opaque scope bodies are not traversed.
+    /// The owned plan is installed atomically after every selected block succeeds.
+    pub fn prepare_scripted_effects_and_triggers(
+        &mut self,
+        scripted: &ScriptedEffectCatalog,
+        mapping: &BTreeMap<String, PathBuf>,
+        triggers: &ScriptedTriggerCatalog,
+        trigger_mapping: &BTreeMap<String, PathBuf>,
+        limits: ExpansionLimits,
+    ) -> Result<(), ScriptedPulsePrepareError> {
+        self.prepare_scripted(scripted, mapping, Some((triggers, trigger_mapping)), limits)
+    }
+
+    fn prepare_scripted(
+        &mut self,
+        scripted: &ScriptedEffectCatalog,
+        mapping: &BTreeMap<String, PathBuf>,
+        trigger_selection: Option<(&ScriptedTriggerCatalog, &BTreeMap<String, PathBuf>)>,
+        limits: ExpansionLimits,
+    ) -> Result<(), ScriptedPulsePrepareError> {
         if self.started {
             return Err(ScriptedPulsePrepareError::AlreadyStarted);
         }
@@ -751,7 +820,26 @@ impl<'a> PulseRunner<'a> {
                         source: d.source.clone(),
                         failure: Box::new(failure),
                     })?;
-                let used = expanded.usage();
+                let (expanded, predicates, used) = match trigger_selection {
+                    Some((catalog, mapping)) => {
+                        let combined = catalog
+                            .expand_effect_limits(expanded, mapping, remaining)
+                            .map_err(|failure| {
+                            ScriptedPulsePrepareError::PredicateExpansion {
+                                declaration,
+                                effect,
+                                member,
+                                source: d.source.clone(),
+                                failure: Box::new(failure),
+                            }
+                        })?;
+                        (combined.expanded, Some(combined.predicates), combined.usage)
+                    }
+                    None => {
+                        let used = expanded.usage();
+                        (expanded, None, used)
+                    }
+                };
                 let next = ExpansionUsage {
                     calls: usage.calls.saturating_add(used.calls),
                     entries: usage.entries.saturating_add(used.entries),
@@ -778,7 +866,10 @@ impl<'a> PulseRunner<'a> {
                     });
                 }
                 usage = next;
-                blocks.push(expanded);
+                blocks.push(PreparedScriptedBlock {
+                    expanded,
+                    predicates,
+                });
             }
             prepared.insert(declaration, blocks);
         }
@@ -817,6 +908,23 @@ impl<'a> PulseRunner<'a> {
             .blocks
             .get(&declaration)?
             .get(effect)
+            .map(|block| &block.expanded)
+    }
+
+    /// Owned source witnesses for explicitly prepared conditional predicates.
+    /// Returns None for an effect-only plan or an unselected block.
+    pub fn prepared_scripted_limits(
+        &self,
+        declaration: usize,
+        effect: usize,
+    ) -> Option<&[PreparedLimit]> {
+        self.prepared_scripted
+            .as_ref()?
+            .blocks
+            .get(&declaration)?
+            .get(effect)?
+            .predicates
+            .as_deref()
     }
 
     fn execute_prepared_scripted_occurrence(
@@ -855,8 +963,8 @@ impl<'a> PulseRunner<'a> {
         let actions: Vec<_> = expanded
             .iter()
             .map(|block| match &occurrence.scope {
-                PulseScope::Country(tag) => RuntimeAction::Country(tag, &block.entries),
-                PulseScope::State(id) => RuntimeAction::State(*id, &block.entries),
+                PulseScope::Country(tag) => RuntimeAction::Country(tag, &block.expanded.entries),
+                PulseScope::State(id) => RuntimeAction::State(*id, &block.expanded.entries),
             })
             .collect();
 

@@ -64,6 +64,8 @@ pub fn state_facts(state: &StateSnapshot) -> TriggerFacts {
                 .map(|s| (s.clone(), false))
                 .chain(state.claims.iter().map(|s| (s.clone(), true)))
                 .collect(),
+            // Dynamic modifier presence requires explicit runtime observations.
+            ..Default::default()
         },
         ..Default::default()
     }

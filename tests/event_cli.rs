@@ -299,3 +299,257 @@ fn installed_exact_denmark_event_call_inspection_only() {
     );
     assert!(!text.contains("primitive effects applied:"));
 }
+
+#[test]
+fn event_observations_enable_only_explicit_true_gate_and_report_named_outcomes() {
+    let f = Fixture::new();
+    f.write("events/fixture.txt",r#"
+        add_namespace=obs
+        country_event={id=obs.1 is_triggered_only=yes option={country_event={id=obs.2 hours=2}}}
+        country_event={id=obs.2 is_triggered_only=yes trigger={has_global_flag=launch has_country_flag=allow surrender_progress>0.30 check_variable={q=-1.125}}
+          immediate={set_country_flag=ready}
+          option={name=chosen trigger={has_country_flag=ready} clr_country_flag=allow}
+        }
+    "#);
+    let missing = f.run_call("0", "12", Some("0"));
+    assert!(!missing.status.success());
+    assert!(
+        err(&missing).contains("EventGate(Unknown)"),
+        "{}",
+        err(&missing)
+    );
+    let path = f.0.join("event observations.txt");
+    f.write("event observations.txt", "global_flag launch no\n");
+    let denied = f.run(&[
+        "--event-run",
+        "0",
+        "AAA",
+        "1936.2.28",
+        "10",
+        "12",
+        "confirmed",
+        "0",
+        "--observations",
+        path.to_str().unwrap(),
+    ]);
+    assert!(!denied.status.success());
+    assert!(
+        err(&denied).contains("EventGate(False)"),
+        "{}",
+        err(&denied)
+    );
+    assert!(!out(&denied).contains("primitive effects applied:"));
+    let source = "global_flag launch yes\ncountry_flag AAA allow yes\ncountry_surrender AAA 0.31\ncountry_variable AAA q -1.125\n";
+    f.write("event observations.txt", source);
+    let awaiting = f.run(&[
+        "--event-run",
+        "0",
+        "AAA",
+        "1936.2.28",
+        "10",
+        "12",
+        "confirmed",
+        "--observations",
+        path.to_str().unwrap(),
+    ]);
+    assert!(awaiting.status.success(), "{}", err(&awaiting));
+    let text = out(&awaiting);
+    assert!(
+        text.contains("No option ordinal supplied")
+            && text.contains(
+                "Caller observation country_flag AAA allow: supplied=true; resulting=Some(true)"
+            ),
+        "{text}"
+    );
+    let chosen = f.run(&[
+        "--event-run",
+        "0",
+        "AAA",
+        "1936.2.28",
+        "10",
+        "12",
+        "confirmed",
+        "0",
+        "--observations",
+        path.to_str().unwrap(),
+    ]);
+    assert!(chosen.status.success(), "{}", err(&chosen));
+    let text = out(&chosen);
+    assert!(
+        text.contains("Explicit caller observations: 4")
+            && text.contains("total primitive effects: 2"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "Caller observation country_flag AAA allow: supplied=true; resulting=Some(false)"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("Caller observation global_flag launch: supplied=true; resulting=Some(true)"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "Caller observation country_variable AAA q: supplied=-1.125; resulting=Some(-1.125)"
+        ),
+        "{text}"
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), source);
+}
+
+#[test]
+fn event_observations_only_accept_selected_country_and_unambiguous_literals() {
+    let f = Fixture::new();
+    let path = f.0.join("obs.txt");
+    let run = |source: &str| {
+        f.write("obs.txt", source);
+        f.run(&[
+            "--event-run",
+            "0",
+            "AAA",
+            "1936.2.28",
+            "10",
+            "15",
+            "confirmed",
+            "0",
+            "--observations",
+            path.to_str().unwrap(),
+        ])
+    };
+    for (source, diagnostic) in [
+        ("0 AAA 0 0 0\n", "observation line 1: only global_flag"),
+        ("routing literal\n", "observation line 1: only global_flag"),
+        (
+            "scripted_effect test a.txt\n",
+            "observation line 1: only global_flag",
+        ),
+        (
+            "country_flag BBB flag yes\n",
+            "observation line 1: country observation must target selected country AAA",
+        ),
+        (
+            "country_flag AAA eligible yes\n",
+            "observation line 1: duplicate known observation",
+        ),
+        (
+            "country_flag AAA eligible no\n",
+            "observation line 1: conflicting known observation",
+        ),
+        (
+            "country_variable AAA x 1\n",
+            "observation line 1: conflicting known observation",
+        ),
+        (
+            "country_variable AAA q 0.0001\n",
+            "observation line 1: invalid decimal observation",
+        ),
+        (
+            "country_surrender AAA 1.001\n",
+            "observation line 1: country_surrender must be in the range 0..1",
+        ),
+        (
+            "global_flag h junk\n",
+            "observation line 1: expected yes or no",
+        ),
+        (
+            "global_flag h yes\nglobal_flag h yes\n",
+            "observation line 2: duplicate observation",
+        ),
+        (
+            "global_flag h yes\nglobal_flag h no\n",
+            "observation line 2: conflicting observation",
+        ),
+        (
+            "# only comments\n",
+            "event observations file contains no observations",
+        ),
+    ] {
+        let result = run(source);
+        assert!(!result.status.success(), "accepted {source:?}");
+        assert!(
+            err(&result).contains(diagnostic),
+            "expected {diagnostic}, got {}",
+            err(&result)
+        );
+        assert!(!out(&result).contains("primitive effects applied:"));
+    }
+    let too_many = (0..4097)
+        .map(|i| format!("global_flag flag_{i} yes\n"))
+        .collect::<String>();
+    let result = run(&too_many);
+    assert!(!result.status.success());
+    assert!(err(&result).contains("observation line 4097: observation count exceeds 4096"));
+    let too_large = run(&" ".repeat(1024 * 1024 + 1));
+    assert!(!too_large.status.success());
+    assert!(err(&too_large).contains("event observations exceed 1 MiB byte limit"));
+    let missing_path = f.run(&[
+        "--event-run",
+        "0",
+        "AAA",
+        "1936.2.28",
+        "10",
+        "15",
+        "confirmed",
+        "--observations",
+    ]);
+    assert_eq!(missing_path.status.code(), Some(2));
+    let inspect_file = f.run(&[
+        "--event-inspect",
+        "0",
+        "AAA",
+        "1936.2.28",
+        "--observations",
+        path.to_str().unwrap(),
+    ]);
+    assert_eq!(inspect_file.status.code(), Some(2));
+}
+
+#[test]
+#[ignore = "installed original event call30; synthetic caller flag, explicit option, no original whole caller/campaign claim; set HOI4_DIR"]
+fn original_denmark_event_option_clears_explicit_synthetic_flag() {
+    let root = PathBuf::from(std::env::var_os("HOI4_DIR").expect("set HOI4_DIR"));
+    let f = Fixture::new();
+    let observation = "country_flag DEN DEN_has_foreign_support_flag yes\n";
+    f.write("obs.txt", observation);
+    let path = f.0.join("obs.txt");
+    let result = Command::new(env!("CARGO_BIN_EXE_hoi4-data-engine"))
+        .arg(&root)
+        .args([
+            "--event-run",
+            "30",
+            "DEN",
+            "1936.1.1",
+            "0",
+            "48",
+            "confirmed",
+            "0",
+            "--observations",
+        ])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "stdout={} stderr={}",
+        out(&result),
+        err(&result)
+    );
+    let text = out(&result);
+    println!("{text}");
+    assert!(
+        text.contains("Verified call index 30 event denmark_resistance_event.3")
+            && text.contains("due_hour=48; through_hour=48"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Immediate: primitive effects applied: 0")
+            && text.contains("Explicit option 0 has observed true gate")
+            && text.contains("Option(0): primitive effects applied: 1")
+            && text.contains("total primitive effects: 1"),
+        "{text}"
+    );
+    assert!(text.contains("Caller observation country_flag DEN DEN_has_foreign_support_flag: supplied=true; resulting=Some(false)"),"{text}");
+    assert_eq!(fs::read_to_string(path).unwrap(), observation);
+}

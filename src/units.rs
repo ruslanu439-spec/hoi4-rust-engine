@@ -1842,3 +1842,443 @@ impl UnitsDataset {
         Ok(result)
     }
 }
+
+/// Exact source coordinates of one direct equipment definition. This is not
+/// evidence that technology/DLC permits it, that it can be manufactured, or
+/// that any copies are in inventory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EquipmentIdentitySource<'a> {
+    pub id: &'a str,
+    pub source_path: &'a str,
+    pub ast_path: [usize; 2],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeclaredEquipmentArchetype<'a> {
+    pub variant: EquipmentIdentitySource<'a>,
+    pub archetype: EquipmentIdentitySource<'a>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EquipmentIdentityError {
+    IncompleteCatalog,
+    InvalidId {
+        id: String,
+    },
+    MissingDefinition {
+        id: String,
+    },
+    AmbiguousDefinition {
+        id: String,
+        candidates: usize,
+    },
+    InvalidSource {
+        id: String,
+    },
+    Field {
+        id: String,
+        field: &'static str,
+        issue: PlacementFieldIssue,
+    },
+    AlternateField {
+        id: String,
+        field: &'static str,
+    },
+    NotVariant {
+        id: String,
+    },
+    NotVerifiedConcrete {
+        id: String,
+    },
+    TargetNotArchetype {
+        id: String,
+    },
+    ContradictoryArchetype {
+        id: String,
+    },
+    SelfArchetype {
+        id: String,
+    },
+}
+
+fn equipment_catalog_clean(catalog: &crate::production::Catalog) -> bool {
+    catalog.errors.is_empty() && catalog.non_utf8 == 0 && catalog.attempted <= catalog.files.len()
+}
+fn count_raw_equipment_candidates(entries: &[Entry], id: &str, inside: bool) -> usize {
+    entries
+        .iter()
+        .map(|entry| {
+            let Some(key) = named_entry(entry) else {
+                return 0;
+            };
+            if inside && key == id {
+                1
+            } else if !inside && key == "equipments" {
+                entry_body(entry).map_or(0, |body| count_raw_equipment_candidates(body, id, true))
+            } else if requirement_branch(key) || matches!(key, "allowed" | "dlc_allowed") {
+                // Count potential same-ID declarations behind a recognized
+                // alternative. Never descend into other equipment bodies, whose
+                // field names are not declaration IDs.
+                entry_body(entry).map_or(0, |body| count_raw_equipment_candidates(body, id, inside))
+            } else {
+                0
+            }
+        })
+        .sum()
+}
+
+fn exact_equipment_source<'a>(
+    catalog: &'a crate::production::Catalog,
+    id: &str,
+) -> Result<(EquipmentIdentitySource<'a>, &'a [Entry]), EquipmentIdentityError> {
+    use crate::production::Kind;
+    if !equipment_catalog_clean(catalog) {
+        return Err(EquipmentIdentityError::IncompleteCatalog);
+    }
+    if !requirement_token(id) {
+        return Err(EquipmentIdentityError::InvalidId { id: id.into() });
+    }
+    let candidates = catalog.find(Kind::Equipment, id);
+    let raw_count: usize = catalog
+        .files
+        .iter()
+        .map(|file| count_raw_equipment_candidates(&file.ast, id, false))
+        .sum();
+    let count = candidates.len().max(raw_count);
+    if count == 0 {
+        return Err(EquipmentIdentityError::MissingDefinition { id: id.into() });
+    }
+    if count != 1 {
+        return Err(EquipmentIdentityError::AmbiguousDefinition {
+            id: id.into(),
+            candidates: count,
+        });
+    }
+    let [definition] = candidates.as_slice() else {
+        return Err(EquipmentIdentityError::InvalidSource { id: id.into() });
+    };
+    let body = catalog
+        .raw_definition(definition)
+        .ok_or_else(|| EquipmentIdentityError::InvalidSource { id: id.into() })?;
+    let source = catalog
+        .files
+        .get(definition.file)
+        .ok_or_else(|| EquipmentIdentityError::InvalidSource { id: id.into() })?;
+    Ok((
+        EquipmentIdentitySource {
+            id: &definition.id,
+            source_path: &source.path,
+            ast_path: [definition.outer, definition.inner],
+        },
+        body,
+    ))
+}
+
+/// Observe a direct literal field only. A same-name nested field makes a
+/// unique unconditional declaration uncertain; unrelated nested rules,
+/// parent fields and availability metadata are not interpreted.
+fn equipment_identity_field<'a>(
+    identity: EquipmentIdentitySource<'a>,
+    body: &'a [Entry],
+    field: &'static str,
+) -> Result<Option<&'a str>, EquipmentIdentityError> {
+    if body.iter().any(|entry| {
+        entry_body(entry).is_some_and(|nested| {
+            nested
+                .iter()
+                .any(|child| contains_requirement_key(child, &|key| key == field))
+        })
+    }) {
+        return Err(EquipmentIdentityError::AlternateField {
+            id: identity.id.into(),
+            field,
+        });
+    }
+    match placement_atom(body, field) {
+        Ok(value) => Ok(Some(value)),
+        Err(PlacementFieldIssue::Missing) => Ok(None),
+        Err(issue) => Err(EquipmentIdentityError::Field {
+            id: identity.id.into(),
+            field,
+            issue,
+        }),
+    }
+}
+fn equipment_archetype_flag(
+    identity: EquipmentIdentitySource<'_>,
+    body: &[Entry],
+) -> Result<Option<bool>, EquipmentIdentityError> {
+    match equipment_identity_field(identity, body, "is_archetype")? {
+        None => Ok(None),
+        Some("yes") => Ok(Some(true)),
+        Some("no") => Ok(Some(false)),
+        Some(_) => Err(EquipmentIdentityError::Field {
+            id: identity.id.into(),
+            field: "is_archetype",
+            issue: PlacementFieldIssue::InvalidLiteral,
+        }),
+    }
+}
+
+/// Inspect a unique direct literal variant -> archetype edge in the supplied
+/// clean raw equipment catalog. The target must explicitly be an archetype
+/// (is_archetype=yes). No fallback through parent, technology, inheritance,
+/// conditional branches, DLC, or manufacture/availability inference.
+pub fn declared_equipment_archetype<'a>(
+    catalog: &'a crate::production::Catalog,
+    exact_variant_id: &str,
+) -> Result<DeclaredEquipmentArchetype<'a>, EquipmentIdentityError> {
+    let (variant, body) = exact_equipment_source(catalog, exact_variant_id)?;
+    if equipment_archetype_flag(variant, body)? == Some(true) {
+        return Err(EquipmentIdentityError::NotVariant {
+            id: variant.id.into(),
+        });
+    }
+    let archetype_id = equipment_identity_field(variant, body, "archetype")?.ok_or_else(|| {
+        EquipmentIdentityError::Field {
+            id: variant.id.into(),
+            field: "archetype",
+            issue: PlacementFieldIssue::Missing,
+        }
+    })?;
+    if !requirement_token(archetype_id) {
+        return Err(EquipmentIdentityError::Field {
+            id: variant.id.into(),
+            field: "archetype",
+            issue: PlacementFieldIssue::InvalidLiteral,
+        });
+    }
+    if archetype_id == variant.id {
+        return Err(EquipmentIdentityError::SelfArchetype {
+            id: variant.id.into(),
+        });
+    }
+    let (archetype, target_body) = exact_equipment_source(catalog, archetype_id)?;
+    if equipment_archetype_flag(archetype, target_body)? != Some(true) {
+        return Err(EquipmentIdentityError::TargetNotArchetype {
+            id: archetype.id.into(),
+        });
+    }
+    if equipment_identity_field(archetype, target_body, "archetype")?.is_some() {
+        return Err(EquipmentIdentityError::ContradictoryArchetype {
+            id: archetype.id.into(),
+        });
+    }
+    Ok(DeclaredEquipmentArchetype { variant, archetype })
+}
+
+/// One explicit positive allocation of a declared need category to an exact
+/// equipment definition ID. Multiple different exact IDs can satisfy one
+/// category only when the caller independently specifies each quantity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EquipmentNeedSelection<'a> {
+    pub need_key: &'a str,
+    pub equipment_id: &'a str,
+    pub quantity: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EquipmentNeedEvidence<'a> {
+    DirectArchetype(DeclaredEquipmentArchetype<'a>),
+    /// The need key already equals the selected concrete definition. A
+    /// literal is_archetype=no or an independently verified direct relation
+    /// distinguishes it from an unverified/archetype-only stock identifier.
+    ExactItem {
+        item: EquipmentIdentitySource<'a>,
+        relation: Option<DeclaredEquipmentArchetype<'a>>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedEquipmentNeedRow<'a> {
+    pub need_key: String,
+    pub equipment_id: String,
+    pub quantity: u64,
+    pub evidence: EquipmentNeedEvidence<'a>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EquipmentNeedMapError {
+    MissingDeclaredNeed,
+    Catalog(EquipmentIdentityError),
+    UnknownNeed {
+        row: usize,
+        need_key: String,
+    },
+    ZeroQuantity {
+        row: usize,
+    },
+    DuplicateRow {
+        first: usize,
+        duplicate: usize,
+    },
+    Relation {
+        row: usize,
+        issue: EquipmentIdentityError,
+    },
+    WrongArchetype {
+        row: usize,
+        need_key: String,
+        actual_archetype: String,
+    },
+    NeedQuantityOverflow {
+        need_key: String,
+    },
+    ExactQuantityOverflow {
+        equipment_id: String,
+    },
+    NeedQuantityMismatch {
+        need_key: String,
+        required: u64,
+        selected: u64,
+    },
+}
+
+/// Entire declared need map covered by explicit, source-verified caller rows,
+/// aggregated by exact inventory key with checked arithmetic. No inventory
+/// was accessed, no item reserved, no variant chosen automatically, and no
+/// game compatibility or effective strength inferred.
+#[derive(Debug)]
+pub struct MappedEquipmentRequirements<'a> {
+    source: PlacementSource<'a>,
+    template_path: &'a [usize],
+    declared_manpower: Option<u64>,
+    exact_need: BTreeMap<String, u64>,
+    rows: Vec<VerifiedEquipmentNeedRow<'a>>,
+}
+impl<'a> MappedEquipmentRequirements<'a> {
+    pub fn source(&self) -> PlacementSource<'a> {
+        self.source
+    }
+    pub fn template_path(&self) -> &'a [usize] {
+        self.template_path
+    }
+    pub fn declared_manpower(&self) -> Option<u64> {
+        self.declared_manpower
+    }
+    pub fn exact_need(&self) -> &BTreeMap<String, u64> {
+        &self.exact_need
+    }
+    pub fn rows(&self) -> &[VerifiedEquipmentNeedRow<'a>] {
+        &self.rows
+    }
+}
+
+fn exact_item_evidence<'a>(
+    catalog: &'a crate::production::Catalog,
+    id: &str,
+) -> Result<EquipmentNeedEvidence<'a>, EquipmentIdentityError> {
+    let (item, body) = exact_equipment_source(catalog, id)?;
+    let flag = equipment_archetype_flag(item, body)?;
+    if flag == Some(true) {
+        return Err(EquipmentIdentityError::NotVariant { id: item.id.into() });
+    }
+    let relation = match equipment_identity_field(item, body, "archetype")? {
+        Some(_) => Some(declared_equipment_archetype(catalog, id)?),
+        None if flag == Some(false) => None,
+        None => return Err(EquipmentIdentityError::NotVerifiedConcrete { id: item.id.into() }),
+    };
+    Ok(EquipmentNeedEvidence::ExactItem { item, relation })
+}
+
+impl<'a> DivisionTemplateRequirements<'a> {
+    /// Convert the completely declared need map to exact stock identifiers
+    /// using only explicit caller selections and direct catalog evidence.
+    /// Every positive declared need must be covered exactly; explicit zero
+    /// needs require no row. Extra categories, duplicate pairs, missing or
+    /// excessive quantities, ambiguous relations and overflow all reject the
+    /// entire mapping. Other unresolved source components remain unresolved.
+    pub fn map_exact_equipment_needs<'b>(
+        &self,
+        catalog: &'b crate::production::Catalog,
+        selections: &[EquipmentNeedSelection<'_>],
+    ) -> Result<MappedEquipmentRequirements<'b>, EquipmentNeedMapError>
+    where
+        'a: 'b,
+    {
+        let needs = self
+            .declared_need
+            .as_ref()
+            .ok_or(EquipmentNeedMapError::MissingDeclaredNeed)?;
+        if !equipment_catalog_clean(catalog) {
+            return Err(EquipmentNeedMapError::Catalog(
+                EquipmentIdentityError::IncompleteCatalog,
+            ));
+        }
+        let mut pair_index = BTreeMap::new();
+        let mut selected_by_need = BTreeMap::<String, u64>::new();
+        let mut exact_need = BTreeMap::<String, u64>::new();
+        let mut rows = Vec::with_capacity(selections.len());
+        for (row, selection) in selections.iter().enumerate() {
+            if !needs.contains_key(selection.need_key) {
+                return Err(EquipmentNeedMapError::UnknownNeed {
+                    row,
+                    need_key: selection.need_key.into(),
+                });
+            }
+            if selection.quantity == 0 {
+                return Err(EquipmentNeedMapError::ZeroQuantity { row });
+            }
+            if let Some(first) =
+                pair_index.insert((selection.need_key, selection.equipment_id), row)
+            {
+                return Err(EquipmentNeedMapError::DuplicateRow {
+                    first,
+                    duplicate: row,
+                });
+            }
+            let evidence = if selection.need_key == selection.equipment_id {
+                exact_item_evidence(catalog, selection.equipment_id)
+                    .map_err(|issue| EquipmentNeedMapError::Relation { row, issue })?
+            } else {
+                let relation = declared_equipment_archetype(catalog, selection.equipment_id)
+                    .map_err(|issue| EquipmentNeedMapError::Relation { row, issue })?;
+                if relation.archetype.id != selection.need_key {
+                    return Err(EquipmentNeedMapError::WrongArchetype {
+                        row,
+                        need_key: selection.need_key.into(),
+                        actual_archetype: relation.archetype.id.into(),
+                    });
+                }
+                EquipmentNeedEvidence::DirectArchetype(relation)
+            };
+            let sum = selected_by_need
+                .entry(selection.need_key.into())
+                .or_default();
+            *sum = sum.checked_add(selection.quantity).ok_or_else(|| {
+                EquipmentNeedMapError::NeedQuantityOverflow {
+                    need_key: selection.need_key.into(),
+                }
+            })?;
+            let sum = exact_need.entry(selection.equipment_id.into()).or_default();
+            *sum = sum.checked_add(selection.quantity).ok_or_else(|| {
+                EquipmentNeedMapError::ExactQuantityOverflow {
+                    equipment_id: selection.equipment_id.into(),
+                }
+            })?;
+            rows.push(VerifiedEquipmentNeedRow {
+                need_key: selection.need_key.into(),
+                equipment_id: selection.equipment_id.into(),
+                quantity: selection.quantity,
+                evidence,
+            });
+        }
+        for (need_key, &required) in needs {
+            let selected = selected_by_need.get(need_key).copied().unwrap_or(0);
+            if required != selected {
+                return Err(EquipmentNeedMapError::NeedQuantityMismatch {
+                    need_key: need_key.clone(),
+                    required,
+                    selected,
+                });
+            }
+        }
+        Ok(MappedEquipmentRequirements {
+            source: self.source,
+            template_path: self.template_path,
+            declared_manpower: self.declared_manpower,
+            exact_need,
+            rows,
+        })
+    }
+}

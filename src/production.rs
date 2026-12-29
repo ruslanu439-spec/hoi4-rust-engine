@@ -2048,3 +2048,319 @@ impl ConstructionBook {
         })
     }
 }
+
+/// Explicit scenario manpower counts only. A missing country remains unknown,
+/// not zero; no population/recruitment, modifier or replenishment is inferred.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ObservedManpowerBook {
+    counts: BTreeMap<String, u64>,
+}
+
+fn valid_need_country(tag: &str) -> bool {
+    tag.len() == 3
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+}
+
+impl ObservedManpowerBook {
+    pub fn observe_initial(
+        &mut self,
+        country: &str,
+        quantity: u64,
+    ) -> Result<(), NeedAllocationError> {
+        if !valid_need_country(country) {
+            return Err(NeedAllocationError::InvalidCountry {
+                country: country.to_owned(),
+            });
+        }
+        if self.counts.contains_key(country) {
+            return Err(NeedAllocationError::DuplicateManpower {
+                country: country.to_owned(),
+            });
+        }
+        self.counts.insert(country.to_owned(), quantity);
+        Ok(())
+    }
+
+    pub fn count(&self, country: &str) -> Option<u64> {
+        self.counts.get(country).copied()
+    }
+}
+
+/// Exact declared demand and observed scenario availability. Unknown requirement
+/// and unknown available count are independent. A known demand of zero has
+/// zero shortfall even when availability is unknown; it never creates a count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NeedBalance {
+    pub required: Option<u64>,
+    pub available: Option<u64>,
+    pub shortfall: Option<u64>,
+}
+
+impl NeedBalance {
+    fn new(required: Option<u64>, available: Option<u64>) -> Self {
+        let shortfall = required
+            .zip(available)
+            .map(|(required, available)| required.saturating_sub(available))
+            .or_else(|| (required == Some(0)).then_some(0));
+        Self {
+            required,
+            available,
+            shortfall,
+        }
+    }
+
+    pub fn can_cover(&self) -> bool {
+        self.shortfall == Some(0)
+    }
+
+    fn after(&self) -> Option<u64> {
+        let required = self.required.expect("validated known requirement");
+        self.available.map(|available| available - required)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NeedAssessment {
+    pub country: String,
+    pub requested_quantity: u64,
+    pub manpower: NeedBalance,
+    /// None means the entire declared equipment-need total is unresolved,
+    /// rather than an empty set. Each known literal token remains exact.
+    pub equipment: Option<BTreeMap<String, NeedBalance>>,
+}
+
+impl NeedAssessment {
+    pub fn can_reserve(&self) -> bool {
+        self.manpower.can_cover()
+            && self
+                .equipment
+                .as_ref()
+                .is_some_and(|needs| needs.values().all(NeedBalance::can_cover))
+    }
+}
+
+/// Arithmetic debits from explicitly observed scenario counts only. No
+/// deployed division, reinforcement, equipment choice or actual game action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NeedReservation {
+    pub assessment: NeedAssessment,
+    pub manpower_after: Option<u64>,
+    pub equipment_after: BTreeMap<String, Option<u64>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NeedAllocationError {
+    InvalidCountry { country: String },
+    DuplicateManpower { country: String },
+    CountryMismatch { requested: String, source: String },
+    InvalidEquipmentToken { token: String },
+    ZeroQuantity,
+    RequirementOverflow { component: String },
+    NotFulfillable { assessment: NeedAssessment },
+}
+
+impl std::fmt::Display for NeedAllocationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+impl std::error::Error for NeedAllocationError {}
+
+impl ProductionBook {
+    /// Evaluate a selected country's explicit template declaration against
+    /// caller-observed manpower and exact stock keys. A requested quantity is
+    /// positive and explicit. No archetype/variant substitution, partial
+    /// equipment choice, effective needs, or game stock availability inferred.
+    pub fn assess_template_needs(
+        &self,
+        manpower: &ObservedManpowerBook,
+        country: &str,
+        projection: &crate::units::DivisionTemplateRequirements<'_>,
+        quantity: u64,
+    ) -> Result<NeedAssessment, NeedAllocationError> {
+        self.assess_exact_needs(
+            manpower,
+            country,
+            projection.source.selected_country_tag,
+            projection.declared_manpower,
+            projection.declared_need.as_ref(),
+            quantity,
+        )
+    }
+
+    fn assess_exact_needs(
+        &self,
+        manpower: &ObservedManpowerBook,
+        country: &str,
+        source_country: &str,
+        declared_manpower: Option<u64>,
+        declared_need: Option<&BTreeMap<String, u64>>,
+        quantity: u64,
+    ) -> Result<NeedAssessment, NeedAllocationError> {
+        use NeedAllocationError::*;
+        if !valid_need_country(country) {
+            return Err(InvalidCountry {
+                country: country.to_owned(),
+            });
+        }
+        if country != source_country {
+            return Err(CountryMismatch {
+                requested: country.to_owned(),
+                source: source_country.to_owned(),
+            });
+        }
+        if quantity == 0 {
+            return Err(ZeroQuantity);
+        }
+
+        let required_manpower = declared_manpower
+            .map(|amount| {
+                amount
+                    .checked_mul(quantity)
+                    .ok_or_else(|| RequirementOverflow {
+                        component: "manpower".into(),
+                    })
+            })
+            .transpose()?;
+        let manpower_balance = NeedBalance::new(required_manpower, manpower.count(country));
+        let equipment = declared_need
+            .map(|needs| {
+                let mut balances = BTreeMap::new();
+                for (token, amount) in needs {
+                    let key = ProductionKey {
+                        country: country.to_owned(),
+                        equipment: token.clone(),
+                    };
+                    if !key.valid() {
+                        return Err(InvalidEquipmentToken {
+                            token: token.clone(),
+                        });
+                    }
+                    let required =
+                        amount
+                            .checked_mul(quantity)
+                            .ok_or_else(|| RequirementOverflow {
+                                component: token.clone(),
+                            })?;
+                    balances.insert(
+                        token.clone(),
+                        NeedBalance::new(Some(required), self.stock_count(&key)),
+                    );
+                }
+                Ok::<_, NeedAllocationError>(balances)
+            })
+            .transpose()?;
+        Ok(NeedAssessment {
+            country: country.to_owned(),
+            requested_quantity: quantity,
+            manpower: manpower_balance,
+            equipment,
+        })
+    }
+
+    /// Reserve the exact declared requirements in the explicit arithmetic
+    /// ledger. All positive needs must have known sufficient counts; both
+    /// requirement totals must be known. Failure returns the assessment or a
+    /// validation error and neither ledger changes. A caller wanting fewer
+    /// items must explicitly request a different positive quantity.
+    /// The production clock and line progress are not changed.
+    pub fn reserve_template_needs(
+        &mut self,
+        manpower: &mut ObservedManpowerBook,
+        country: &str,
+        projection: &crate::units::DivisionTemplateRequirements<'_>,
+        quantity: u64,
+    ) -> Result<NeedReservation, NeedAllocationError> {
+        let assessment = self.assess_template_needs(manpower, country, projection, quantity)?;
+        self.reserve_assessed_needs(manpower, assessment)
+    }
+
+    fn reserve_assessed_needs(
+        &mut self,
+        manpower: &mut ObservedManpowerBook,
+        assessment: NeedAssessment,
+    ) -> Result<NeedReservation, NeedAllocationError> {
+        if !assessment.can_reserve() {
+            return Err(NeedAllocationError::NotFulfillable { assessment });
+        }
+        // Every positive requirement is now validated as known and <= the
+        // current observation. Calculate all exact post-reservation values
+        // before mutating either ledger.
+        let equipment = assessment
+            .equipment
+            .as_ref()
+            .expect("validated known token map");
+        let manpower_after = assessment.manpower.after();
+        let equipment_after: BTreeMap<_, _> = equipment
+            .iter()
+            .map(|(token, balance)| (token.clone(), balance.after()))
+            .collect();
+        if assessment
+            .manpower
+            .required
+            .is_some_and(|required| required > 0)
+        {
+            *manpower
+                .counts
+                .get_mut(&assessment.country)
+                .expect("validated manpower observation") =
+                manpower_after.expect("validated manpower balance");
+        }
+        for (token, balance) in equipment {
+            if balance.required.is_some_and(|required| required > 0) {
+                let key = ProductionKey {
+                    country: assessment.country.clone(),
+                    equipment: token.clone(),
+                };
+                *self
+                    .stock
+                    .get_mut(&key)
+                    .expect("validated stock observation") =
+                    equipment_after[token].expect("validated stock balance");
+            }
+        }
+        Ok(NeedReservation {
+            assessment,
+            manpower_after,
+            equipment_after,
+        })
+    }
+}
+
+impl ProductionBook {
+    /// Assess a separately verified, caller-selected exact-equipment mapping.
+    /// The same explicit selection applies to each requested template copy;
+    /// no variant is chosen automatically and no availability is inferred.
+    pub fn assess_mapped_template_needs(
+        &self,
+        manpower: &ObservedManpowerBook,
+        country: &str,
+        mapped: &crate::units::MappedEquipmentRequirements<'_>,
+        quantity: u64,
+    ) -> Result<NeedAssessment, NeedAllocationError> {
+        self.assess_exact_needs(
+            manpower,
+            country,
+            mapped.source().selected_country_tag,
+            mapped.declared_manpower(),
+            Some(mapped.exact_need()),
+            quantity,
+        )
+    }
+
+    /// Reserve only the already verified exact equipment IDs from the mapped
+    /// declaration and explicit manpower requirement, atomically. There is
+    /// no fallback to a category token or to another variant.
+    pub fn reserve_mapped_template_needs(
+        &mut self,
+        manpower: &mut ObservedManpowerBook,
+        country: &str,
+        mapped: &crate::units::MappedEquipmentRequirements<'_>,
+        quantity: u64,
+    ) -> Result<NeedReservation, NeedAllocationError> {
+        let assessment = self.assess_mapped_template_needs(manpower, country, mapped, quantity)?;
+        self.reserve_assessed_needs(manpower, assessment)
+    }
+}

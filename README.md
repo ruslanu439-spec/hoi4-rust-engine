@@ -156,9 +156,19 @@ Optional `scripted_effect NAME FILENAME.txt` lines before observations/selection
 ```powershell
 cargo run --release --locked --offline -- 'C:\Program Files (x86)\Steam\steamapps\common\Hearts of Iron IV' --event-list 0 20
 cargo run --release --locked --offline -- 'C:\Program Files (x86)\Steam\steamapps\common\Hearts of Iron IV' --event-inspect 0 DEN 1936.1.1
-cargo run --release --locked --offline -- '<installation>' --event-run <index> <tag> <epoch> <start-hour> <through-hour> confirmed [option-index]
+cargo run --release --locked --offline -- '<installation>' --event-run <index> <tag> <epoch> <start-hour> <through-hour> confirmed [option-index] [--observations FILE]
 ```
 
 Event CLI does not infer that an original event call is reached. The `confirmed` token explicitly asserts the caller's observation, scopes and delay must validate, unknown/false gates block execution, random delays without required observations are rejected, and no option is chosen automatically. Read-only original call 0 points to `denmark_political_events.2`, deterministic 24-hour delay with five options; this inspection is not original event execution.
 
 Opt-in literal routing additionally handles exact country/state scope blocks reached inside a supported selected IF/ELSE ladder, using one atomic world draft. Unknown conditions or unsupported nested/dynamic scope/loop still halt without committing. Independently selected scripted trigger definitions may be projected using explicit same-scope AND grouping; no automatic dispatch or opaque scope evaluation.
+
+The optional event observations file uses the four observation directives described above, restricted to the selected country except for shared global flags. For example, the installed stock event call 30 (DEN) has an explicit 48-hour delay. The following projects option 0 against a deliberately synthetic observed country flag; its receipt records one primitive effect and the flag changing from true to false.
+
+```powershell
+cargo run --release --locked --offline -- '<installation>' --event-run 30 DEN 1936.1.1 0 48 confirmed 0 --observations examples/den_event_observed.txt
+```
+
+An explicitly selected, bounded scripted-trigger catalogue can now prepare exact same-scope IF/ELSE_IF limits alongside scripted effects through the Rust pulse API. Both use a combined expansion budget and preserve provenance; ambiguous or malformed input and unknown conditions halt atomically. Opaque contexts such as OVERLORD remain unexpanded. The country/state predicate `has_dynamic_modifier` reads only an explicitly observed untargeted modifier membership; missing membership remains unknown, and mutations, targets, duration and magnitude are not inferred.
+
+The typed equipment mapping API validates caller-selected concrete variant allocations against unique direct stock archetype definitions and exact declared requirements. It does not discover available equipment or select variants automatically. Observed manpower/equipment allocation can check an explicit budget and atomically reserve declared requirements using exact keys. Missing stock observations remain unknown rather than zero; no actual unit spawning or reinforcement is performed.

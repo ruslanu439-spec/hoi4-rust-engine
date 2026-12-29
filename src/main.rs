@@ -1,7 +1,7 @@
 use hoi4_data_engine::{WorldMap, script::audit_original_scripts, topology::Topology};
 use std::{path::PathBuf, process::ExitCode, time::Instant};
 const PULSE_PLAN_USAGE: &str = "Usage: hoi4-data-engine <installation> --pulse-plan-calendar <plan.txt> <epoch YYYY.M.D> <gregorian|noleap>\nPlan lines: <declaration_index> <TAG> <first_hour> <interval_hours> <last_hour>. Optional first directive: routing literal (explicit top-level country/state wrappers; default local-only; nested/dynamic scopes unsupported). Optional explicit scripted_effect NAME FILENAME mappings before observations/selections (exact direct .txt basename in common/scripted_effects; quote a basename containing spaces, no implicit name resolution). Optional caller observations BEFORE selections: global_flag NAME yes|no; country_flag TAG NAME yes|no; country_surrender TAG DECIMAL (0..1); country_variable TAG NAME DECIMAL (signed, abs<=999999.999). Decimal values use an integer part and at most 3 fractional digits; do not infer missing observations or override known history. Zero interval requires equal first/last (one shot); blank and # comment lines allowed. Explicit caller order for ties; no original dispatch inferred. Limits: 1 MiB plan, 1024 scripted-effect mappings, 4096 observations, 4096 selections, 1000000 occurrences; receipt batches <= 4096.";
-const EVENT_CLI_USAGE: &str = "Usage: hoi4-data-engine <installation> --event-list <offset> <limit 1..256> | --event-inspect <call-index> <TAG> <history-epoch YYYY.M.D> | --event-run <call-index> <TAG> <history-epoch YYYY.M.D> <start-hour> <through-hour> confirmed [option-ordinal]\nThe literal confirmed token declares that the caller reached the exact indexed invocation in this country scope. Explicit hours only, no random draws, automatic dispatch, or automatic option choice. Epoch loads history; no runtime calendar or date observation inferred. Options are zero-based and require an observed true gate.";
+const EVENT_CLI_USAGE: &str = "Usage: hoi4-data-engine <installation> --event-list <offset> <limit 1..256> | --event-inspect <call-index> <TAG> <history-epoch YYYY.M.D> | --event-run <call-index> <TAG> <history-epoch YYYY.M.D> <start-hour> <through-hour> confirmed [option-ordinal] [--observations FILE]\nOptional observations-only file: global_flag NAME yes|no, country_flag TAG NAME yes|no, country_surrender TAG DECIMAL, country_variable TAG NAME DECIMAL; country facts must target TAG; max 1 MiB/4096 observations.\nThe literal confirmed token declares that the caller reached the exact indexed invocation in this country scope. Explicit hours only, no random draws, automatic dispatch, or automatic option choice. Epoch loads history; no runtime calendar or date observation inferred. Options are zero-based and require an observed true gate.";
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
     let Some(arg) = args.next() else {
@@ -20,7 +20,7 @@ fn main() -> ExitCode {
         let valid = match flags.first().and_then(|v| v.to_str()) {
             Some("--event-list") => flags.len() == 3,
             Some("--event-inspect") => flags.len() == 4,
-            Some("--event-run") => matches!(flags.len(), 7 | 8) && flags[6] == "confirmed",
+            Some("--event-run") => event_run_flags_valid(&flags),
             _ => false,
         };
         if !valid {
@@ -1480,6 +1480,7 @@ fn read_pulse_plan(
 fn apply_pulse_observations(
     world: &mut hoi4_data_engine::runtime::RuntimeWorld,
     observations: &[PulseObservationRow],
+    line_kind: &str,
 ) -> Result<(), String> {
     use hoi4_data_engine::{effects::RuntimeFacts, runtime::RuntimeWorld, triggers::Scope};
     use std::collections::btree_map::Entry;
@@ -1547,7 +1548,7 @@ fn apply_pulse_observations(
                 ),
             }
         };
-        apply().map_err(|e| format!("plan line {}: {e}", row.line))?;
+        apply().map_err(|e| format!("{line_kind} line {}: {e}", row.line))?;
     }
     Ok(())
 }
@@ -1628,7 +1629,7 @@ fn run_pulse_plan_cli(root: &std::path::Path, flags: &[std::ffi::OsString]) -> R
             .map_err(|e| format!("plan line {}: invalid selected pulse: {e:?}", row.line))?;
     }
     let mut world = RuntimeWorld::load(root, epoch)?;
-    apply_pulse_observations(&mut world, &observations)?;
+    apply_pulse_observations(&mut world, &observations, "plan")?;
     if !observations.is_empty() {
         println!(
             "Explicit caller observations: {}; supplied input facts only, missing observations remain unknown. No campaign or historical accuracy inferred.",
@@ -1858,8 +1859,8 @@ fn run_event_cli(root: &std::path::Path, flags: &[std::ffi::OsString]) -> Result
         return Err("expected a three-character uppercase country tag".into());
     }
     let epoch = event_epoch(&flags[3])?;
-    let (start, through, option) = if inspect {
-        (GameHour(0), GameHour(0), None)
+    let (start, through, option, observation_path) = if inspect {
+        (GameHour(0), GameHour(0), None, None)
     } else {
         let start = GameHour(event_number(&flags[4], "start hour")?);
         let through = GameHour(event_number(&flags[5], "through hour")?);
@@ -1868,9 +1869,22 @@ fn run_event_cli(root: &std::path::Path, flags: &[std::ffi::OsString]) -> Result
         }
         let option = flags
             .get(7)
+            .filter(|v| *v != "--observations")
             .map(|v| event_number(v, "zero-based option ordinal"))
             .transpose()?;
-        (start, through, option)
+        let observation_path = if flags.get(7).is_some_and(|v| v == "--observations") {
+            flags.get(8)
+        } else if flags.get(8).is_some_and(|v| v == "--observations") {
+            flags.get(9)
+        } else {
+            None
+        };
+        (
+            start,
+            through,
+            option,
+            observation_path.map(std::path::Path::new),
+        )
     };
     let mut world = RuntimeWorld::load(root, epoch)?;
     let facts = world
@@ -1909,6 +1923,17 @@ fn run_event_cli(root: &std::path::Path, flags: &[std::ffi::OsString]) -> Result
         );
         return Ok(());
     }
+    let observations = if let Some(path) = observation_path {
+        let observations = read_event_observations(path, tag)?;
+        apply_pulse_observations(&mut world, &observations, "observation")?;
+        println!(
+            "Explicit caller observations: {}; supplied input facts only, missing observations remain unknown. No campaign or historical accuracy inferred.",
+            observations.len()
+        );
+        observations
+    } else {
+        Vec::new()
+    };
     println!(
         "Caller explicitly confirmed this indexed invocation was reached; scheduling only that call, no automatic dispatch or option selection."
     );
@@ -1964,6 +1989,7 @@ fn run_event_cli(root: &std::path::Path, flags: &[std::ffi::OsString]) -> Result
                 println!(
                     "No option ordinal supplied; event remains incomplete, pending choice not persisted."
                 );
+                print_event_observation_outcomes(&world, &observations);
                 return Ok(());
             };
             let gate=runtime.check_option_with_progress(ordinal,&world,&progress).map_err(|e|format!("explicit option {ordinal} rejected: {e:?}; immediate prefix retained only in memory"))?;
@@ -1999,8 +2025,123 @@ fn run_event_cli(root: &std::path::Path, flags: &[std::ffi::OsString]) -> Result
             }
         }
     }
+    print_event_observation_outcomes(&world, &observations);
     println!(
         "In-memory event projection only; no original game files changed, no automatic game ticks or campaign equivalence."
     );
     Ok(())
+}
+
+fn event_run_flags_valid(flags: &[std::ffi::OsString]) -> bool {
+    if flags.len() < 7 || flags[6] != "confirmed" {
+        return false;
+    }
+    match &flags[7..] {
+        [] => true,
+        [option] => option != "--observations",
+        [flag, _] => flag == "--observations",
+        [option, flag, _] => option != "--observations" && flag == "--observations",
+        _ => false,
+    }
+}
+fn read_event_observations(
+    path: &std::path::Path,
+    selected_tag: &str,
+) -> Result<Vec<PulseObservationRow>, String> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .take(PULSE_PLAN_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if bytes.len() as u64 > PULSE_PLAN_MAX_BYTES {
+        return Err("event observations exceed 1 MiB byte limit".into());
+    }
+    let source =
+        std::str::from_utf8(&bytes).map_err(|e| format!("invalid UTF-8 observations: {e}"))?;
+    let mut observations = Vec::<PulseObservationRow>::new();
+    let mut seen = std::collections::BTreeMap::<(u8, String, String), usize>::new();
+    for (index, raw) in source.trim_start_matches('\u{feff}').lines().enumerate() {
+        let line_number = index + 1;
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let fail = |message: &str| format!("observation line {line_number}: {message}");
+        if observations.len() >= PULSE_PLAN_MAX_OBSERVATIONS {
+            return Err(fail("observation count exceeds 4096"));
+        }
+        let fields: Vec<_> = line.split_whitespace().collect();
+        let value=parse_pulse_observation(&fields).ok_or_else(||fail("only global_flag, country_flag, country_surrender or country_variable directives are allowed"))?.map_err(|e|fail(&e))?;
+        match &value {
+            PulseObservation::CountryFlag { tag, .. }
+            | PulseObservation::CountryVariable { tag, .. }
+            | PulseObservation::CountrySurrender { tag, .. }
+                if tag != selected_tag =>
+            {
+                return Err(fail(&format!(
+                    "country observation must target selected country {selected_tag}"
+                )));
+            }
+            _ => {}
+        }
+        let key = value.key();
+        if let Some(&previous) = seen.get(&key) {
+            let previous = &observations[previous];
+            let kind = if previous.value == value {
+                "duplicate"
+            } else {
+                "conflicting"
+            };
+            return Err(fail(&format!(
+                "{kind} observation (previous observation line {})",
+                previous.line
+            )));
+        }
+        seen.insert(key, observations.len());
+        observations.push(PulseObservationRow {
+            line: line_number,
+            value,
+        });
+    }
+    if observations.is_empty() {
+        return Err("event observations file contains no observations".into());
+    }
+    Ok(observations)
+}
+fn print_event_observation_outcomes(
+    world: &hoi4_data_engine::runtime::RuntimeWorld,
+    observations: &[PulseObservationRow],
+) {
+    // Report only the input facts explicitly named in this file, not unrelated
+    // initialized country history. Outcomes describe the current in-memory facts.
+    for row in observations {
+        match &row.value {
+            PulseObservation::GlobalFlag { name, value } => println!(
+                "Caller observation global_flag {name}: supplied={value}; resulting={:?}",
+                world.global_flags.get(name)
+            ),
+            PulseObservation::CountryFlag { tag, name, value } => println!(
+                "Caller observation country_flag {tag} {name}: supplied={value}; resulting={:?}",
+                world
+                    .countries
+                    .get(tag)
+                    .and_then(|f| f.triggers.country.flags.get(name))
+            ),
+            PulseObservation::CountrySurrender { tag, scaled } => println!(
+                "Caller observation country_surrender {tag}: supplied={}; resulting={:?}",
+                *scaled as f64 / 1000.0,
+                world
+                    .countries
+                    .get(tag)
+                    .and_then(|f| f.triggers.country.surrender_progress)
+            ),
+            PulseObservation::CountryVariable { tag, name, scaled } => println!(
+                "Caller observation country_variable {tag} {name}: supplied={}; resulting={:?}",
+                *scaled as f64 / 1000.0,
+                world.countries.get(tag).and_then(|f| f.variables.get(name))
+            ),
+        }
+    }
 }
