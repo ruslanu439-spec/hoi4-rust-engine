@@ -1,0 +1,516 @@
+//! Caller-directed interactive preview on original map/history data.
+//! No executable emulation, actual units, dynamic movement, automatic ticks,
+//! economy/AI or game passability are inferred. Routes are explicitly timed
+//! projections on the selected static adjacency layer.
+use crate::{
+    WorldMap,
+    country::CountryDataset,
+    history::{Date, Snapshot},
+    map_preview::{CountryPalette, render_bmp},
+    navigation::{MovementProjection, MovementReceipt, NavigationGraph, PathLayer},
+    runtime::RuntimeWorld,
+    scheduler::{CivilCalendar, ClockLabel, GameHour},
+    topology::Topology,
+    triggers::Scope,
+};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::Path,
+};
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CountryInspection {
+    pub tag: String,
+    pub government: Option<String>,
+    pub stability: Option<f64>,
+    pub war_support: Option<f64>,
+    pub political_power: Option<f64>,
+    pub manpower: Option<u64>,
+    pub research_slots: Option<u32>,
+    /// Count of loaded state declarations with this owner, not a count of
+    /// controlled states or a claim of current gameplay control.
+    pub declared_owned_states: usize,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StateInspection {
+    pub id: u32,
+    pub name: String,
+    pub owner: Option<String>,
+    pub category: Option<String>,
+    /// Static declared state population/manpower, not recruitable resources.
+    pub manpower: Option<u64>,
+    pub province_count: usize,
+    pub declared_buildings: BTreeMap<String, u32>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProvinceInspection {
+    pub id: u32,
+    pub rgb: [u8; 3],
+    pub kind: String,
+    pub terrain: String,
+    pub coastal: bool,
+    pub continent: u32,
+    pub state_id: Option<u32>,
+    pub state_name: Option<String>,
+    pub owner: Option<String>,
+    pub category: Option<String>,
+    pub state_manpower: Option<u64>,
+    pub pixels: usize,
+    /// Integer average of the province's raster pixel coordinates. May lie
+    /// outside an irregular province; useful as a visual route marker only.
+    pub center: Option<(usize, usize)>,
+    /// Actual original RGB pixel guaranteed to resolve to this province.
+    pub hit_pixel: Option<(usize, usize)>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteStatus {
+    pub layer: PathLayer,
+    pub provinces: Vec<u32>,
+    pub points: Vec<Option<(usize, usize)>>,
+    pub last_arrived_province: u32,
+    pub next_arrival: Option<MovementReceipt>,
+    pub complete: bool,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionStatus {
+    pub clock: GameHour,
+    pub label: ClockLabel,
+    pub selected_country: Option<String>,
+    pub selected_province: Option<u32>,
+    pub route: Option<RouteStatus>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdvanceReceipt {
+    pub clock: GameHour,
+    pub label: ClockLabel,
+    pub arrivals: Vec<MovementReceipt>,
+    pub reached_horizon: bool,
+    pub route_complete: Option<bool>,
+}
+#[derive(Debug, Default)]
+struct PixelMoment {
+    count: usize,
+    sum_x: u128,
+    sum_y: u128,
+    first: Option<(usize, usize)>,
+}
+#[derive(Debug, Clone, Copy)]
+struct ProvincePixels {
+    count: usize,
+    center: Option<(usize, usize)>,
+    first: Option<(usize, usize)>,
+}
+
+/// A standalone, immutable-world preview with caller selections and clock.
+/// The only mutable data are current selection, elapsed caller hours, and
+/// an explicit static route cursor. Read-only original files are never changed.
+#[derive(Debug)]
+pub struct OriginalMapSession {
+    map: WorldMap,
+    history: Snapshot,
+    runtime: RuntimeWorld,
+    navigation: NavigationGraph,
+    palette: CountryPalette,
+    rgb_to_province: HashMap<[u8; 3], u32>,
+    pixels: HashMap<u32, ProvincePixels>,
+    calendar: CivilCalendar,
+    clock: GameHour,
+    selected_country: Option<String>,
+    selected_province: Option<u32>,
+    movement: Option<MovementProjection>,
+}
+impl OriginalMapSession {
+    /// Load read-only original data, using the caller's civil epoch matching
+    /// the selected history date. Neither leap policy nor elapsed time is
+    /// claimed to reproduce the engine's original calendar or simulation.
+    pub fn load(root: &Path, date: Date, calendar: CivilCalendar) -> Result<Self, String> {
+        let epoch = calendar.epoch();
+        if (epoch.year, u32::from(epoch.month), u32::from(epoch.day)) != (date.0, date.1, date.2) {
+            return Err("calendar epoch must match the selected history date".into());
+        }
+        let map = WorldMap::load(root)?;
+        let history = Snapshot::load(root, date)?;
+        let palette = CountryPalette::load(root, &history)?;
+        let topology = Topology::load(root, &map)?;
+        let navigation = NavigationGraph::load(root, &map, &topology)?;
+        // Reuse the loaded snapshot rather than reparsing all state histories.
+        let countries = CountryDataset::load(root, date)?;
+        let mut runtime = RuntimeWorld::default();
+        for (tag, state) in &countries.snapshots {
+            runtime.insert_country(tag, state);
+        }
+        for state in history.states.values() {
+            runtime.insert_state(state);
+        }
+        runtime.country_diagnostics = countries.errors;
+        runtime.unimplemented_country_commands = countries.deferred.values().sum();
+        runtime.unimplemented_state_commands = history.deferred_commands;
+        Self::from_parts(map, history, runtime, navigation, palette, calendar)
+    }
+
+    /// Accept already-loaded original/fixture parts; verify identities and
+    /// map associations before exposing click/state/owner observations.
+    pub fn from_parts(
+        map: WorldMap,
+        history: Snapshot,
+        runtime: RuntimeWorld,
+        navigation: NavigationGraph,
+        palette: CountryPalette,
+        calendar: CivilCalendar,
+    ) -> Result<Self, String> {
+        let width = map.raster.width;
+        let height = map.raster.height;
+        if width == 0 || height == 0 || width.checked_mul(height) != Some(map.raster.colors.len()) {
+            return Err("invalid map raster dimensions".into());
+        }
+        if navigation.province_count() != map.provinces.len() {
+            return Err("navigation/map province count mismatch".into());
+        }
+        let mut rgb_index = HashMap::with_capacity(map.provinces.len());
+        for (index, (&id, p)) in map.provinces.iter().enumerate() {
+            if p.id != id || navigation.neighbors(id).is_none() {
+                return Err(format!("unverified province identity {id}"));
+            }
+            if rgb_index.insert(p.rgb, (index, id)).is_some() {
+                return Err("ambiguous province RGB".into());
+            }
+        }
+        let mut links = HashMap::new();
+        for (&id, state) in &map.states {
+            if state.id != id {
+                return Err(format!("state identity mismatch {id}"));
+            }
+            let snapshot = history
+                .states
+                .get(&id)
+                .filter(|s| s.id == id)
+                .ok_or_else(|| format!("missing state history {id}"))?;
+            let facts = runtime
+                .states
+                .get(&id)
+                .filter(|s| s.triggers.scope == Scope::State && s.triggers.state.id == Some(id))
+                .ok_or_else(|| format!("missing canonical state {id}"))?;
+            if snapshot.owner != facts.triggers.state.owner
+                || snapshot.category != facts.triggers.state.category
+            {
+                return Err(format!("state history/runtime fact mismatch {id}"));
+            }
+            for &province in &state.provinces {
+                if !map.provinces.contains_key(&province) || links.insert(province, id).is_some() {
+                    return Err(format!(
+                        "ambiguous or unknown state mapping for province {province}"
+                    ));
+                }
+            }
+        }
+        if links != map.province_to_state {
+            return Err("inconsistent province-to-state map".into());
+        }
+        if history.states.len() != map.states.len() || runtime.states.len() != map.states.len() {
+            return Err("state identity roster mismatch".into());
+        }
+        let mut moments: Vec<PixelMoment> = (0..map.provinces.len())
+            .map(|_| PixelMoment::default())
+            .collect();
+        for (offset, rgb) in map.raster.colors.iter().enumerate() {
+            let Some(&(index, _)) = rgb_index.get(rgb) else {
+                continue;
+            };
+            let (x, y) = (offset % width, offset / width);
+            let m = &mut moments[index];
+            m.count += 1;
+            m.sum_x += x as u128;
+            m.sum_y += y as u128;
+            if m.first.is_none() {
+                m.first = Some((x, y));
+            }
+        }
+        let pixels = map
+            .provinces
+            .keys()
+            .copied()
+            .zip(moments)
+            .map(|(id, m)| {
+                let center = (m.count != 0).then(|| {
+                    (
+                        (m.sum_x / m.count as u128) as usize,
+                        (m.sum_y / m.count as u128) as usize,
+                    )
+                });
+                (
+                    id,
+                    ProvincePixels {
+                        count: m.count,
+                        center,
+                        first: m.first,
+                    },
+                )
+            })
+            .collect();
+        let rgb_to_province = rgb_index
+            .into_iter()
+            .map(|(rgb, (_, id))| (rgb, id))
+            .collect();
+        ClockLabel::from_hour(GameHour(0), &calendar).map_err(|e| format!("calendar: {e:?}"))?;
+        Ok(Self {
+            map,
+            history,
+            runtime,
+            navigation,
+            palette,
+            rgb_to_province,
+            pixels,
+            calendar,
+            clock: GameHour(0),
+            selected_country: None,
+            selected_province: None,
+            movement: None,
+        })
+    }
+    pub fn world(&self) -> &RuntimeWorld {
+        &self.runtime
+    }
+    pub fn map_dimensions(&self) -> (usize, usize) {
+        (self.map.raster.width, self.map.raster.height)
+    }
+    pub fn render_map_bmp(&self) -> Result<Vec<u8>, String> {
+        let mut bytes = Vec::new();
+        render_bmp(&self.map, &self.history, &self.palette, &mut bytes)?;
+        Ok(bytes)
+    }
+    fn canonical_country(&self, tag: &str) -> Option<&crate::effects::RuntimeFacts> {
+        if tag.len() != 3
+            || !tag
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            || !tag.bytes().any(|b| b.is_ascii_uppercase())
+        {
+            return None;
+        }
+        self.runtime.countries.get(tag).filter(|f| {
+            f.triggers.scope == Scope::Country && f.triggers.country.tag.as_deref() == Some(tag)
+        })
+    }
+    pub fn country_tags(&self) -> Vec<String> {
+        self.runtime
+            .countries
+            .keys()
+            .filter(|tag| self.canonical_country(tag).is_some())
+            .cloned()
+            .collect()
+    }
+    pub fn inspect_country(&self, tag: &str) -> Result<CountryInspection, String> {
+        let facts = self
+            .canonical_country(tag)
+            .ok_or_else(|| format!("unknown or invalid country {tag}"))?;
+        let country = &facts.triggers.country;
+        Ok(CountryInspection {
+            tag: tag.into(),
+            government: country.government.clone(),
+            stability: country.stability,
+            war_support: country.war_support,
+            political_power: facts.country_political_power,
+            manpower: country.manpower,
+            research_slots: country.research_slots,
+            declared_owned_states: self
+                .history
+                .states
+                .values()
+                .filter(|s| s.owner.as_deref() == Some(tag))
+                .count(),
+        })
+    }
+    pub fn select_country(&mut self, tag: &str) -> Result<CountryInspection, String> {
+        let inspection = self.inspect_country(tag)?;
+        self.selected_country = Some(tag.into());
+        Ok(inspection)
+    }
+    pub fn inspect_state(&self, id: u32) -> Result<StateInspection, String> {
+        let state = self
+            .map
+            .states
+            .get(&id)
+            .ok_or_else(|| format!("unknown state {id}"))?;
+        let snapshot = &self.history.states[&id];
+        let facts = &self.runtime.states[&id].triggers.state;
+        Ok(StateInspection {
+            id,
+            name: state.name.clone(),
+            owner: facts.owner.clone(),
+            category: facts.category.clone(),
+            manpower: snapshot.manpower,
+            province_count: state.provinces.len(),
+            declared_buildings: snapshot.declared_buildings.clone(),
+        })
+    }
+    pub fn inspect_province(&self, id: u32) -> Result<ProvinceInspection, String> {
+        let p = self
+            .map
+            .provinces
+            .get(&id)
+            .ok_or_else(|| format!("unknown province {id}"))?;
+        let state_id = self.map.province_to_state.get(&id).copied();
+        let state = state_id.map(|id| self.inspect_state(id)).transpose()?;
+        let pixels = self.pixels[&id];
+        Ok(ProvinceInspection {
+            id,
+            rgb: p.rgb,
+            kind: p.kind.clone(),
+            terrain: p.terrain.clone(),
+            coastal: p.coastal,
+            continent: p.continent,
+            state_id,
+            state_name: state.as_ref().map(|s| s.name.clone()),
+            owner: state.as_ref().and_then(|s| s.owner.clone()),
+            category: state.as_ref().and_then(|s| s.category.clone()),
+            state_manpower: state.as_ref().and_then(|s| s.manpower),
+            pixels: pixels.count,
+            center: pixels.center,
+            hit_pixel: pixels.first,
+        })
+    }
+    pub fn inspect_pixel(&self, x: usize, y: usize) -> Result<ProvinceInspection, String> {
+        let (width, height) = self.map_dimensions();
+        if x >= width || y >= height {
+            return Err("pixel outside original map".into());
+        }
+        let rgb = self.map.raster.colors[y * width + x];
+        let id = self
+            .rgb_to_province
+            .get(&rgb)
+            .copied()
+            .ok_or_else(|| format!("unresolved original RGB {rgb:?}"))?;
+        self.inspect_province(id)
+    }
+    pub fn click_province(&mut self, x: usize, y: usize) -> Result<ProvinceInspection, String> {
+        let inspection = self.inspect_pixel(x, y)?;
+        self.selected_province = Some(inspection.id);
+        Ok(inspection)
+    }
+    fn route_status(&self) -> Option<RouteStatus> {
+        let movement = self.movement.as_ref()?;
+        Some(RouteStatus {
+            layer: movement.layer(),
+            provinces: movement.route().to_vec(),
+            points: movement
+                .route()
+                .iter()
+                .map(|id| self.pixels.get(id).and_then(|p| p.center))
+                .collect(),
+            last_arrived_province: movement.last_arrived_province(),
+            next_arrival: movement.next_arrival(),
+            complete: movement.route_complete(),
+        })
+    }
+    pub fn status(&self) -> SessionStatus {
+        SessionStatus {
+            clock: self.clock,
+            label: ClockLabel::from_hour(self.clock, &self.calendar).expect("validated clock"),
+            selected_country: self.selected_country.clone(),
+            selected_province: self.selected_province,
+            route: self.route_status(),
+        }
+    }
+    fn ensure_route_available(&self) -> Result<(), String> {
+        if self.movement.as_ref().is_some_and(|m| !m.route_complete()) {
+            return Err("existing route is incomplete; explicitly clear it first".into());
+        }
+        Ok(())
+    }
+    /// A static shortest route on the selected layer, with uniform positive
+    /// duration explicitly chosen by the caller, not a calculated game speed.
+    pub fn start_route(
+        &mut self,
+        from: u32,
+        to: u32,
+        layer: PathLayer,
+        hours_per_edge: u64,
+    ) -> Result<RouteStatus, String> {
+        self.ensure_route_available()?;
+        if hours_per_edge == 0 {
+            return Err("route duration per edge must be positive".into());
+        }
+        let route = self
+            .navigation
+            .shortest_path(from, to, layer)?
+            .ok_or_else(|| "no declared static route on selected layer".to_string())?;
+        let hours = vec![hours_per_edge; route.len().saturating_sub(1)];
+        self.start_explicit_route(layer, &route, &hours)
+    }
+    /// Exact caller-selected route/durations. Validate the whole route and
+    /// final calendar label before publishing any movement projection.
+    pub fn start_explicit_route(
+        &mut self,
+        layer: PathLayer,
+        route: &[u32],
+        travel_hours: &[u64],
+    ) -> Result<RouteStatus, String> {
+        self.ensure_route_available()?;
+        let movement = self
+            .navigation
+            .project_movement(layer, route, travel_hours, self.clock.0)
+            .map_err(|e| format!("movement projection: {e:?}"))?;
+        let end = travel_hours
+            .iter()
+            .try_fold(self.clock, |at, &hours| at.checked_add(hours))
+            .map_err(|e| format!("movement clock: {e:?}"))?;
+        ClockLabel::from_hour(end, &self.calendar)
+            .map_err(|e| format!("movement calendar: {e:?}"))?;
+        self.movement = Some(movement);
+        Ok(self.route_status().expect("just installed route"))
+    }
+    /// Cancel only this preview route; no actual unit, cost or world state.
+    pub fn clear_route(&mut self) {
+        self.movement = None;
+    }
+    pub fn advance_hours(
+        &mut self,
+        hours: u64,
+        max_arrivals: usize,
+    ) -> Result<AdvanceReceipt, String> {
+        if hours == 0 {
+            return Err("advance hours must be positive".into());
+        }
+        let horizon = self
+            .clock
+            .checked_add(hours)
+            .map_err(|e| format!("clock: {e:?}"))?;
+        self.advance_to(horizon, max_arrivals)
+    }
+    pub fn advance_to(
+        &mut self,
+        horizon: GameHour,
+        max_arrivals: usize,
+    ) -> Result<AdvanceReceipt, String> {
+        if horizon < self.clock {
+            return Err("cannot advance clock backward".into());
+        }
+        if max_arrivals == 0 {
+            return Err("arrival budget must be positive".into());
+        }
+        ClockLabel::from_hour(horizon, &self.calendar).map_err(|e| format!("calendar: {e:?}"))?;
+        let (clock, arrivals, reached_horizon, route_complete) =
+            if let Some(movement) = &mut self.movement {
+                let batch = movement
+                    .advance_budgeted(horizon.0, max_arrivals)
+                    .map_err(|e| format!("movement: {e:?}"))?;
+                (
+                    GameHour(batch.clock),
+                    batch.receipts,
+                    batch.reached_horizon,
+                    Some(batch.route_complete),
+                )
+            } else {
+                (horizon, Vec::new(), true, None)
+            };
+        self.clock = clock;
+        Ok(AdvanceReceipt {
+            clock,
+            label: ClockLabel::from_hour(clock, &self.calendar)
+                .expect("clock between validated bounds"),
+            arrivals,
+            reached_horizon,
+            route_complete,
+        })
+    }
+}

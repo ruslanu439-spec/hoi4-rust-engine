@@ -48,7 +48,7 @@ pub struct Declaration {
     pub regiments: Vec<TemplateSlot>,
     pub support: Vec<TemplateSlot>,
 }
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct UnitFile {
     pub source: PathBuf,
     pub raw: Vec<Entry>,
@@ -67,12 +67,12 @@ impl UnitFile {
         self.declarations.iter().filter(|d| d.kind == kind).count()
     }
 }
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct UnitDiagnostic {
     pub source: PathBuf,
     pub error: String,
 }
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct UnitsDataset {
     pub history_attempted: usize,
     pub definitions_attempted: usize,
@@ -83,7 +83,18 @@ pub struct UnitsDataset {
     pub diagnostics: Vec<UnitDiagnostic>,
 }
 impl UnitsDataset {
+    /// Serial reference; no implicit worker pool.
     pub fn load(root: &Path) -> Result<Self, String> {
+        Self::load_with_workers(root, 1)
+    }
+
+    /// Explicit bounded parallel loading of independent original text sources.
+    /// Discovery and merging remain serial and source-ordered. Results assume
+    /// the same stable source directory contents as serial loading.
+    pub fn load_with_workers(root: &Path, workers: usize) -> Result<Self, String> {
+        if !(1..=8).contains(&workers) {
+            return Err("unit load workers must be between 1 and 8".into());
+        }
         let history_dir = root.join("history/units");
         let common_dir = root.join("common/units");
         let mut result = Self::default();
@@ -104,50 +115,92 @@ impl UnitsDataset {
                 }
             }
             paths.sort();
-            for p in paths {
-                if definitions {
-                    result.definitions_attempted += 1
-                } else {
-                    result.history_attempted += 1
+            if workers == 1 || paths.len() <= 1 {
+                for p in paths {
+                    let parsed = Self::parse_source(&p, definitions);
+                    result.merge_source(p, definitions, parsed);
                 }
-                let parsed = fs::read_to_string(&p)
-                    .map_err(|e| format!("read/UTF-8 error: {e}"))
-                    .and_then(|text| {
-                        if definitions {
-                            parse_definitions_file(p.clone(), &text)
-                        } else {
-                            parse_history_file(p.clone(), &text)
-                        }
-                    });
-                let Some(key) = p.file_stem().and_then(|s| s.to_str()).map(str::to_owned) else {
-                    result.diagnostics.push(UnitDiagnostic {
-                        source: p,
-                        error: "invalid UTF-8 file name".into(),
-                    });
-                    continue;
-                };
-                match parsed {
-                    Ok(file) => {
-                        let target = if definitions {
-                            &mut result.definition_files
-                        } else {
-                            &mut result.history
-                        };
-                        if target.contains_key(&key) {
-                            result.diagnostics.push(UnitDiagnostic {
-                                source: p,
-                                error: format!("duplicate file token {key}"),
-                            });
-                        } else {
-                            target.insert(key, file);
-                        }
+            } else {
+                // Each worker owns a contiguous range of the sorted list.
+                // Join and merge in that same order, never completion order.
+                let chunk_size = paths.len().div_ceil(workers);
+                let parsed = std::thread::scope(|scope| -> Result<_, String> {
+                    let mut handles = Vec::new();
+                    for chunk in paths.chunks(chunk_size) {
+                        handles.push(
+                            std::thread::Builder::new()
+                                .spawn_scoped(scope, move || {
+                                    chunk
+                                        .iter()
+                                        .map(|p| Self::parse_source(p, definitions))
+                                        .collect::<Vec<_>>()
+                                })
+                                .map_err(|e| format!("unit load worker: {e}"))?,
+                        );
                     }
-                    Err(error) => result.diagnostics.push(UnitDiagnostic { source: p, error }),
+                    let mut parsed = Vec::with_capacity(paths.len());
+                    for handle in handles {
+                        parsed.extend(
+                            handle
+                                .join()
+                                .map_err(|_| "unit load worker panicked".to_string())?,
+                        );
+                    }
+                    Ok(parsed)
+                })?;
+                for (p, parsed) in paths.into_iter().zip(parsed) {
+                    result.merge_source(p, definitions, parsed);
                 }
             }
         }
         Ok(result)
     }
+
+    fn parse_source(p: &Path, definitions: bool) -> Result<UnitFile, String> {
+        fs::read_to_string(p)
+            .map_err(|e| format!("read/UTF-8 error: {e}"))
+            .and_then(|text| {
+                if definitions {
+                    parse_definitions_file(p.to_owned(), &text)
+                } else {
+                    parse_history_file(p.to_owned(), &text)
+                }
+            })
+    }
+
+    fn merge_source(&mut self, p: PathBuf, definitions: bool, parsed: Result<UnitFile, String>) {
+        if definitions {
+            self.definitions_attempted += 1;
+        } else {
+            self.history_attempted += 1;
+        }
+        let Some(key) = p.file_stem().and_then(|s| s.to_str()).map(str::to_owned) else {
+            self.diagnostics.push(UnitDiagnostic {
+                source: p,
+                error: "invalid UTF-8 file name".into(),
+            });
+            return;
+        };
+        match parsed {
+            Ok(file) => {
+                let target = if definitions {
+                    &mut self.definition_files
+                } else {
+                    &mut self.history
+                };
+                if target.contains_key(&key) {
+                    self.diagnostics.push(UnitDiagnostic {
+                        source: p,
+                        error: format!("duplicate file token {key}"),
+                    });
+                } else {
+                    target.insert(key, file);
+                }
+            }
+            Err(error) => self.diagnostics.push(UnitDiagnostic { source: p, error }),
+        }
+    }
+
     pub fn get_oob(&self, key: &str) -> Option<&UnitFile> {
         self.history.get(key)
     }
@@ -469,7 +522,7 @@ impl OobCommand {
 /// Results distinguish a missing history observation, a wrong caller-selected
 /// token, an absent source, and a source whose loader diagnostics prevent a
 /// unique clean resolution. Neither absence nor rejection means zero units.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum OobResolution<'a> {
     InvalidCountryTag,
     MissingCountry,
@@ -507,7 +560,7 @@ pub enum OobResolution<'a> {
 /// conditional blocks, not proven spawned or owned. Colonial/subject scopes,
 /// nested hierarchy and repeated declarations remain visible through raw paths.
 /// Unknown field values and effects are never inferred.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct OobProjection<'a> {
     pub country_tag: &'a str,
     pub command: OobCommand,
@@ -2712,5 +2765,69 @@ impl<'a> ReservedUnitMovementRoster<'a> {
         max_arrivals: usize,
     ) -> Result<UnitMovementBatch<'a>, crate::navigation::MovementError> {
         self.roster.advance_budgeted(horizon, max_arrivals)
+    }
+}
+
+#[cfg(test)]
+mod ordered_unit_source_merge_tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_token_retains_first_sorted_success_and_failed_parse_precedence() {
+        let mut result = UnitsDataset::default();
+        // Same-stem distinct case extensions may coexist on a case-sensitive
+        // filesystem; test the merge independently even on Windows.
+        let first = PathBuf::from("history/units/dup.TXT");
+        let second = PathBuf::from("history/units/dup.Txt");
+        let third = PathBuf::from("history/units/dup.txt");
+        let mut paths = vec![third.clone(), first.clone(), second.clone()];
+        paths.sort();
+        assert_eq!(paths, vec![first.clone(), second.clone(), third.clone()]);
+        let a = parse_history_file(first.clone(), "division_template={name=first}").unwrap();
+        let b = parse_history_file(second.clone(), "division_template={name=second}").unwrap();
+        result.merge_source(first.clone(), false, Ok(a));
+        result.merge_source(second.clone(), false, Ok(b));
+        result.merge_source(third.clone(), false, Err("parse failure".into()));
+        assert_eq!(result.history_attempted, 3);
+        assert_eq!(result.history["dup"].source, first);
+        assert_eq!(
+            result.history["dup"].declarations[0].name.as_deref(),
+            Some("first")
+        );
+        assert_eq!(
+            result.diagnostics[0],
+            UnitDiagnostic {
+                source: second,
+                error: "duplicate file token dup".into()
+            }
+        );
+        assert_eq!(
+            result.diagnostics[1],
+            UnitDiagnostic {
+                source: third,
+                error: "parse failure".into()
+            }
+        );
+    }
+
+    #[test]
+    fn failed_read_retains_source_diagnostic() {
+        let empty = std::env::temp_dir()
+            .join(format!("hoi4-units-absent-{}", std::process::id()))
+            .join("missing.txt");
+        assert!(!empty.exists());
+        let parsed = UnitsDataset::parse_source(&empty, false);
+        let mut result = UnitsDataset::default();
+        let error = parsed.as_ref().unwrap_err().clone();
+        assert!(error.starts_with("read/UTF-8 error:"));
+        result.merge_source(empty.clone(), false, parsed);
+        assert_eq!(result.history_attempted, 1);
+        assert_eq!(
+            result.diagnostics,
+            vec![UnitDiagnostic {
+                source: empty,
+                error
+            }]
+        );
     }
 }

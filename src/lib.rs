@@ -768,3 +768,6 @@ pub mod scripted_effects;
 pub mod scripted_triggers;
 
 pub mod explicit_hooks;
+
+
+pub mod interactive;

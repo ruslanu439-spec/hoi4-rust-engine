@@ -4,8 +4,12 @@
 use crate::script::{self, Entry, Value};
 use std::{
     fs,
+    io::Read,
     path::{Component, Path, PathBuf},
 };
+
+/// Maximum selected source file/text bytes, including comments and other members.
+pub const MAX_EXPLICIT_HOOK_SOURCE_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HookSource {
@@ -23,6 +27,7 @@ pub struct HookSource {
 pub enum HookReadError {
     InvalidSource,
     InvalidName,
+    SourceTooLarge,
     Io(String),
     Parse(String),
     MissingRoot,
@@ -78,6 +83,9 @@ impl ExplicitHook {
     /// with multiple members (even if each looks like an effect) is refused.
     pub fn from_text(source: HookSource, text: &str) -> Result<Self, HookReadError> {
         let source = normalize_source(source)?;
+        if text.len() > MAX_EXPLICIT_HOOK_SOURCE_BYTES {
+            return Err(HookReadError::SourceTooLarge);
+        }
         let root = script::parse(text)
             .map_err(HookReadError::Parse)?
             .into_iter()
@@ -148,7 +156,27 @@ impl ExplicitHook {
         if canonical.parent() != Some(canonical_directory.as_path()) {
             return Err(HookReadError::InvalidSource);
         }
-        let text = fs::read_to_string(canonical).map_err(|e| HookReadError::Io(e.to_string()))?;
+        // Reject oversize regular files before allocating and also bound the
+        // read itself: a concurrent file growth cannot exceed the cap + one
+        // sentinel byte. UTF-8 decoding follows the same limit.
+        let file = fs::File::open(canonical).map_err(|e| HookReadError::Io(e.to_string()))?;
+        let metadata = file
+            .metadata()
+            .map_err(|e| HookReadError::Io(e.to_string()))?;
+        if !metadata.is_file() {
+            return Err(HookReadError::InvalidSource);
+        }
+        if metadata.len() > MAX_EXPLICIT_HOOK_SOURCE_BYTES as u64 {
+            return Err(HookReadError::SourceTooLarge);
+        }
+        let mut bytes = Vec::new();
+        file.take((MAX_EXPLICIT_HOOK_SOURCE_BYTES as u64) + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| HookReadError::Io(e.to_string()))?;
+        if bytes.len() > MAX_EXPLICIT_HOOK_SOURCE_BYTES {
+            return Err(HookReadError::SourceTooLarge);
+        }
+        let text = String::from_utf8(bytes).map_err(|e| HookReadError::Io(e.to_string()))?;
         Self::from_text(source, &text)
     }
 

@@ -124,6 +124,8 @@ pub struct CountryFacts {
     pub naval_factories: Option<u32>,
     /// Explicit integer manpower observation. Not derived from population/laws.
     pub manpower: Option<u64>,
+    /// Explicit current total research slots; not initial, free, occupied or scheduled slots.
+    pub research_slots: Option<u32>,
     /// Observed division count; no unit-strength or ownership inference.
     pub divisions: Option<u32>,
     /// Observed nonnegative finite fuel amount, potentially fractional.
@@ -865,6 +867,9 @@ fn eval_entry(
             "has_stability" => return ratio(facts.country.stability, op, arg),
             "has_war_support" => return ratio(facts.country.war_support, op, arg),
             "has_manpower" => return unsigned_count(facts.country.manpower, op, arg),
+            "amount_research_slots" => {
+                return unsigned_count(facts.country.research_slots, op, arg);
+            }
             "num_divisions" => return unsigned_count(facts.country.divisions, op, arg),
             "has_fuel" => return fuel_amount(facts.country.fuel, op, arg),
             "fuel_ratio" => return ratio(facts.country.fuel_ratio, op, arg),

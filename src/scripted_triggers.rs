@@ -120,6 +120,8 @@ fn reserved_name(key: &str) -> bool {
             | "has_stability"
             | "has_war_support"
             | "has_manpower"
+            | "amount_research_slots"
+            | "original_research_slots"
             | "num_divisions"
             | "has_fuel"
             | "fuel_ratio"

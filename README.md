@@ -28,11 +28,18 @@ $env:HOI4_INSTALL = $env:HOI4_DIR
 $env:HOI4_ROOT = $env:HOI4_DIR
 cargo run --release --locked -- $env:HOI4_DIR
 cargo run --release --locked --example headless_arg_economy -- $env:HOI4_DIR
+cargo run --release --locked --example interactive_map -- $env:HOI4_DIR 8765
 cargo test --release --locked --no-fail-fast -- --include-ignored
 ```
 
-Implemented subsets include map and history loading, streaming text/ZIP save observations, selected script and event projections, caller-confirmed calendar scheduling, observed production and construction budget arithmetic, and transactional stock reservation/static movement. Missing or unsupported facts deliberately halt or remain Unknown; actual gameplay ticks, combat, AI, complete save restoration and the UI are not implemented. **No measured claim about overall game speed or late-game FPS is made.**
+Implemented subsets include map and history loading, streaming text/ZIP save observations, selected script and event projections, caller-confirmed calendar scheduling, observed production and construction budget arithmetic, and transactional stock reservation/static movement. Missing or unsupported facts deliberately halt or remain Unknown; actual gameplay ticks, combat, AI, complete save restoration and a full game UI are not implemented. **No measured claim about overall game speed or late-game FPS is made.**
 
+
+### First interactive map prototype
+
+Run the interactive_map example above and open http://127.0.0.1:8765/ in your browser. The local-only server reads the original map from your own installation at runtime, exposes 364 country tags, and lets you select provinces, inspect known explicit facts, plan a static route, and advance a manually controlled clock. The route marker represents a caller-provided travel duration, not a division or simulated battle. The server requires loopback Host/Origin checks and bounded request fields. No original game assets are shipped or modified.
+
+The unit data loader now offers bounded parallel workers (1 to 8, serial remains default). Five warm alternating rounds on 654 original files reproduced exact AST, declaration, provenance and ordered diagnostics: first 148.060 to 41.825 ms (3.540x) with six workers; independent repeat 340.567 to 106.453 ms (3.199x) while other checks were running. This measures loading, not game ticks.
 ## What the measurements mean
 
 - Exact sparse unit reservation: approximately 273–307x faster than full-ledger cloning in a synthetic 50,000-unrelated-key test, with identical receipts and balances.

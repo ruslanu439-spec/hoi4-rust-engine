@@ -182,6 +182,7 @@ pub enum HaltReason {
     WrongOrUnknownScope,
     MissingPoliticalPower,
     MissingManpower,
+    MissingResearchSlots,
     MissingEquipmentStockObservation,
     MissingCountryRatio,
     MissingVariableValue,
@@ -904,6 +905,8 @@ pub(crate) fn reserved_projection_effect_name(key: &str) -> bool {
             | "remove_claim_by"
             | "add_political_power"
             | "add_manpower"
+            | "set_research_slots"
+            | "add_research_slot"
             | "add_equipment_to_stockpile"
             | "set_fuel_ratio"
             | "add_stability"
@@ -1063,6 +1066,10 @@ fn primitive(
         "add_manpower" => {
             require_scope(scope, Scope::Country)?;
             add_country_manpower(value, &mut facts.triggers.country.manpower)
+        }
+        "set_research_slots" | "add_research_slot" => {
+            require_scope(scope, Scope::Country)?;
+            country_research_slots(key, value, &mut facts.triggers.country.research_slots)
         }
         "add_equipment_to_stockpile" => {
             require_scope(scope, Scope::Country)?;
@@ -1333,6 +1340,41 @@ fn add_equipment_stock(value: &Value, facts: &mut RuntimeFacts) -> Result<(), Ha
         .checked_add_signed(delta)
         .ok_or(HaltReason::UnsupportedNumericValue)?;
     *before = after;
+    Ok(())
+}
+/// Current total research slots only, as explicitly observed or set by
+/// a selected literal effect. No inferred starting count, free slots,
+/// research scheduling, upper game-specific cap or clamp semantics.
+fn country_research_slots(
+    key: &str,
+    value: &Value,
+    known: &mut Option<u32>,
+) -> Result<(), HaltReason> {
+    let text = atom(value)?;
+    let digits = if key == "add_research_slot" {
+        text.strip_prefix('-')
+            .or_else(|| text.strip_prefix('+'))
+            .unwrap_or(text)
+    } else {
+        text
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(HaltReason::UnsupportedNumericValue);
+    }
+    let result = if key == "set_research_slots" {
+        text.parse::<u32>()
+            .map_err(|_| HaltReason::UnsupportedNumericValue)?
+    } else {
+        let delta = text
+            .parse::<i64>()
+            .map_err(|_| HaltReason::UnsupportedNumericValue)?;
+        let before = known.ok_or(HaltReason::MissingResearchSlots)?;
+        i64::from(before)
+            .checked_add(delta)
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or(HaltReason::UnsupportedNumericValue)?
+    };
+    *known = Some(result);
     Ok(())
 }
 fn add_country_political_power(value: &Value, known: &mut Option<f64>) -> Result<(), HaltReason> {
