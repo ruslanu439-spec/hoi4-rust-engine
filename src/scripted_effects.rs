@@ -328,3 +328,544 @@ impl ScriptedEffectCatalog {
         })
     }
 }
+
+/// The caller may make these limits smaller; hard ceilings prevent accidental
+/// unbounded recursion, allocation, or even expansion of empty call trees.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExpansionLimits {
+    pub max_calls: usize,
+    pub max_call_depth: usize,
+    pub max_entries: usize,
+    pub max_ast_depth: usize,
+    pub max_text_bytes: usize,
+}
+
+impl Default for ExpansionLimits {
+    fn default() -> Self {
+        Self {
+            max_calls: 256,
+            max_call_depth: 16,
+            max_entries: 16_384,
+            max_ast_depth: 128,
+            max_text_bytes: 1024 * 1024,
+        }
+    }
+}
+
+impl ExpansionLimits {
+    fn valid(self) -> bool {
+        (1..=1024).contains(&self.max_calls)
+            && (1..=32).contains(&self.max_call_depth)
+            && (1..=65_536).contains(&self.max_entries)
+            && (1..=256).contains(&self.max_ast_depth)
+            && (1..=8 * 1024 * 1024).contains(&self.max_text_bytes)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpansionLimit {
+    Calls,
+    CallDepth,
+    Entries,
+    AstDepth,
+    TextBytes,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OriginTree {
+    Input,
+    /// Index into the returned invocation table. That call's selected
+    /// definition identifies the original file and top-level entry.
+    Invocation(usize),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpansionLocation {
+    pub tree: OriginTree,
+    /// Exact source AST indexes, relative to the input or definition body.
+    pub path: Vec<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntryOrigin {
+    pub output_path: Vec<usize>,
+    pub source: ExpansionLocation,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Invocation {
+    pub site: ExpansionLocation,
+    pub definition: DefinitionRef,
+    /// Parent effect list in the expanded AST.
+    pub output_parent: Vec<usize>,
+    /// The spliced entries, including an empty range for an empty call.
+    pub output_range: std::ops::Range<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExpansionError {
+    InvalidLimits,
+    InvalidBinding {
+        name: String,
+    },
+    ReservedBinding {
+        name: String,
+    },
+    Resolution {
+        name: String,
+        source: PathBuf,
+        reason: ResolveError,
+    },
+    UnselectedCall {
+        name: String,
+        at: ExpansionLocation,
+    },
+    InvalidCall {
+        name: String,
+        at: ExpansionLocation,
+    },
+    DynamicCall {
+        at: ExpansionLocation,
+    },
+    MalformedControl {
+        at: ExpansionLocation,
+    },
+    Cycle {
+        name: String,
+        at: ExpansionLocation,
+    },
+    LimitExceeded {
+        limit: ExpansionLimit,
+        at: ExpansionLocation,
+    },
+}
+
+#[derive(Debug)]
+pub struct ExpandedEffects {
+    pub entries: Vec<Entry>,
+    pub origins: Vec<EntryOrigin>,
+    pub invocations: Vec<Invocation>,
+}
+
+impl ExpandedEffects {
+    /// Translate the projected executor's source index path back to the
+    /// untouched caller or selected definition. Every cloned entry (including
+    /// opaque operands and predicates) has its own source record.
+    pub fn origin_at(&self, output_path: &[usize]) -> Option<&ExpansionLocation> {
+        self.origins
+            .iter()
+            .find(|origin| origin.output_path == output_path)
+            .map(|origin| &origin.source)
+    }
+}
+
+fn expanded_control(key: &str) -> &str {
+    match key {
+        "IF" => "if",
+        "ELSE_IF" => "else_if",
+        "ELSE" => "else",
+        _ => key,
+    }
+}
+
+fn assignment(entry: &Entry) -> Option<(&str, &str, &Value)> {
+    match entry {
+        Entry::Assign { key, op, value } => Some((key, op, value)),
+        _ => None,
+    }
+}
+
+fn control_entry(entry: &Entry) -> Option<&str> {
+    assignment(entry).map(|(key, _, _)| expanded_control(key))
+}
+
+fn child_path(path: &[usize], child: usize) -> Vec<usize> {
+    let mut next = path.to_vec();
+    next.push(child);
+    next
+}
+
+struct Expansion<'a> {
+    selected: BTreeMap<String, ResolvedEffect<'a>>,
+    known: BTreeSet<&'a str>,
+    limits: ExpansionLimits,
+    origins: Vec<EntryOrigin>,
+    invocations: Vec<Invocation>,
+    active: Vec<usize>,
+    text_bytes: usize,
+}
+
+impl ScriptedEffectCatalog {
+    /// Construct an explicit same-scope expansion, not an original-engine
+    /// resolver. Only caller-selected names in effect-list positions expand.
+    /// All branches are checked statically (including ones that would be
+    /// skipped by a later preview). Predicates and other block operands,
+    /// including unknown scope handlers, remain exact and opaque.
+    pub fn expand(
+        &self,
+        entries: &[Entry],
+        selections: &BTreeMap<String, PathBuf>,
+        limits: ExpansionLimits,
+    ) -> Result<ExpandedEffects, ExpansionError> {
+        if !limits.valid() || selections.len() > 1024 {
+            return Err(ExpansionError::InvalidLimits);
+        }
+        let mut selected = BTreeMap::new();
+        for (name, source) in selections {
+            if !literal_identifier(name) {
+                return Err(ExpansionError::InvalidBinding { name: name.clone() });
+            }
+            if effects::reserved_projection_effect_name(name) {
+                return Err(ExpansionError::ReservedBinding { name: name.clone() });
+            }
+            let call = Entry::Assign {
+                key: name.clone(),
+                op: "=".into(),
+                value: Value::Atom("yes".into()),
+            };
+            let resolved =
+                self.resolve(source, &call)
+                    .map_err(|reason| ExpansionError::Resolution {
+                        name: name.clone(),
+                        source: source.clone(),
+                        reason,
+                    })?;
+            selected.insert(name.clone(), resolved);
+        }
+        let mut expansion = Expansion {
+            selected,
+            known: self
+                .definitions
+                .iter()
+                .map(|definition| definition.name.as_str())
+                .collect(),
+            limits,
+            origins: Vec::new(),
+            invocations: Vec::new(),
+            active: Vec::new(),
+            text_bytes: 0,
+        };
+        let mut output = Vec::new();
+        expansion.list(entries, OriginTree::Input, &[], 0, &[], &mut output)?;
+        Ok(ExpandedEffects {
+            entries: output,
+            origins: expansion.origins,
+            invocations: expansion.invocations,
+        })
+    }
+}
+
+impl Expansion<'_> {
+    fn limit(&self, limit: ExpansionLimit, at: &ExpansionLocation) -> ExpansionError {
+        ExpansionError::LimitExceeded {
+            limit,
+            at: at.clone(),
+        }
+    }
+
+    fn bytes(&mut self, bytes: usize, at: &ExpansionLocation) -> Result<(), ExpansionError> {
+        let total = self
+            .text_bytes
+            .checked_add(bytes)
+            .ok_or_else(|| self.limit(ExpansionLimit::TextBytes, at))?;
+        if total > self.limits.max_text_bytes {
+            return Err(self.limit(ExpansionLimit::TextBytes, at));
+        }
+        self.text_bytes = total;
+        Ok(())
+    }
+
+    fn record(&mut self, at: &ExpansionLocation, path: &[usize]) -> Result<(), ExpansionError> {
+        if self.origins.len() >= self.limits.max_entries {
+            return Err(self.limit(ExpansionLimit::Entries, at));
+        }
+        if path.len() > self.limits.max_ast_depth {
+            return Err(self.limit(ExpansionLimit::AstDepth, at));
+        }
+        self.origins.push(EntryOrigin {
+            output_path: path.to_vec(),
+            source: at.clone(),
+        });
+        Ok(())
+    }
+
+    // Validate the original list before splicing anything. In particular an
+    // originally orphan ELSE must not become attached to an inserted IF or
+    // to an earlier IF because a call expanded to zero entries.
+    fn validate_list(
+        &self,
+        entries: &[Entry],
+        tree: OriginTree,
+        parent: &[usize],
+        offset: usize,
+    ) -> Result<(), ExpansionError> {
+        let error = |i| ExpansionError::MalformedControl {
+            at: ExpansionLocation {
+                tree,
+                path: child_path(parent, offset + i),
+            },
+        };
+        let mut i = 0;
+        while i < entries.len() {
+            match control_entry(&entries[i]) {
+                Some("if") => {
+                    let mut end = i + 1;
+                    while entries
+                        .get(end)
+                        .and_then(control_entry)
+                        .is_some_and(|key| matches!(key, "else_if" | "else"))
+                    {
+                        end += 1;
+                    }
+                    for (index, branch) in entries.iter().enumerate().take(end).skip(i) {
+                        let Some((key, "=", Value::Block(body))) = assignment(branch) else {
+                            return Err(error(index));
+                        };
+                        let key = expanded_control(key);
+                        if key == "else" && index + 1 != end {
+                            return Err(error(index));
+                        }
+                        let mut limits = 0;
+                        for item in body {
+                            match assignment(item) {
+                                Some(("LIMIT", ..)) => return Err(error(index)),
+                                Some(("limit", "=", Value::Block(_))) => limits += 1,
+                                Some(("limit", ..)) => return Err(error(index)),
+                                _ => {}
+                            }
+                        }
+                        if (key == "else" && limits != 0) || (key != "else" && limits != 1) {
+                            return Err(error(index));
+                        }
+                    }
+                    i = end;
+                }
+                Some("else_if" | "else" | "limit" | "LIMIT") => return Err(error(i)),
+                _ => i += 1,
+            }
+        }
+        Ok(())
+    }
+
+    fn list(
+        &mut self,
+        entries: &[Entry],
+        tree: OriginTree,
+        parent: &[usize],
+        offset: usize,
+        output_parent: &[usize],
+        output: &mut Vec<Entry>,
+    ) -> Result<(), ExpansionError> {
+        // Count calls even when empty and reject enormous direct source lists
+        // before scanning them. Every element must eventually emit or call.
+        if entries.len()
+            > self
+                .limits
+                .max_entries
+                .saturating_add(self.limits.max_calls)
+        {
+            return Err(self.limit(
+                ExpansionLimit::Entries,
+                &ExpansionLocation {
+                    tree,
+                    path: parent.to_vec(),
+                },
+            ));
+        }
+        self.validate_list(entries, tree, parent, offset)?;
+        for (index, entry) in entries.iter().enumerate() {
+            let at = ExpansionLocation {
+                tree,
+                path: child_path(parent, offset + index),
+            };
+            let path = child_path(output_parent, output.len());
+            if let Some((key, op, Value::Block(body))) = assignment(entry)
+                && matches!(expanded_control(key), "if" | "else_if" | "else")
+            {
+                self.record(&at, &path)?;
+                self.bytes(key.len() + op.len(), &at)?;
+                let mut next = Vec::new();
+                if expanded_control(key) == "else" {
+                    self.list(body, tree, &at.path, 0, &path, &mut next)?;
+                } else {
+                    // validate_list proved one exact ordinary limit member.
+                    let limit = body
+                        .iter()
+                        .position(|entry| {
+                            matches!(assignment(entry), Some(("limit", "=", Value::Block(_))))
+                        })
+                        .ok_or_else(|| ExpansionError::MalformedControl { at: at.clone() })?;
+                    self.list(&body[..limit], tree, &at.path, 0, &path, &mut next)?;
+                    let predicate_at = ExpansionLocation {
+                        tree,
+                        path: child_path(&at.path, limit),
+                    };
+                    let predicate_path = child_path(&path, next.len());
+                    next.push(self.clone_entry(&body[limit], &predicate_at, &predicate_path)?);
+                    self.list(
+                        &body[limit + 1..],
+                        tree,
+                        &at.path,
+                        limit + 1,
+                        &path,
+                        &mut next,
+                    )?;
+                }
+                output.push(Entry::Assign {
+                    key: key.into(),
+                    op: op.into(),
+                    value: Value::Block(next),
+                });
+                continue;
+            }
+            if let Some((name, _)) = named_entry(entry) {
+                if self.known.contains(name) || self.selected.contains_key(name) {
+                    if !self.selected.contains_key(name) {
+                        return Err(ExpansionError::UnselectedCall {
+                            name: name.into(),
+                            at,
+                        });
+                    }
+                    if literal_call(entry) != Some(name) {
+                        return Err(ExpansionError::InvalidCall {
+                            name: name.into(),
+                            at,
+                        });
+                    }
+                    self.invoke(name, at, output_parent, output)?;
+                    continue;
+                }
+                if name.contains('$')
+                    || (assignment(entry)
+                        .is_some_and(|(_, _, value)| matches!(value, Value::Atom(_)))
+                        && !literal_identifier(name))
+                {
+                    return Err(ExpansionError::DynamicCall { at });
+                }
+            }
+            // Non-control operands, unknown scope handlers and predicates
+            // are opaque: clone exactly, do not search them for calls.
+            output.push(self.clone_entry(entry, &at, &path)?);
+        }
+        Ok(())
+    }
+
+    fn invoke(
+        &mut self,
+        name: &str,
+        at: ExpansionLocation,
+        output_parent: &[usize],
+        output: &mut Vec<Entry>,
+    ) -> Result<(), ExpansionError> {
+        let resolved = self
+            .selected
+            .get(name)
+            .ok_or_else(|| ExpansionError::UnselectedCall {
+                name: name.into(),
+                at: at.clone(),
+            })?;
+        let definition = resolved.definition;
+        let body = resolved.body;
+        if self.active.iter().any(|index| {
+            let d = &self.invocations[*index].definition;
+            d.path == definition.path && d.root_index == definition.root_index
+        }) {
+            return Err(ExpansionError::Cycle {
+                name: name.into(),
+                at,
+            });
+        }
+        if self.invocations.len() >= self.limits.max_calls {
+            return Err(self.limit(ExpansionLimit::Calls, &at));
+        }
+        if self.active.len() >= self.limits.max_call_depth {
+            return Err(self.limit(ExpansionLimit::CallDepth, &at));
+        }
+        self.bytes(
+            definition.name.len() + definition.path.as_os_str().len(),
+            &at,
+        )?;
+        let id = self.invocations.len();
+        let start = output.len();
+        self.invocations.push(Invocation {
+            site: at,
+            definition: definition.clone(),
+            output_parent: output_parent.to_vec(),
+            output_range: start..start,
+        });
+        self.active.push(id);
+        self.list(
+            body,
+            OriginTree::Invocation(id),
+            &[],
+            0,
+            output_parent,
+            output,
+        )?;
+        self.active.pop();
+        self.invocations[id].output_range = start..output.len();
+        Ok(())
+    }
+
+    fn clone_entry(
+        &mut self,
+        entry: &Entry,
+        at: &ExpansionLocation,
+        path: &[usize],
+    ) -> Result<Entry, ExpansionError> {
+        self.record(at, path)?;
+        match entry {
+            Entry::Assign { key, op, value } => {
+                self.bytes(key.len() + op.len(), at)?;
+                Ok(Entry::Assign {
+                    key: key.clone(),
+                    op: op.clone(),
+                    value: self.clone_value(value, at, path)?,
+                })
+            }
+            Entry::Bare(value) => Ok(Entry::Bare(self.clone_value(value, at, path)?)),
+        }
+    }
+
+    fn clone_value(
+        &mut self,
+        value: &Value,
+        at: &ExpansionLocation,
+        path: &[usize],
+    ) -> Result<Value, ExpansionError> {
+        match value {
+            Value::Atom(atom) => {
+                self.bytes(atom.len(), at)?;
+                Ok(Value::Atom(atom.clone()))
+            }
+            Value::Block(entries) => Ok(Value::Block(self.clone_opaque_list(entries, at, path)?)),
+            Value::Tagged(tag, entries) => {
+                self.bytes(tag.len(), at)?;
+                Ok(Value::Tagged(
+                    tag.clone(),
+                    self.clone_opaque_list(entries, at, path)?,
+                ))
+            }
+        }
+    }
+
+    fn clone_opaque_list(
+        &mut self,
+        entries: &[Entry],
+        at: &ExpansionLocation,
+        path: &[usize],
+    ) -> Result<Vec<Entry>, ExpansionError> {
+        if entries.len() > self.limits.max_entries.saturating_sub(self.origins.len()) {
+            return Err(self.limit(ExpansionLimit::Entries, at));
+        }
+        let mut result = Vec::new();
+        for (index, entry) in entries.iter().enumerate() {
+            let nested = ExpansionLocation {
+                tree: at.tree,
+                path: child_path(&at.path, index),
+            };
+            result.push(self.clone_entry(entry, &nested, &child_path(path, index))?);
+        }
+        Ok(result)
+    }
+}

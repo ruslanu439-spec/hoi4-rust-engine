@@ -91,6 +91,165 @@ pub struct ShipmentAllocation {
     pub steps: Vec<SupplyStepAllocation>,
 }
 
+/// Validation failures for the bounded, explicit timed shipment projection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TimedSupplyError {
+    Supply(SupplyError),
+    CostCount { expected: usize, actual: usize },
+    ZeroTravelHours { edge: usize },
+    ClockOverflow { edge: usize },
+    ZeroBudget,
+    BackwardTime { current: u64, requested: u64 },
+}
+
+impl From<SupplyError> for TimedSupplyError {
+    fn from(value: SupplyError) -> Self {
+        Self::Supply(value)
+    }
+}
+
+/// One completed caller-planned hop. The same allocated quantity traverses
+/// each edge; intermediate receipts must not be summed as delivered cargo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimedShipmentArrival {
+    pub edge: usize,
+    pub from: u32,
+    pub to: u32,
+    pub depart_hour: u64,
+    pub arrive_hour: u64,
+    pub allocated_quantity: u64,
+    pub destination: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimedShipmentBatch {
+    pub receipts: Vec<TimedShipmentArrival>,
+    pub clock: u64,
+    /// False when the arrival budget was exhausted while due work remains.
+    pub reached_horizon: bool,
+    pub complete: bool,
+    /// Cumulative destination-only projected quantity, zero until final arrival.
+    pub delivered_quantity: u64,
+}
+
+/// One independently clocked reservation. Its capacity was irrevocably
+/// consumed at dispatch in caller order and is never reclaimed by advancing
+/// or dropping this object. The private schedule contains only caller-supplied
+/// durations and checked absolute arrival hours, not game timing or routing.
+/// There is no modeled stockpile, actual demand or automatic replenishment.
+#[derive(Debug, PartialEq, Eq)]
+pub struct TimedShipment {
+    allocation: ShipmentAllocation,
+    /// First entry is dispatch hour, subsequent entries are arrivals.
+    arrival_hours: Vec<u64>,
+    completed_edges: usize,
+    clock: u64,
+}
+
+impl TimedShipment {
+    /// Original reservation receipt. allocation.delivered is the amount
+    /// booked, not the in-transit or destination-delivered quantity.
+    pub fn allocation(&self) -> &ShipmentAllocation {
+        &self.allocation
+    }
+
+    pub fn clock(&self) -> u64 {
+        self.clock
+    }
+
+    /// No cargo (zero allocation) means no pending route and no arrivals.
+    pub fn complete(&self) -> bool {
+        self.allocation.delivered == 0 || self.completed_edges == self.allocation.steps.len()
+    }
+
+    pub fn planned_delivery_hour(&self) -> Option<u64> {
+        (self.allocation.delivered != 0).then(|| {
+            *self
+                .arrival_hours
+                .last()
+                .expect("validated schedule is nonempty")
+        })
+    }
+
+    /// Last fully arrived province of allocated cargo. No interpolated
+    /// position is inferred between arrivals; zero cargo has no location.
+    pub fn last_arrived_province(&self) -> Option<u32> {
+        (self.allocation.delivered != 0).then(|| self.allocation.route[self.completed_edges])
+    }
+
+    pub fn delivered_quantity(&self) -> u64 {
+        if self.complete() {
+            self.allocation.delivered
+        } else {
+            0
+        }
+    }
+
+    pub fn next_arrival(&self) -> Option<TimedShipmentArrival> {
+        if self.complete() {
+            return None;
+        }
+        let edge = self.completed_edges;
+        let step = &self.allocation.steps[edge];
+        Some(TimedShipmentArrival {
+            edge,
+            from: step.from,
+            to: step.to,
+            depart_hour: self.arrival_hours[edge],
+            arrive_hour: self.arrival_hours[edge + 1],
+            allocated_quantity: self.allocation.delivered,
+            destination: edge + 1 == self.allocation.steps.len(),
+        })
+    }
+
+    /// Advance through an inclusive horizon, bounded by max_arrivals.
+    /// Stop at the last processed arrival if other due receipts remain;
+    /// resume at the same horizon to finish without replay. Otherwise the
+    /// clock moves to the requested horizon, even after final delivery.
+    /// Invalid time/budget does not change the pending state or ledger.
+    pub fn advance_budgeted(
+        &mut self,
+        horizon: u64,
+        max_arrivals: usize,
+    ) -> Result<TimedShipmentBatch, TimedSupplyError> {
+        if max_arrivals == 0 {
+            return Err(TimedSupplyError::ZeroBudget);
+        }
+        if horizon < self.clock {
+            return Err(TimedSupplyError::BackwardTime {
+                current: self.clock,
+                requested: horizon,
+            });
+        }
+        let mut receipts = Vec::new();
+        while let Some(receipt) = self.next_arrival() {
+            if receipt.arrive_hour > horizon {
+                break;
+            }
+            if receipts.len() == max_arrivals {
+                return Ok(TimedShipmentBatch {
+                    receipts,
+                    clock: self.clock,
+                    reached_horizon: false,
+                    complete: false,
+                    delivered_quantity: 0,
+                });
+            }
+            self.completed_edges += 1;
+            self.clock = receipt.arrive_hour;
+            receipts.push(receipt);
+        }
+        self.clock = horizon;
+        Ok(TimedShipmentBatch {
+            receipts,
+            clock: self.clock,
+            reached_horizon: true,
+            complete: self.complete(),
+            delivered_quantity: self.delivered_quantity(),
+        })
+    }
+}
+
 /// An explicit, undirected shared-budget ledger borrowed from one static
 /// LogisticsIndex. Missing budgets are unknown; no defaults, replenishment,
 /// throughput/timing, dynamic rail status, trains, modifiers or in-game
@@ -115,6 +274,52 @@ impl SupplyCapacityLedger<'_> {
     pub fn residual_capacity(&self, from: u32, to: u32) -> Result<Option<u64>, SupplyError> {
         self.index.validate_supply_edge(from, to)?;
         Ok(self.residual.get(&undirected_pair(from, to)).copied())
+    }
+
+    /// Reserve one caller-selected shipment at dispatch using explicit,
+    /// positive per-edge travel hours. Schedule validation happens first
+    /// (including overflow on the final edge), then the existing atomic
+    /// capacity allocation validates the simple route and debits it once.
+    /// No further changes to this ledger occur during shipment advancement.
+    /// Reservation priority is caller submission order, not a global clock.
+    pub fn dispatch_timed_shipment(
+        &mut self,
+        route: &[u32],
+        requested: u64,
+        travel_hours: &[u64],
+        dispatch_hour: u64,
+    ) -> Result<TimedShipment, TimedSupplyError> {
+        if route.len() < 2 {
+            return Err(SupplyError::RouteTooShort.into());
+        }
+        let expected = route.len() - 1;
+        if travel_hours.len() != expected {
+            return Err(TimedSupplyError::CostCount {
+                expected,
+                actual: travel_hours.len(),
+            });
+        }
+        let mut arrival_hours = Vec::with_capacity(route.len());
+        let mut clock = dispatch_hour;
+        arrival_hours.push(clock);
+        for (edge, &hours) in travel_hours.iter().enumerate() {
+            if hours == 0 {
+                return Err(TimedSupplyError::ZeroTravelHours { edge });
+            }
+            clock = clock
+                .checked_add(hours)
+                .ok_or(TimedSupplyError::ClockOverflow { edge })?;
+            arrival_hours.push(clock);
+        }
+        // All time errors are now ruled out. No fallible schedule validation
+        // follows this atomic debit.
+        let allocation = self.allocate_shipment(route, requested)?;
+        Ok(TimedShipment {
+            allocation,
+            arrival_hours,
+            completed_edges: 0,
+            clock: dispatch_hour,
+        })
     }
 
     /// Validate the entire route and all budgets before debiting any edge.

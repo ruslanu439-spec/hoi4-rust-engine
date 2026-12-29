@@ -837,6 +837,14 @@ impl<'a> DivisionPlacementIndex<'a> {
     pub fn unresolved(&self) -> &[UnresolvedDivisionPlacement<'a>] {
         &self.unresolved
     }
+    /// Resolve exactly one verified placement by its original raw source path.
+    /// Unresolved/conditional/duplicate paths never become selectable units.
+    pub fn placement_by_path(&self, path: &[usize]) -> Option<&DivisionPlacement<'a>> {
+        self.placements
+            .binary_search_by(|p| p.declaration.path.as_slice().cmp(path))
+            .ok()
+            .map(|i| &self.placements[i])
+    }
     pub fn at_province(&self, province: u32) -> impl Iterator<Item = &DivisionPlacement<'a>> {
         self.by_province
             .get(&province)
@@ -1059,5 +1067,193 @@ impl<'a> OobProjection<'a> {
             }
         }
         index
+    }
+}
+
+/// One caller-selected resolved declaration and its explicit timed static
+/// route. Each selection carries source identity, never an inferred game unit.
+#[derive(Debug, Clone)]
+pub struct UnitMovementSelection<'a> {
+    pub placement: DivisionPlacement<'a>,
+    pub layer: crate::navigation::PathLayer,
+    pub route: Vec<u32>,
+    pub travel_hours: Vec<u64>,
+    pub start_hour: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnitMovementPlanError {
+    /// Same exact source file path and raw AST declaration path. Different
+    /// caller-selected tags/OOB commands do not manufacture another identity.
+    DuplicateSource { first: usize, duplicate: usize },
+    Route {
+        selection: usize,
+        issue: PlacementMovementError,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnitMovementReceipt<'a> {
+    /// Zero-based caller selection order, also the stable equal-hour tie key.
+    pub selection: usize,
+    pub source: PlacementSource<'a>,
+    pub declaration_path: &'a [usize],
+    pub template_path: &'a [usize],
+    pub arrival: crate::navigation::MovementReceipt,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnitMovementBatch<'a> {
+    pub receipts: Vec<UnitMovementReceipt<'a>>,
+    pub clock: u64,
+    /// False only when another arrival is due at or before the requested
+    /// horizon and the global arrival budget is exhausted.
+    pub reached_horizon: bool,
+    pub roster_complete: bool,
+}
+
+/// Chronological merge of prevalidated, explicitly caller-selected division
+/// declaration routes. Keeps at most one pending arrival per selected route;
+/// equal hours use the original selection index even across resumptions.
+/// Neither co-location nor scheduling is evidence of actual spawned units,
+/// game ownership, occupancy, terrain passability, speed, AI or combat.
+#[derive(Debug)]
+pub struct UnitMovementRoster<'a> {
+    selections: Vec<DivisionPlacementMovement<'a>>,
+    pending: BTreeSet<(u64, usize)>,
+    clock: u64,
+}
+impl<'a> UnitMovementRoster<'a> {
+    /// Validate every selected static route and reject duplicate physical
+    /// source identities before returning an executable projection. No source
+    /// is mutated. The global clock starts at zero; each route carries its own
+    /// caller-selected absolute start hour and explicit durations.
+    pub fn new(
+        graph: &crate::navigation::NavigationGraph,
+        selections: Vec<UnitMovementSelection<'a>>,
+    ) -> Result<Self, UnitMovementPlanError> {
+        let mut identities = BTreeMap::<(&Path, &[usize]), usize>::new();
+        let mut movements = Vec::with_capacity(selections.len());
+        let mut pending = BTreeSet::new();
+        for (selection, spec) in selections.into_iter().enumerate() {
+            let key = (
+                spec.placement.source().file_path,
+                spec.placement.declaration().path.as_slice(),
+            );
+            if let Some(&first) = identities.get(&key) {
+                return Err(UnitMovementPlanError::DuplicateSource {
+                    first,
+                    duplicate: selection,
+                });
+            }
+            identities.insert(key, selection);
+            let movement = spec
+                .placement
+                .project_movement(
+                    graph,
+                    spec.layer,
+                    &spec.route,
+                    &spec.travel_hours,
+                    spec.start_hour,
+                )
+                .map_err(|issue| UnitMovementPlanError::Route { selection, issue })?;
+            if let Some(next) = movement.projection().next_arrival() {
+                pending.insert((next.arrive_hour, selection));
+            }
+            movements.push(movement);
+        }
+        Ok(Self {
+            selections: movements,
+            pending,
+            clock: 0,
+        })
+    }
+
+    pub fn clock(&self) -> u64 {
+        self.clock
+    }
+    pub fn len(&self) -> usize {
+        self.selections.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.selections.is_empty()
+    }
+    /// Routes with another arrival pending, not the number of future arrivals.
+    pub fn pending_routes(&self) -> usize {
+        self.pending.len()
+    }
+    pub fn next_arrival_hour(&self) -> Option<u64> {
+        self.pending.first().map(|&(hour, _)| hour)
+    }
+    /// Immutable selected route. Its local projection clock records its planned
+    /// start or last processed arrival; the roster clock alone represents the
+    /// global horizon. A not-yet-started route's declaration province does not
+    /// establish an actual spawned game unit.
+    pub fn selection(&self, selection: usize) -> Option<&DivisionPlacementMovement<'a>> {
+        self.selections.get(selection)
+    }
+
+    /// Advance at most max_arrivals across the entire roster. Zero budget or a
+    /// backward horizon returns without changing any route, queue or clock.
+    /// If the budget cuts through an equal-hour tie, resume at the same hour;
+    /// arrivals never repeat or skip. Only explicit static arrivals advance.
+    pub fn advance_budgeted(
+        &mut self,
+        horizon: u64,
+        max_arrivals: usize,
+    ) -> Result<UnitMovementBatch<'a>, crate::navigation::MovementError> {
+        use crate::navigation::MovementError;
+        if max_arrivals == 0 {
+            return Err(MovementError::ZeroBudget);
+        }
+        if horizon < self.clock {
+            return Err(MovementError::BackwardTime {
+                current: self.clock,
+                requested: horizon,
+            });
+        }
+        let mut receipts = Vec::new();
+        while receipts.len() < max_arrivals {
+            let Some(&(hour, selection)) = self.pending.first() else {
+                break;
+            };
+            if hour > horizon {
+                break;
+            }
+            self.pending.pop_first();
+            let movement = &mut self.selections[selection];
+            // Internal invariant: the key came from this route's next_arrival,
+            // positive checked durations ensure exactly one arrival at its due
+            // hour, and no external caller can advance a selected route.
+            let batch = movement
+                .advance_budgeted(hour, 1)
+                .expect("prevalidated next route arrival");
+            let [arrival] = batch.receipts.as_slice() else {
+                unreachable!("one prevalidated arrival due at this exact hour");
+            };
+            debug_assert_eq!(arrival.arrive_hour, hour);
+            let placement = movement.placement();
+            receipts.push(UnitMovementReceipt {
+                selection,
+                source: placement.source(),
+                declaration_path: placement.declaration().path.as_slice(),
+                template_path: placement.template().path.as_slice(),
+                arrival: *arrival,
+            });
+            self.clock = hour;
+            if let Some(next) = movement.projection().next_arrival() {
+                self.pending.insert((next.arrive_hour, selection));
+            }
+        }
+        let reached_horizon = self.next_arrival_hour().is_none_or(|hour| hour > horizon);
+        if reached_horizon {
+            self.clock = horizon;
+        }
+        Ok(UnitMovementBatch {
+            receipts,
+            clock: self.clock,
+            reached_horizon,
+            roster_complete: self.pending.is_empty(),
+        })
     }
 }

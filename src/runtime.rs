@@ -1,11 +1,12 @@
 //! In-memory initial-state runtime for the supported explicit facts. No game saves/executable are modified.
 use crate::{
     country::{CountryDataset, CountrySnapshot},
-    effects::{ExecutionReport, RuntimeFacts, execute_with_global_flag_draft},
+    effects::{ExecutionReport, HaltReason, RuntimeFacts, execute_with_global_flag_draft},
     facts::{country_facts, state_facts},
     history::{Date, Snapshot, StateSnapshot},
-    script::Entry,
-    triggers::Truth,
+    scheduler::DateLabel,
+    script::{Entry, Value},
+    triggers::{Scope, Truth},
 };
 use std::{
     collections::BTreeMap,
@@ -47,6 +48,97 @@ pub enum RuntimeBatchError<'a> {
         report: ExecutionReport<'a>,
     },
 }
+/// A successfully committed source block in an explicit literal-scope transaction.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LiteralScopeReceipt {
+    pub applied: usize,
+    pub selected_branches: usize,
+}
+
+/// Zero-based source block and original AST path of a rejected transaction.
+/// No projected local or global mutations have been committed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiteralScopeError {
+    pub block: usize,
+    pub path: Vec<usize>,
+    pub reason: HaltReason,
+}
+
+#[derive(Clone, Copy)]
+struct ScopeSpan {
+    block: usize,
+    offset: usize,
+    wrapped: bool,
+}
+
+impl ScopeSpan {
+    fn error(self, mut path: Vec<usize>, reason: HaltReason) -> LiteralScopeError {
+        if self.wrapped || path.is_empty() {
+            path.insert(0, self.offset);
+        } else {
+            path[0] += self.offset;
+        }
+        LiteralScopeError {
+            block: self.block,
+            path,
+            reason,
+        }
+    }
+}
+
+fn literal_country_tag(tag: &str) -> bool {
+    tag.len() == 3
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        && tag.bytes().any(|b| b.is_ascii_uppercase())
+}
+
+fn with_body<'a>(action: RuntimeAction<'a>, body: &'a [Entry]) -> RuntimeAction<'a> {
+    match action {
+        RuntimeAction::Country(tag, _) => RuntimeAction::Country(tag, body),
+        RuntimeAction::State(id, _) => RuntimeAction::State(id, body),
+    }
+}
+
+fn body_of(action: RuntimeAction<'_>) -> &[Entry] {
+    match action {
+        RuntimeAction::Country(_, body) | RuntimeAction::State(_, body) => body,
+    }
+}
+
+/// Recognize only top-level literal route shapes. All other entries stay with
+/// the caller's active scope; the existing local executor decides their support.
+/// Numeric random-list weights and nested routing cannot reach this helper.
+fn literal_scope_entry(entry: &Entry) -> Option<Result<RuntimeAction<'_>, HaltReason>> {
+    let Entry::Assign { key, op, value } = entry else {
+        return None;
+    };
+    let numeric = !key.is_empty() && key.bytes().all(|b| b.is_ascii_digit());
+    let country = literal_country_tag(key) && !matches!(key.as_str(), "AND" | "NOT");
+    if !numeric && !country {
+        return None;
+    }
+    if op != "=" {
+        return Some(Err(HaltReason::InvalidShape));
+    }
+    let Value::Block(body) = value else {
+        return Some(Err(HaltReason::InvalidShape));
+    };
+    Some(if numeric {
+        match key
+            .parse::<u32>()
+            .ok()
+            .filter(|id| *id != 0 && !key.starts_with('0'))
+        {
+            Some(id) => Ok(RuntimeAction::State(id, body)),
+            None => Err(HaltReason::InvalidShape),
+        }
+    } else {
+        Ok(RuntimeAction::Country(key, body))
+    })
+}
+
 impl RuntimeWorld {
     pub fn insert_country(&mut self, tag: &str, s: &CountrySnapshot) {
         self.countries.insert(
@@ -166,6 +258,14 @@ impl RuntimeWorld {
         &mut self,
         actions: &[RuntimeAction<'a>],
     ) -> Result<Vec<ExecutionReport<'a>>, RuntimeBatchError<'a>> {
+        self.execute_batch_at_date(actions, None)
+    }
+
+    fn execute_batch_at_date<'a>(
+        &mut self,
+        actions: &[RuntimeAction<'a>],
+        occurrence_date: Option<DateLabel>,
+    ) -> Result<Vec<ExecutionReport<'a>>, RuntimeBatchError<'a>> {
         use std::collections::btree_map::Entry as MapEntry;
         let mut countries = BTreeMap::new();
         let mut states = BTreeMap::new();
@@ -201,6 +301,9 @@ impl RuntimeWorld {
                     (draft, entries)
                 }
             };
+            if let Some(date) = occurrence_date {
+                facts.triggers.observed_date = Some(date);
+            }
             let report = execute_with_global_flag_draft(
                 entries,
                 facts,
@@ -218,15 +321,132 @@ impl RuntimeWorld {
 
         // While preparing drafts, self is exclusively borrowed and neither
         // roster has changed. Every target here was validated above.
-        for (tag, draft) in countries {
+        for (tag, mut draft) in countries {
+            if occurrence_date.is_some() {
+                draft.triggers.observed_date = None;
+            }
             *self.countries.get_mut(tag).expect("validated country") = draft;
         }
-        for (id, draft) in states {
+        for (id, mut draft) in states {
+            if occurrence_date.is_some() {
+                draft.triggers.observed_date = None;
+            }
             *self.states.get_mut(&id).expect("validated state") = draft;
         }
         self.global_flags.extend(staged_globals);
         Ok(reports)
     }
+    /// Explicitly opt into top-level literal country/state effect blocks.
+    /// Each input action supplies its own known root scope. Contiguous
+    /// unwrapped entries execute in that root; direct literal target blocks
+    /// switch only for their immediate body. No nested/dynamic scope routing,
+    /// loops, owner/controller resolution or automatic dispatch is inferred.
+    /// All input blocks form one atomic transaction.
+    pub fn execute_literal_scoped_batch(
+        &mut self,
+        blocks: &[RuntimeAction<'_>],
+    ) -> Result<Vec<LiteralScopeReceipt>, LiteralScopeError> {
+        self.execute_literal_scoped_batch_at_date(blocks, None)
+    }
+
+    pub(crate) fn execute_literal_scoped_batch_at_date<'a>(
+        &mut self,
+        blocks: &[RuntimeAction<'a>],
+        occurrence_date: Option<DateLabel>,
+    ) -> Result<Vec<LiteralScopeReceipt>, LiteralScopeError> {
+        let mut actions = Vec::new();
+        let mut origins = Vec::new();
+        let mut receipts = vec![LiteralScopeReceipt::default(); blocks.len()];
+        for (block, root) in blocks.iter().copied().enumerate() {
+            self.validate_literal_scope(root, occurrence_date)
+                .map_err(|reason| LiteralScopeError {
+                    block,
+                    path: Vec::new(),
+                    reason,
+                })?;
+            let body = body_of(root);
+            let mut start = 0;
+            for (index, entry) in body.iter().enumerate() {
+                let Some(candidate) = literal_scope_entry(entry) else {
+                    continue;
+                };
+                let origin = ScopeSpan {
+                    block,
+                    offset: index,
+                    wrapped: true,
+                };
+                let target = candidate.map_err(|reason| origin.error(Vec::new(), reason))?;
+                self.validate_literal_scope(target, occurrence_date)
+                    .map_err(|reason| origin.error(Vec::new(), reason))?;
+                if start < index {
+                    actions.push(with_body(root, &body[start..index]));
+                    origins.push(ScopeSpan {
+                        block,
+                        offset: start,
+                        wrapped: false,
+                    });
+                }
+                actions.push(target);
+                origins.push(origin);
+                start = index + 1;
+            }
+            if start < body.len() {
+                actions.push(with_body(root, &body[start..]));
+                origins.push(ScopeSpan {
+                    block,
+                    offset: start,
+                    wrapped: false,
+                });
+            }
+        }
+
+        let reports = self
+            .execute_batch_at_date(&actions, occurrence_date)
+            .map_err(|failure| match failure {
+                RuntimeBatchError::MissingCountry { action_index, .. }
+                | RuntimeBatchError::MissingState { action_index, .. } => {
+                    origins[action_index].error(Vec::new(), HaltReason::WrongOrUnknownScope)
+                }
+                RuntimeBatchError::Halted {
+                    action_index,
+                    report,
+                } => {
+                    let halt = report.halt.expect("halted report contains source path");
+                    origins[action_index].error(halt.path, halt.reason)
+                }
+            })?;
+        for (origin, report) in origins.into_iter().zip(reports) {
+            let receipt = &mut receipts[origin.block];
+            receipt.applied += report.applied;
+            receipt.selected_branches += report.selected_branches;
+        }
+        Ok(receipts)
+    }
+
+    fn validate_literal_scope(
+        &self,
+        action: RuntimeAction<'_>,
+        occurrence_date: Option<DateLabel>,
+    ) -> Result<(), HaltReason> {
+        let facts = match action {
+            RuntimeAction::Country(tag, _) if literal_country_tag(tag) => {
+                self.countries.get(tag).filter(|facts| {
+                    facts.triggers.scope == Scope::Country
+                        && facts.triggers.country.tag.as_deref() == Some(tag)
+                })
+            }
+            RuntimeAction::State(id, _) if id > 0 => self.states.get(&id).filter(|facts| {
+                facts.triggers.scope == Scope::State && facts.triggers.state.id == Some(id)
+            }),
+            _ => return Err(HaltReason::InvalidShape),
+        }
+        .ok_or(HaltReason::WrongOrUnknownScope)?;
+        if occurrence_date.is_some() && facts.triggers.observed_date.is_some() {
+            return Err(HaltReason::InvalidShape);
+        }
+        Ok(())
+    }
+
     /// Project ONLY explicitly selected state owner/controller relationships
     /// from literal assignments, as one validated transaction. Supported forms
     /// (installed effects_documentation.md and literal source uses):

@@ -448,3 +448,165 @@ fn original_ger_pulse_cli_explicit_observations_at_caller_1941_epoch() {
     );
     assert_eq!(fs::read_to_string(f.0.join("plan.txt")).unwrap(), plan);
 }
+
+#[test]
+fn literal_routing_is_explicit_and_preserves_cross_scope_tie_order() {
+    let f = Fixture::new();
+    f.write(
+        "common/country_tags/00.txt",
+        "AAA=\"countries/A.txt\" BBB=\"countries/B.txt\"",
+    );
+    f.write("history/countries/BBB - B.txt", "set_country_flag=present");
+    f.write(
+        "common/on_actions/00.txt",
+        r#"on_actions={
+        on_daily_AAA={effect={set_global_flag=shared
+          BBB={if={limit={has_global_flag=shared} set_country_flag=remote}}
+          1={if={limit={has_global_flag=shared} set_state_flag=scoped}}
+          set_country_flag=local
+        }}
+        on_daily_BBB={effect={if={limit={has_country_flag=remote} set_country_flag=observed}}}
+        on_daily_AAA={effect={BBB={set_country_flag=rolled_back 1={set_state_flag=nested}}}}
+        on_daily_AAA={effect={BBB={set_country_flag=rolled_back ROOT={set_country_flag=dynamic}}}}
+    }"#,
+    );
+    let rows = "0 AAA 0 0 0\n1 BBB 0 0 0\n";
+    let local = f.run(rows, "gregorian");
+    assert!(!local.status.success());
+    assert!(
+        stderr(&local).contains("UnsupportedEffect"),
+        "{}",
+        stderr(&local)
+    );
+    assert!(
+        stdout(&local).contains("Committed pulses: 0; primitive effects: 0"),
+        "{}",
+        stdout(&local)
+    );
+    assert!(!stdout(&local).contains("Explicit caller routing"));
+    let routed = f.run(
+        &format!("routing literal\nglobal_flag seeded no\n{rows}"),
+        "gregorian",
+    );
+    assert!(routed.status.success(), "{}", stderr(&routed));
+    let out = stdout(&routed);
+    assert!(
+        out.contains("Explicit caller routing: literal top-level country/state wrappers"),
+        "{out}"
+    );
+    assert!(out.contains("Explicit caller observations: 1"), "{out}");
+    assert!(out.contains("Plan line 3 selection 0 declaration 0: committed pulses: 1; primitive effects: 4; selected branches: 2"),"{out}");
+    assert!(out.contains("Plan line 4 selection 1 declaration 1: committed pulses: 1; primitive effects: 1; selected branches: 1"),"{out}");
+    assert!(
+        out.contains("Committed pulses: 2; primitive effects: 5; hour: 0; pending series: 0"),
+        "{out}"
+    );
+    for declaration in [2, 3] {
+        let plan = format!("routing literal\n{declaration} AAA 0 0 0\n1 BBB 24 0 24\n");
+        let failed = f.run(&plan, "gregorian");
+        let err = stderr(&failed);
+        let out = stdout(&failed);
+        assert!(!failed.status.success());
+        assert!(
+            err.contains("stopped at plan line 2")
+                && err.contains("UnsupportedEffect")
+                && err.contains("path: [0, 1]"),
+            "{err}"
+        );
+        assert!(
+            out.contains("Committed pulses: 0; primitive effects: 0; hour: 0; pending series: 1"),
+            "{out}"
+        );
+    }
+}
+
+#[test]
+fn routing_directive_is_unique_and_must_precede_all_observations_and_selections() {
+    let f = Fixture::new();
+    for (prefix, expected) in [
+        (
+            "routing automatic\n",
+            "plan line 1: expected routing literal",
+        ),
+        (
+            "routing literal extra\n",
+            "plan line 1: expected routing literal",
+        ),
+        (
+            "routing literal\nrouting literal\n",
+            "plan line 2: duplicate routing directive",
+        ),
+        (
+            "global_flag seed yes\nrouting literal\n",
+            "plan line 2: routing directive must precede observations and selections",
+        ),
+        (
+            "0 AAA 0 0 0\nrouting literal\n",
+            "plan line 2: routing directive must precede observations and selections",
+        ),
+    ] {
+        let output = f.run(&format!("{prefix}0 AAA 0 0 0\n"), "gregorian");
+        assert!(!output.status.success(), "accepted {prefix}");
+        assert!(
+            stderr(&output).contains(expected),
+            "expected {expected}, got {}",
+            stderr(&output)
+        );
+        assert!(!stdout(&output).contains("Committed pulses:"));
+    }
+}
+
+#[test]
+#[ignore = "requires installed original HOI4; explicit weekly GER route still stops at unmodeled core-state iterator"]
+fn original_weekly_ger_literal_wrapper_stops_at_unsupported_iterator() {
+    use hoi4_data_engine::{
+        on_actions::{Period, PulseCatalog},
+        script::{Entry, Value},
+    };
+    let root = PathBuf::from(std::env::var_os("HOI4_DIR").expect("set HOI4_DIR"));
+    let original_file = root.join("common/on_actions/00_on_actions.txt");
+    let mut catalog = PulseCatalog::default();
+    catalog
+        .add_text(&original_file, &fs::read_to_string(&original_file).unwrap())
+        .unwrap();
+    let declaration = &catalog.declarations()[4];
+    assert_eq!(declaration.hook.period, Period::Weekly);
+    assert_eq!(declaration.hook.tag.as_deref(), Some("GER"));
+    let body = catalog.effect_entries(4, 0).unwrap();
+    let Entry::Assign {
+        key,
+        value: Value::Block(inner),
+        ..
+    } = &body[0]
+    else {
+        panic!("expected exact GER wrapper")
+    };
+    assert_eq!(key, "GER");
+    assert!(matches!(&inner[0],Entry::Assign{key,..} if key=="every_core_state"));
+    let f = Fixture::new();
+    for (plan, path) in [
+        ("4 GER 0 0 0\n", "path: [0]"),
+        ("routing literal\n4 GER 0 0 0\n", "path: [0, 0]"),
+    ] {
+        f.write("plan.txt", plan);
+        let result = Command::new(env!("CARGO_BIN_EXE_hoi4-data-engine"))
+            .arg(&root)
+            .arg("--pulse-plan-calendar")
+            .arg(f.0.join("plan.txt"))
+            .args(["1936.1.1", "gregorian"])
+            .output()
+            .unwrap();
+        let err = stderr(&result);
+        let out = stdout(&result);
+        println!("{out}{err}");
+        assert!(!result.status.success());
+        assert!(
+            err.contains("UnsupportedEffect") && err.contains(path),
+            "{err}"
+        );
+        assert!(
+            out.contains("Committed pulses: 0; primitive effects: 0"),
+            "{out}"
+        );
+    }
+}

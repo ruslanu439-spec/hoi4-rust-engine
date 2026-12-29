@@ -404,6 +404,46 @@ fn require_scope(actual: Scope, required: Scope) -> Result<(), HaltReason> {
     }
 }
 
+/// Exact control and primitive identifiers reserved by this projection.
+/// Keep this list synchronized with `control_key` and `primitive`; a scripted
+/// effect selection must never shadow an existing projected stock command.
+pub(crate) fn reserved_projection_effect_name(key: &str) -> bool {
+    matches!(
+        control_key(key),
+        "if" | "else_if"
+            | "else"
+            | "limit"
+            | "LIMIT"
+            | "set_global_flag"
+            | "clr_global_flag"
+            | "set_country_flag"
+            | "clr_country_flag"
+            | "set_state_flag"
+            | "clr_state_flag"
+            | "set_state_category"
+            | "swap_ideas"
+            | "add_ideas"
+            | "remove_ideas"
+            | "add_core_of"
+            | "remove_core_of"
+            | "add_claim_by"
+            | "remove_claim_by"
+            | "add_political_power"
+            | "add_stability"
+            | "add_war_support"
+            | "set_stability"
+            | "set_war_support"
+            | "round_variable"
+            | "clamp_variable"
+            | "clear_variable"
+            | "set_variable"
+            | "add_to_variable"
+            | "subtract_from_variable"
+            | "multiply_variable"
+            | "divide_variable"
+    )
+}
+
 fn primitive(
     key: &str,
     value: &Value,

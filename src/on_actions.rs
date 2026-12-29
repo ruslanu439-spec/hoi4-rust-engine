@@ -2,7 +2,7 @@
 //! scope are explicit caller observations, not reconstructed engine behavior.
 use crate::{
     effects::{self, HaltReason, RuntimeFacts},
-    runtime::RuntimeWorld,
+    runtime::{RuntimeAction, RuntimeWorld},
     scheduler::{CivilCalendar, ClockLabel, DateLabel, GameHour, TimingError},
     script::{self, Entry, Value},
     triggers::Scope,
@@ -535,6 +535,7 @@ pub struct PulseRunner<'a> {
     now: GameHour,
     failure: Option<PulseFailure>,
     calendar: Option<CivilCalendar>,
+    literal_scope_blocks: bool,
 }
 impl<'a> PulseRunner<'a> {
     pub fn new(
@@ -548,6 +549,7 @@ impl<'a> PulseRunner<'a> {
             now: GameHour(0),
             failure: None,
             calendar: None,
+            literal_scope_blocks: false,
         })
     }
     /// Fix an explicit civil epoch/leap policy for this runner. Dates already
@@ -573,6 +575,70 @@ impl<'a> PulseRunner<'a> {
         runner.calendar = Some(calendar);
         Ok(runner)
     }
+    /// Opt into literal top-level country/tag and state-ID blocks within an
+    /// occurrence. The caller still supplies the actual hook and root scope.
+    /// Legacy previews and default runners do not route these blocks.
+    pub fn with_literal_scope_blocks(mut self) -> Self {
+        self.literal_scope_blocks = true;
+        self
+    }
+
+    fn execute_literal_occurrence(
+        &mut self,
+        occurrence: &Occurrence,
+    ) -> Result<(usize, usize), PulseRunIssue> {
+        let catalog = self.plan.catalog;
+        let declaration = catalog
+            .checked_declaration(occurrence.declaration, &occurrence.scope)
+            .map_err(|issue| PulseRunIssue::Preview(PreviewError::Plan(issue)))?;
+        let root = match &occurrence.scope {
+            PulseScope::Country(tag) => self.world.countries.get(tag),
+            PulseScope::State(id) => self.world.states.get(id),
+        }
+        .ok_or(PulseRunIssue::MissingScope)?;
+        if !occurrence.scope.matches(root) {
+            return Err(PulseRunIssue::Preview(PreviewError::Plan(
+                PlanError::ScopeMismatch,
+            )));
+        }
+        let date = self
+            .calendar
+            .as_ref()
+            .map(|calendar| ClockLabel::from_hour(occurrence.due, calendar).map(|clock| clock.date))
+            .transpose()
+            .map_err(PulseRunIssue::Calendar)?;
+        let mut blocks = Vec::with_capacity(declaration.effect_members.len());
+        for effect in 0..declaration.effect_members.len() {
+            let body = catalog
+                .effect_entries(occurrence.declaration, effect)
+                .ok_or(PulseRunIssue::Preview(PreviewError::Plan(
+                    PlanError::UnverifiedShape,
+                )))?;
+            blocks.push(match &occurrence.scope {
+                PulseScope::Country(tag) => RuntimeAction::Country(tag, body),
+                PulseScope::State(id) => RuntimeAction::State(*id, body),
+            });
+        }
+        let receipts = self
+            .world
+            .execute_literal_scoped_batch_at_date(&blocks, date)
+            .map_err(|failure| {
+                PulseRunIssue::Preview(PreviewError::Halt {
+                    effect: failure.block,
+                    member: declaration.effect_members[failure.block],
+                    reason: failure.reason,
+                    path: failure.path,
+                })
+            })?;
+        Ok((
+            receipts.iter().map(|receipt| receipt.applied).sum(),
+            receipts
+                .iter()
+                .map(|receipt| receipt.selected_branches)
+                .sum(),
+        ))
+    }
+
     pub fn world(&self) -> &RuntimeWorld {
         &self.world
     }
@@ -621,6 +687,22 @@ impl<'a> PulseRunner<'a> {
                 break;
             };
             self.now = occurrence.due;
+            if self.literal_scope_blocks {
+                match self.execute_literal_occurrence(&occurrence) {
+                    Ok((applied, selected_branches)) => receipts.push(PulseReceipt {
+                        occurrence,
+                        applied,
+                        selected_branches,
+                    }),
+                    Err(issue) => {
+                        let failure = PulseFailure { occurrence, issue };
+                        self.failure = Some(failure.clone());
+                        return Err(PulseRunError::Halted { failure, receipts });
+                    }
+                }
+                continue;
+            }
+
             let global_flags = &self.world.global_flags;
             let mut staged_globals = BTreeMap::new();
             let facts = match &occurrence.scope {

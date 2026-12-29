@@ -1285,3 +1285,308 @@ impl CreditProgress {
         Ok(receipts)
     }
 }
+
+/// Caller-supplied identity for an arithmetic count. Tags and tokens are exact;
+/// this key is not a country-scope lookup or an equipment availability check.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ProductionKey {
+    pub country: String,
+    pub equipment: String,
+}
+
+impl ProductionKey {
+    fn valid(&self) -> bool {
+        self.country.len() == 3
+            && self
+                .country
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            && !self.equipment.is_empty()
+            && self.equipment.trim() == self.equipment
+            && !self
+                .equipment
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '/' | '\\' | ':'))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LineCredit<'a> {
+    pub line: &'a str,
+    pub credit_milli: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CountReceipt {
+    pub before: u64,
+    pub added: u64,
+    pub after: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct BookSliceReceipt {
+    pub start_hour: u64,
+    pub end_hour: u64,
+    /// Exact line receipts, keyed by caller-selected line name.
+    pub lines: BTreeMap<String, CreditReceipt>,
+    /// Arithmetic count receipts for each touched explicit identity.
+    pub stock: BTreeMap<ProductionKey, CountReceipt>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProductionBookError {
+    InvalidKey {
+        key: ProductionKey,
+    },
+    DuplicateStock {
+        key: ProductionKey,
+    },
+    InvalidLineName,
+    DuplicateLine {
+        line: String,
+    },
+    InvalidInitialProgress {
+        line: String,
+    },
+    CostIdentityMismatch {
+        line: String,
+    },
+    NonMonotonicHour {
+        previous_hour: u64,
+        end_hour: u64,
+    },
+    DuplicateAllocation {
+        line: String,
+    },
+    UnknownLine {
+        line: String,
+    },
+    MissingAllocation {
+        line: String,
+    },
+    MissingStock {
+        key: ProductionKey,
+    },
+    LineCreditFailed {
+        line: String,
+        error: CreditProgressError,
+    },
+    StockOverflow {
+        key: ProductionKey,
+    },
+}
+
+impl std::fmt::Display for ProductionBookError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+impl std::error::Error for ProductionBookError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NamedCreditLine {
+    key: ProductionKey,
+    progress: CreditProgress,
+}
+
+/// Deterministic multi-line arithmetic over *caller-provided* credits and
+/// explicitly known starting stock counts. Counts are a separate scenario
+/// ledger, not a game stockpile. There is no inferred zero, production schedule,
+/// factory/resource/energy allocation, efficiency, equipment availability,
+/// consumption, deployment or game tick. Every active line receives exactly
+/// one explicit credit (possibly zero) per strictly later book slice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProductionBook {
+    hour: u64,
+    lines: BTreeMap<String, NamedCreditLine>,
+    stock: BTreeMap<ProductionKey, u64>,
+}
+
+impl ProductionBook {
+    pub fn new(start_hour: u64) -> Self {
+        Self {
+            hour: start_hour,
+            lines: BTreeMap::new(),
+            stock: BTreeMap::new(),
+        }
+    }
+
+    /// Supply a starting count once. A missing key is not a count of zero.
+    /// A line may be registered before its observation, but no slice can
+    /// commit while any active line lacks such a known count.
+    pub fn observe_initial_stock(
+        &mut self,
+        key: ProductionKey,
+        quantity: u64,
+    ) -> Result<(), ProductionBookError> {
+        if !key.valid() {
+            return Err(ProductionBookError::InvalidKey { key });
+        }
+        if self.stock.contains_key(&key) {
+            return Err(ProductionBookError::DuplicateStock { key });
+        }
+        self.stock.insert(key, quantity);
+        Ok(())
+    }
+
+    /// Register a unique named line with pristine progress at this book hour.
+    /// Raw catalog provenance must name exactly the selected equipment; caller-
+    /// observed effective costs rely on the caller's supplied identity.
+    pub fn add_line(
+        &mut self,
+        name: &str,
+        key: ProductionKey,
+        progress: CreditProgress,
+    ) -> Result<(), ProductionBookError> {
+        if !key.valid() {
+            return Err(ProductionBookError::InvalidKey { key });
+        }
+        if name.is_empty() || name.trim() != name || name.chars().any(char::is_control) {
+            return Err(ProductionBookError::InvalidLineName);
+        }
+        if self.lines.contains_key(name) {
+            return Err(ProductionBookError::DuplicateLine {
+                line: name.to_owned(),
+            });
+        }
+        if progress.last_hour() != self.hour
+            || progress.completed_quantity() != 0
+            || progress.residual_milli() != 0
+        {
+            return Err(ProductionBookError::InvalidInitialProgress {
+                line: name.to_owned(),
+            });
+        }
+        if let ProgressCostBasis::CatalogRawEquipment { id, .. } = progress.cost_basis() {
+            if id != &key.equipment {
+                return Err(ProductionBookError::CostIdentityMismatch {
+                    line: name.to_owned(),
+                });
+            }
+        }
+        self.lines
+            .insert(name.to_owned(), NamedCreditLine { key, progress });
+        Ok(())
+    }
+
+    pub fn last_hour(&self) -> u64 {
+        self.hour
+    }
+
+    pub fn stock_count(&self, key: &ProductionKey) -> Option<u64> {
+        self.stock.get(key).copied()
+    }
+
+    pub fn line(&self, name: &str) -> Option<&CreditProgress> {
+        self.lines.get(name).map(|line| &line.progress)
+    }
+
+    pub fn line_key(&self, name: &str) -> Option<&ProductionKey> {
+        self.lines.get(name).map(|line| &line.key)
+    }
+
+    /// Validate every line and all aggregated count additions before committing
+    /// any change. Duplicate, missing or unknown allocations, absent stock,
+    /// invalid time, arithmetic progress overflow or stock-count overflow
+    /// reject the entire slice. Input allocation order is irrelevant; exact
+    /// identities and names determine the sorted receipt order.
+    pub fn apply_slice(
+        &mut self,
+        end_hour: u64,
+        allocations: &[LineCredit<'_>],
+    ) -> Result<BookSliceReceipt, ProductionBookError> {
+        use ProductionBookError::*;
+        if end_hour <= self.hour {
+            return Err(NonMonotonicHour {
+                previous_hour: self.hour,
+                end_hour,
+            });
+        }
+        let mut credits = BTreeMap::new();
+        for &allocation in allocations {
+            if !self.lines.contains_key(allocation.line) {
+                return Err(UnknownLine {
+                    line: allocation.line.to_owned(),
+                });
+            }
+            if credits
+                .insert(allocation.line, allocation.credit_milli)
+                .is_some()
+            {
+                return Err(DuplicateAllocation {
+                    line: allocation.line.to_owned(),
+                });
+            }
+        }
+        let mut draft_states = Vec::with_capacity(self.lines.len());
+        let mut line_receipts = BTreeMap::new();
+        let mut additions = BTreeMap::<ProductionKey, u64>::new();
+        for (name, line) in &self.lines {
+            let credit_milli = credits
+                .get(name.as_str())
+                .copied()
+                .ok_or_else(|| MissingAllocation { line: name.clone() })?;
+            if !self.stock.contains_key(&line.key) {
+                return Err(MissingStock {
+                    key: line.key.clone(),
+                });
+            }
+            let (state, receipt) = CreditProgress::project_slice(
+                line.progress.unit_cost_milli,
+                line.progress.state,
+                CreditSlice {
+                    end_hour,
+                    credit_milli,
+                },
+            )
+            .map_err(|error| LineCreditFailed {
+                line: name.clone(),
+                error,
+            })?;
+            let added = additions.entry(line.key.clone()).or_default();
+            *added = added
+                .checked_add(receipt.completed_in_slice)
+                .ok_or_else(|| StockOverflow {
+                    key: line.key.clone(),
+                })?;
+            draft_states.push((name.clone(), state));
+            line_receipts.insert(name.clone(), receipt);
+        }
+        let mut stock_receipts = BTreeMap::new();
+        for (key, added) in additions {
+            let before = self.stock[&key];
+            let after = before
+                .checked_add(added)
+                .ok_or_else(|| StockOverflow { key: key.clone() })?;
+            stock_receipts.insert(
+                key,
+                CountReceipt {
+                    before,
+                    added,
+                    after,
+                },
+            );
+        }
+        // All operations after this validation point commit only already
+        // computed values to entries whose existence was verified above.
+        let start_hour = self.hour;
+        for (name, state) in draft_states {
+            self.lines
+                .get_mut(&name)
+                .expect("validated line")
+                .progress
+                .state = state;
+        }
+        for (key, receipt) in &stock_receipts {
+            *self.stock.get_mut(key).expect("validated count") = receipt.after;
+        }
+        self.hour = end_hour;
+        Ok(BookSliceReceipt {
+            start_hour,
+            end_hour,
+            lines: line_receipts,
+            stock: stock_receipts,
+        })
+    }
+}

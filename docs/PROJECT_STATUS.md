@@ -2,7 +2,7 @@
 
 Independent Rust compatibility research for data files from a locally installed, legitimate Hearts of Iron IV copy. This repository contains original Rust implementation, synthetic fixtures, and tests. It does not distribute original game binaries/assets, saved games, extracted/decompiled code, or local analysis artifacts.
 
-At the verified 2026-12-29 checkpoint: 393 release tests passed, comprising 319 ordinary and 74 optional tests. The optional tests require local original installation files; point `HOI4_DIR`, `HOI4_INSTALL`, and `HOI4_ROOT` at your own installation.
+At the verified 2026-12-29 checkpoint: 420 release tests passed, comprising 338 ordinary and 82 optional tests. The optional tests require local original installation files; point `HOI4_DIR`, `HOI4_INSTALL`, and `HOI4_ROOT` at your own installation.
 
 Implemented bounded capabilities:
 - State/map extraction, explicit history and country facts, strict diagnostic for the incomplete future-dated NOR block (safe 1936 prefix only).
@@ -21,3 +21,4 @@ The plan selects eight explicitly scheduled pulse occurrences. Known guards yiel
 Jomini 0.39.0 is enabled by default; `--no-default-features` retains the native loader. Jomini state extraction matched all 1,081 installed original state files with guarded fast path/fallback; performance results apply to parsing only, not the full game.
 
 Further bounded kernels now include transactional shared global flag writes, declared OOB division placements linked to caller-directed static movement, exact production credit/remainder calculation, shared explicit rail-capacity allocations, and a strict selected-source scripted-effect catalogue. No game formula, actual unit spawning, dynamic supply, automatic dispatch or complete scripted execution is inferred. The explicit GER observation plan in `examples/ger_1941_observed_pulses.txt` performs one primitive effect across three chosen occurrences; it is a synthetic-input projection of a stock rule, not a historical campaign replay.
+The next checkpoint integrates optional literal top-level country/state effect routing, bounded explicitly selected scripted-effect expansion with provenance (not automatic pulse dispatch), exact timed rail shipments with caller-owned capacities, a multi-line production credit book and a deterministic multi-unit movement schedule. All use caller-supplied facts, not original game rates or actual combat/AI simulation. Tested original tagged pulses with initial known facts and selected calendar: four no-op complete; unknown or unsupported others halt rather than inventing state.

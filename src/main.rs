@@ -1,6 +1,6 @@
 use hoi4_data_engine::{WorldMap, script::audit_original_scripts, topology::Topology};
 use std::{path::PathBuf, process::ExitCode, time::Instant};
-const PULSE_PLAN_USAGE: &str = "Usage: hoi4-data-engine <installation> --pulse-plan-calendar <plan.txt> <epoch YYYY.M.D> <gregorian|noleap>\nPlan lines: <declaration_index> <TAG> <first_hour> <interval_hours> <last_hour>. Optional caller observations BEFORE selections: global_flag NAME yes|no; country_flag TAG NAME yes|no; country_surrender TAG DECIMAL (0..1); country_variable TAG NAME DECIMAL (signed, abs<=999999.999). Decimal values use an integer part and at most 3 fractional digits; do not infer missing observations or override known history. Zero interval requires equal first/last (one shot); blank and # comment lines allowed. Explicit caller order for ties; no original dispatch inferred. Limits: 1 MiB plan, 4096 observations, 4096 selections, 1000000 occurrences; receipt batches <= 4096.";
+const PULSE_PLAN_USAGE: &str = "Usage: hoi4-data-engine <installation> --pulse-plan-calendar <plan.txt> <epoch YYYY.M.D> <gregorian|noleap>\nPlan lines: <declaration_index> <TAG> <first_hour> <interval_hours> <last_hour>. Optional first directive: routing literal (explicit top-level country/state wrappers; default local-only; nested/dynamic scopes unsupported). Optional caller observations BEFORE selections: global_flag NAME yes|no; country_flag TAG NAME yes|no; country_surrender TAG DECIMAL (0..1); country_variable TAG NAME DECIMAL (signed, abs<=999999.999). Decimal values use an integer part and at most 3 fractional digits; do not infer missing observations or override known history. Zero interval requires equal first/last (one shot); blank and # comment lines allowed. Explicit caller order for ties; no original dispatch inferred. Limits: 1 MiB plan, 4096 observations, 4096 selections, 1000000 occurrences; receipt batches <= 4096.";
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
     let Some(arg) = args.next() else {
@@ -1082,6 +1082,7 @@ struct PulseObservationRow {
 struct PulsePlanInput {
     rows: Vec<PulsePlanRow>,
     observations: Vec<PulseObservationRow>,
+    literal_routing: bool,
 }
 
 fn pulse_plan_tag(tag: &str) -> bool {
@@ -1239,6 +1240,7 @@ fn read_pulse_plan(
     let source = std::str::from_utf8(&bytes).map_err(|e| format!("invalid UTF-8 plan: {e}"))?;
     let mut rows = Vec::new();
     let mut observations: Vec<PulseObservationRow> = Vec::new();
+    let mut literal_routing = false;
     let mut seen = std::collections::BTreeMap::<(u8, String, String), usize>::new();
     let mut total = 0u64;
     for (index, raw) in source.trim_start_matches('\u{feff}').lines().enumerate() {
@@ -1249,6 +1251,21 @@ fn read_pulse_plan(
         }
         let fail = |message: &str| format!("plan line {line_number}: {message}");
         let fields: Vec<_> = line.split_whitespace().collect();
+        if fields.first() == Some(&"routing") {
+            if literal_routing {
+                return Err(fail("duplicate routing directive"));
+            }
+            if !observations.is_empty() || !rows.is_empty() {
+                return Err(fail(
+                    "routing directive must precede observations and selections",
+                ));
+            }
+            if fields.as_slice() != ["routing", "literal"] {
+                return Err(fail("expected routing literal"));
+            }
+            literal_routing = true;
+            continue;
+        }
         if let Some(value) = parse_pulse_observation(&fields) {
             if !rows.is_empty() {
                 return Err(fail("observation directives must precede selections"));
@@ -1346,7 +1363,11 @@ fn read_pulse_plan(
     if rows.is_empty() {
         return Err("plan contains no selections".into());
     }
-    Ok(PulsePlanInput { rows, observations })
+    Ok(PulsePlanInput {
+        rows,
+        observations,
+        literal_routing,
+    })
 }
 
 fn apply_pulse_observations(
@@ -1487,8 +1508,11 @@ fn run_pulse_plan_cli(root: &std::path::Path, flags: &[std::ffi::OsString]) -> R
         runtime::RuntimeWorld,
     };
     let (epoch, calendar) = parse_pulse_calendar(&flags[2], &flags[3])?;
-    let PulsePlanInput { rows, observations } =
-        read_pulse_plan(std::path::Path::new(&flags[1]), &calendar)?;
+    let PulsePlanInput {
+        rows,
+        observations,
+        literal_routing,
+    } = read_pulse_plan(std::path::Path::new(&flags[1]), &calendar)?;
     let catalog = load_pulse_catalog(root)?;
     // Validate each explicit selection before any execution, with line-specific diagnostics.
     for row in &rows {
@@ -1515,6 +1539,12 @@ fn run_pulse_plan_cli(root: &std::path::Path, flags: &[std::ffi::OsString]) -> R
         calendar,
     )
     .map_err(|e| format!("invalid pulse plan: {e:?}"))?;
+    if literal_routing {
+        runner = runner.with_literal_scope_blocks();
+        println!(
+            "Explicit caller routing: literal top-level country/state wrappers; dynamic/nested scopes are unsupported. No automatic game routing inferred."
+        );
+    }
     let mut stats = vec![PulsePlanStats::default(); rows.len()];
     loop {
         match runner.advance_budgeted(end, PULSE_PLAN_BATCH_SIZE) {
