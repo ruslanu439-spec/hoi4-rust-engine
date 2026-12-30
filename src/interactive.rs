@@ -985,7 +985,7 @@ use crate::{
         EventProjectionError, EventProjectionReceipt, EventRuntime, EventScope,
         ExplicitEventOccurrence, Issue, project_explicit_occurrence,
     },
-    events::SourceRef,
+    events::{EventKind, SourceRef},
     focus_rules::FocusProgress,
     scheduler::{RandomDraws, TimingError},
 };
@@ -1046,6 +1046,8 @@ impl InteractiveEventSelection {
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InteractiveEventError {
+    InvalidQuery,
+    InvalidLimit,
     LiteralRecipientMismatch { declared: String, selected: String },
     NoSelectedCountry,
     InvalidSource,
@@ -1077,6 +1079,63 @@ struct EventReplayKey {
     scheduled_at: GameHour,
 }
 const MAX_PROJECTED_EVENTS: usize = 65_536;
+const MAX_EVENT_CANDIDATES: usize = 128;
+const MAX_EVENT_VALIDATIONS: usize = 512;
+// Match the actual file path + AST slot used by the replay identity, not
+// merely an index into the catalog's file vector. The same source can be
+// indexed twice by a caller-provided catalog; refuse either occurrence.
+fn actual_call_source<'a>(
+    catalog: &'a Catalog,
+    source: &'a SourceRef,
+) -> Option<(&'a Path, &'a [usize])> {
+    Some((
+        catalog.files.get(source.file)?.path.as_path(),
+        source.entry_path.as_slice(),
+    ))
+}
+/// Lightweight exact indexed candidate summary, not an execution witness.
+/// Use `inspect_event_call` to obtain the immutable native selection before
+/// any confirmed projection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventCandidate {
+    pub country: String,
+    pub call_index: usize,
+    pub event_id: String,
+    pub call_path: PathBuf,
+    pub call_source: SourceRef,
+    pub event_path: PathBuf,
+    pub event_source: SourceRef,
+    pub scheduled_at: GameHour,
+    pub due: GameHour,
+    pub due_label: ClockLabel,
+    pub option_count: usize,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventCandidatePage {
+    pub candidates: Vec<EventCandidate>,
+    /// Number of matching indexed country calls checked (including refusals).
+    pub examined: usize,
+    /// More matching indexed calls exist beyond the result/validation bound.
+    /// False does not mean every call was eligible or executable.
+    pub truncated: bool,
+}
+impl From<InteractiveEventSelection> for EventCandidate {
+    fn from(selection: InteractiveEventSelection) -> Self {
+        Self {
+            country: selection.country,
+            call_index: selection.call_index,
+            event_id: selection.event_id,
+            call_path: selection.call_path,
+            call_source: selection.call_source,
+            event_path: selection.event_path,
+            event_source: selection.event_source,
+            scheduled_at: selection.scheduled_at,
+            due: selection.due,
+            due_label: selection.due_label,
+            option_count: selection.option_count,
+        }
+    }
+}
 /// Resolve only a directly enclosing, known country scope through a small
 /// whitelist of effect containers that do not change scope. Anything else
 /// (ROOT/FROM, iterator, unknown block, ambiguous routing) stops inspection;
@@ -1129,6 +1188,31 @@ impl OriginalMapSession {
         if scheduled_at > self.clock {
             return Err(FutureInvocation);
         }
+        let call = catalog.event_calls.get(call_index).ok_or(InvalidSource)?;
+        let actual_source = actual_call_source(catalog, &call.source).ok_or(InvalidSource)?;
+        if catalog
+            .event_calls
+            .iter()
+            .filter(|c| actual_call_source(catalog, &c.source) == Some(actual_source))
+            .take(2)
+            .count()
+            != 1
+        {
+            return Err(InvalidSource);
+        }
+        self.inspect_event_call_unique(catalog, country, call_index, scheduled_at, draws)
+    }
+    // Only public inspection and bounded list may call this, after proving
+    // source uniqueness against the same immutable catalog.
+    fn inspect_event_call_unique(
+        &self,
+        catalog: &Catalog,
+        country: &str,
+        call_index: usize,
+        scheduled_at: GameHour,
+        draws: Option<RandomDraws>,
+    ) -> Result<InteractiveEventSelection, InteractiveEventError> {
+        use InteractiveEventError::*;
         let scope = EventScope::Country(country.into());
         let runtime = EventRuntime::new(catalog);
         let info = match draws {
@@ -1146,16 +1230,7 @@ impl OriginalMapSession {
                 selected: country.into(),
             });
         }
-        // Require unique indexed source, not a forged duplicate catalog row.
-        if catalog
-            .event_calls
-            .iter()
-            .filter(|c| c.source == call.source)
-            .count()
-            != 1
-        {
-            return Err(InvalidSource);
-        }
+
         let [definition] = catalog
             .events
             .get(&info.event_id)
@@ -1199,6 +1274,75 @@ impl OriginalMapSession {
             call_witness,
             event_witness,
         })
+    }
+    /// Case-sensitive nonempty ID prefix search, in stable indexed call order.
+    /// Only deterministic timing, known selected country and exact native
+    /// inspection are represented. Random-required, ambiguous, malformed or
+    /// mismatched calls are skipped; caller/event eligibility is not inferred.
+    /// No source witness is retained in summaries, no queue or clock mutation.
+    pub fn list_event_candidates(
+        &self,
+        catalog: &Catalog,
+        query: &str,
+        scheduled_at: GameHour,
+        limit: usize,
+    ) -> Result<EventCandidatePage, InteractiveEventError> {
+        use InteractiveEventError::*;
+        let country = self
+            .selected_focus_country()
+            .map_err(|_| NoSelectedCountry)?;
+        if !literal_focus_id(query) {
+            return Err(InvalidQuery);
+        }
+        if !(1..=MAX_EVENT_CANDIDATES).contains(&limit) {
+            return Err(InvalidLimit);
+        }
+        if scheduled_at > self.clock {
+            return Err(FutureInvocation);
+        }
+        // Count all indexed source identities once, including rows with a
+        // different target. A duplicate in a mutable catalog cannot bypass
+        // exact source validation via search filtering.
+        let mut source_counts = BTreeMap::<(&Path, &[usize]), u8>::new();
+        for call in &catalog.event_calls {
+            let Some(source) = actual_call_source(catalog, &call.source) else {
+                continue;
+            };
+            let count = source_counts.entry(source).or_default();
+            *count = (*count + 1).min(2);
+        }
+        let mut page = EventCandidatePage {
+            candidates: Vec::with_capacity(limit),
+            examined: 0,
+            truncated: false,
+        };
+        for (index, call) in catalog.event_calls.iter().enumerate() {
+            if call.kind != EventKind::Country
+                || !call
+                    .target
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with(query))
+            {
+                continue;
+            }
+            if page.candidates.len() == limit || page.examined == MAX_EVENT_VALIDATIONS {
+                page.truncated = true;
+                break;
+            }
+            page.examined += 1;
+            let Some(source) = actual_call_source(catalog, &call.source) else {
+                continue;
+            };
+            if source_counts.get(&source) != Some(&1) {
+                continue;
+            }
+            if let Ok(selection) =
+                self.inspect_event_call_unique(catalog, country, index, scheduled_at, None)
+            {
+                page.candidates.push(selection.into());
+            }
+        }
+        Ok(page)
     }
     /// Explicit confirmed original invocation and selected option at precisely
     /// the due clock. Only the represented native event effects are staged;

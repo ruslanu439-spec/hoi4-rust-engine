@@ -21,6 +21,7 @@ pub struct DemoFixture {
     pub countries: CountryDataset,
     pub units: UnitsDataset,
     pub focus_catalog: Catalog,
+    pub production_catalog: crate::production::Catalog,
 }
 
 /// Build the same native session from wholly synthetic data. Route durations
@@ -182,11 +183,25 @@ pub fn build_demo() -> Result<DemoFixture, String> {
     ) {
         return Err("cannot parse authored demo focus".into());
     }
+    // Authored literal event call, not a scheduled or automatically triggered event.
+    if !focus_catalog.add_text(
+        "demo/events.txt".into(),
+        FileKind::Events,
+        "add_namespace=demo country_event={id=demo.1 is_triggered_only=yes option={name=demo.1.a AAA={country_event={id=demo.2 hours=2}}}} country_event={id=demo.2 is_triggered_only=yes option={name=demo.2.a add_political_power=5}}",
+    ) {
+        return Err("cannot parse authored demo event".into());
+    }
+    let production_catalog = crate::production::Catalog::from_text(
+        crate::production::Kind::Equipment,
+        "demo/equipment.txt",
+        "equipments={demo_equipment={is_archetype=yes} demo_equipment_1={archetype=demo_equipment build_cost_ic=0.5}}",
+    );
     focus_catalog.finish();
     Ok(DemoFixture {
         session,
         countries,
         units,
         focus_catalog,
+        production_catalog,
     })
 }

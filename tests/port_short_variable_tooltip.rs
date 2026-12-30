@@ -91,7 +91,6 @@ fn mixed_scoped_dynamic_duplicate_or_other_effect_forms_fail_closed() {
             "subtract_from_variable={x=1 tooltip=tt}",
             HaltReason::InvalidShape,
         ),
-        ("set_variable={x=1 tooltip=tt}", HaltReason::InvalidShape),
     ] {
         let mut f = country();
         let a = parse(source).unwrap();

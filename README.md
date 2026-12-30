@@ -21,7 +21,7 @@ The first build may download the pinned Cargo dependencies. Subsequent builds ca
 cargo run --release --locked --example interactive_map -- --demo 8766
 ```
 
-Open http://127.0.0.1:8766/. Choose AAA, select province 1 and 3, plan a two-hour-per-edge route and advance four hours. The synthetic OOB declarations and focus also use the native APIs. Stop with Ctrl+C. This is a demonstration of the implementation, not HOI4 gameplay. The first public alpha tag predates the interactive map; use current main to try it.
+Open http://127.0.0.1:8766/. Choose AAA, select province 1 and 3, plan a two-hour-per-edge route and advance four hours. The synthetic OOB declarations, focus, explicitly selected event and independent production scenario also use the native APIs. On the original-install map, event search returns bounded exact source candidates; explicit confirmation, selected recipient and exact due hour are required. The separate production panel uses a verified raw declared catalog cost and caller-supplied stock, budget and credit slices; it does not calculate real factory output or synchronize map time. Stop with Ctrl+C. This is a demonstration of the implementation, not HOI4 gameplay. The first public alpha tag predates the interactive map; use current main to try it.
 
 
 ## Try with your installed HOI4 data

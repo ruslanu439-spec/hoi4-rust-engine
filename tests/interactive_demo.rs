@@ -73,3 +73,89 @@ fn synthetic_focus_is_explicit_and_never_automatic() {
     );
     assert_eq!(s.status().clock, GameHour(0));
 }
+
+#[test]
+fn authored_production_and_event_are_independent_explicit_scenarios() {
+    use hoi4_data_engine::interactive_economy::InteractiveProductionScenario;
+    use hoi4_data_engine::production::ProgressCostBasis;
+    let mut d = build_demo().unwrap();
+    let s = &mut d.session;
+    let mut production = InteractiveProductionScenario::start(
+        s.world(),
+        &d.production_catalog,
+        "AAA",
+        "demo_equipment_1",
+        10,
+        0,
+        1250,
+        true,
+    )
+    .unwrap();
+    assert!(
+        matches!(production.status().cost_basis, ProgressCostBasis::CatalogRawEquipment { ref raw_literal, ref source_path, .. } if raw_literal == "0.5" && source_path == "demo/equipment.txt")
+    );
+    assert_eq!(production.status().unit_cost_milli, 500);
+    production.advance(11, 750, true).unwrap();
+    s.select_country("BBB").unwrap();
+    let call = d
+        .focus_catalog
+        .event_calls
+        .iter()
+        .position(|c| c.target.as_deref() == Some("demo.2"))
+        .unwrap();
+    assert!(
+        s.inspect_event_call(&d.focus_catalog, call, GameHour(0), None)
+            .is_err()
+    );
+    s.select_country("AAA").unwrap();
+    let focus = s
+        .inspect_focus(&d.focus_catalog, "AAA_demo")
+        .unwrap()
+        .candidate
+        .selection;
+    s.observe_focus_inputs(&d.focus_catalog, &focus, &[], Some(50.), None, Truth::True)
+        .unwrap();
+    let selection = s
+        .inspect_event_call(&d.focus_catalog, call, GameHour(0), None)
+        .unwrap();
+    assert_eq!(selection.due(), GameHour(2));
+    assert!(
+        s.project_confirmed_event(&d.focus_catalog, &selection, Some(0), Truth::True)
+            .is_err()
+    );
+    s.advance_hours(2, 8).unwrap();
+    assert_eq!(production.status().hour, 11);
+    assert_eq!(s.inspect_country("AAA").unwrap().political_power, Some(50.));
+    let report = s
+        .project_confirmed_event(&d.focus_catalog, &selection, Some(0), Truth::True)
+        .unwrap();
+    assert_eq!(
+        (report.event_id.as_str(), report.applied, report.due),
+        ("demo.2", 1, GameHour(2))
+    );
+    assert_eq!(s.inspect_country("AAA").unwrap().political_power, Some(55.));
+    assert_eq!(s.inspect_country("BBB").unwrap().political_power, None);
+    assert!(
+        s.project_confirmed_event(&d.focus_catalog, &selection, Some(0), Truth::True)
+            .is_err()
+    );
+    s.select_country("BBB").unwrap();
+    production.advance(12, 500, true).unwrap();
+    let p = production.status();
+    assert_eq!(
+        (
+            p.country.as_str(),
+            p.stock,
+            p.completed,
+            p.residual_milli,
+            p.remaining_budget_milli,
+            p.hour
+        ),
+        ("AAA", 2, 2, 250, 0, 12)
+    );
+    assert_eq!(s.status().clock, GameHour(2));
+    assert_eq!(
+        s.world().countries["AAA"].equipment_stock_bucket("demo_equipment_1", "AAA"),
+        None
+    );
+}

@@ -30,6 +30,8 @@ struct Data {
     countries: CountryDataset,
     units: UnitsDataset,
     focus_catalog: Catalog,
+    production_catalog: hoi4_data_engine::production::Catalog,
+    production: Option<hoi4_data_engine::interactive_economy::InteractiveProductionScenario>,
 }
 const PAGE: &str = r#"<!doctype html>
 <html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>HOI4 · Rust map lab</title>
@@ -42,12 +44,14 @@ const PAGE: &str = r#"<!doctype html>
 <div class="card"><h2>Экономические факты</h2><dl id="economyFacts"><dt>Выберите страну</dt></dl><p>Только известные наблюдения; неизвестное не равно нулю.</p></div>
 <div class="card"><h2>Исходное размещение (OOB)</h2><select id="oobKey"><option value="">Выберите явный источник</option></select><div class="row"><button id="oobLoad">Показать</button><button id="oobPrev">‹</button><button id="oobNext">›</button><button id="oobHide">Скрыть</button></div><div id="oobInfo" class="source"></div><ol id="oobRows"></ol><p>Квадраты — проверенные исходные декларации размещения, не активные армии и не текущие позиции.</p></div>
 <div class="card"><h2>Национальный фокус</h2><div class="row"><input id="focusQuery" type="text" maxlength="128" placeholder="Часть точного ID"><button id="focusSearch">Найти</button></div><select id="focusCandidates"><option value="">Выберите точный ID</option></select><div id="focusSource" class="source"></div><dl id="focusChecks"></dl><div id="focusFacts"></div><div class="row"><label>Полит. очки <input id="focusPP" type="number" min="-500" max="2000" step="0.001"></label><button id="observePP">Записать факт</button></div><div class="row"><label>Всего ячеек <input id="focusSlots" type="number" min="0" max="4294967295"></label><button id="observeSlots">Записать факт</button></div><label><input type="checkbox" id="focusConfirm"> Явно подтверждаю нормальное завершение: выбор дерева и времени сделан мной.</label><div class="row"><button id="focusComplete" disabled>Применить завершение</button></div><div id="focusReceipt" class="source"></div><p>Не запуск фокуса: длительность, стоимость и выбор дерева не моделируются. Неизвестная проверка блокирует применение. Ввод фактов — мои наблюдения, а не данные игры.</p></div>
+<div class="card"><h2>Выбранное событие</h2><label>Префикс точного ID<input id="eventQuery" type="text" maxlength="128" placeholder="Например, demo"></label><div class="row"><label>Час вызова <input id="eventScheduled" type="number" min="0" max="1000000000"></label><button id="eventSearch">Найти</button></div><select id="eventCandidates"><option value="">Выберите точный вызов</option></select><dl id="eventDetails"></dl><div class="row"><label>Вариант <select id="eventOption"><option value="">Выберите</option></select></label></div><label><input id="eventConfirm" type="checkbox"> Явно подтверждаю вызов и этот вариант на указанном часу.</label><div class="row"><button id="eventProject" disabled>Применить событие</button></div><div id="eventReceipt" class="source"></div><p>Только точные детерминированные вызовы. Нужен текущий час карты, равный ожидаемому часу. Нет автоматического запуска, случайных задержек и выбора варианта; неизвестные проверки блокируют.</p></div>
+<div class="card"><h2>Отдельный сценарий производства</h2><label>Точный ID оборудования<input id="prodEquip" type="text" maxlength="128" placeholder="ID варианта"></label><div class="row"><label>Нач. час <input id="prodStart" type="number" min="0" max="1000000000"></label><label>Запас <input id="prodStock" type="number" min="0" max="1000000000"></label></div><div class="row"><label>Бюджет (тыс. долей) <input id="prodBudget" type="number" min="0" max="1000000000"></label><button id="prodBegin">Подтвердить начало</button></div><dl id="prodStatus"></dl><div class="row"><label>Конечный час <input id="prodEnd" type="number" min="0" max="1000000000"></label><label>Кредит <input id="prodCredit" type="number" min="0" max="1000000000"></label></div><div class="row"><button id="prodAdvance">Подтвердить кредит</button><button id="prodReset">Подтвердить сброс</button></div><div id="prodReceipt" class="source"></div><p>Сырой объявленный IC cost, не игровая эффективная стоимость. Ввод бюджета, кредита и часов явный, без автогенерации. Запас сценария независим от состояния страны и часов карты.</p></div>
 <div class="card"><h2>Провинция</h2><dl id="province"><dt>Кликните на карту</dt></dl><div class="row"><button id="start">Старт здесь</button><button id="end">Финиш здесь</button></div></div>
 <div class="card"><h2>Статический маршрут</h2><div id="endpoints">Старт: — · Финиш: —</div><div class="row"><label>Часов на ребро <input id="hours" type="number" min="1" max="720" value="6"></label></div><div class="row"><button id="route">Построить</button><button id="clear">Очистить</button></div><dl id="routeFacts"></dl><p>Линия — связи растровых провинций без явно объявленных непроходимых пар, маркер — последний достигнутый узел. Не движение армии, не проверка границ, войны или проходимости.</p></div>
 <div class="card"><h2>Явное время</h2><div class="row"><button id="h1">+1 час</button><button id="h24">+24 часа</button></div><p>Только часы и прибытия выбранного маршрута. ИИ, экономика и боевые действия здесь не запускаются.</p><div id="msg" class="error" role="status"></div></div></aside></main>
 <script>
 'use strict';
-const $=id=>document.getElementById(id);let selected=null,from=null,to=null,zoom=1,route=null,busy=false,currentTag=null,oobPage=null,focusDetails=null;
+const $=id=>document.getElementById(id);let selected=null,from=null,to=null,zoom=1,route=null,busy=false,currentTag=null,oobPage=null,focusDetails=null,eventSelected=null;
 function fields(el,items){el.replaceChildren();for(const [key,val] of items){const d=document.createElement('dt'),v=document.createElement('dd');d.textContent=key;v.textContent=val??'Неизвестно';el.append(d,v)}}
 async function api(path,data){const opts=data===undefined?{}:{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams(data).toString()};const r=await fetch(path,opts),j=await r.json();if(!r.ok)throw Error(j.error||'Ошибка сервера');return j}
 function draw(){const c=$('overlay'),m=$('map');if(!m.naturalWidth)return;c.width=m.naturalWidth;c.height=m.naturalHeight;const g=c.getContext('2d');const mark=(point,color,size)=>{if(!point)return;g.fillStyle=color;g.strokeStyle='#10171b';g.lineWidth=6;g.beginPath();g.arc(point[0],point[1],size,0,Math.PI*2);g.fill();g.stroke()};if(oobPage){g.strokeStyle='#65dfde';g.lineWidth=5;for(const r of oobPage.rows){if(r.point){g.strokeRect(r.point[0]-10,r.point[1]-10,20,20)}}}if(route){g.lineWidth=7;g.strokeStyle='#f5cf7a';g.beginPath();let prev=false;for(const p of route.points){if(!p){prev=false;continue}if(prev)g.lineTo(...p);else g.moveTo(...p);prev=true}g.stroke();mark(route.points[route.provinces.indexOf(route.last_arrived)],'#ffffff',17)}mark(from?.center,'#8ee49e',12);mark(to?.center,'#f79a8c',12);mark(selected?.center,'#78cdf6',9)}
@@ -67,7 +71,7 @@ function clearFocus(){focusDetails=null;$('focusConfirm').checked=false;$('focus
 async function resetCountry(){
     oobPage=null;draw();$('oobInfo').textContent='';$('oobRows').replaceChildren();emptySelect($('oobKey'),'Выберите явный источник');
     clearFocus();emptySelect($('focusCandidates'),'Выберите точный ID');$('focusQuery').value=tag();$('focusReceipt').textContent='';
-    await refreshEconomy();const keys=(await api('/api/oob-keys?'+qs({tag:tag()}))).keys;
+    clearEvent();emptySelect($("eventCandidates"),"Выберите точный вызов");$("eventQuery").value="";$("eventScheduled").value="";await refreshEconomy();const keys=(await api('/api/oob-keys?'+qs({tag:tag()}))).keys;
     for(const k of keys){const o=document.createElement('option');o.value=k.key;o.dataset.command=k.command;o.textContent=k.command+' → '+k.key;$('oobKey').append(o)}
     if(!keys.length)$('oobInfo').textContent='Нет однозначного исходного OOB. Не считаем это нулём дивизий.';
 }
@@ -93,11 +97,22 @@ $('focusCandidates').onchange=()=>action(async()=>{if(!$('focusCandidates').valu
 for(const [button,input,kind] of [['observePP','focusPP','power'],['observeSlots','focusSlots','slots']])$(button).onclick=()=>action(async()=>{const value=$(input).value;if(!value)throw Error('Введите явное наблюдаемое значение');if(!window.confirm('Подтвердить наблюдаемое значение '+value+'?'))return;showFocus(await api('/api/focus-observe',{tag:tag(),id:getFocusId(),kind,fact:kind,value,confirmed:'yes'}));await refreshEconomy()});
 $('focusConfirm').onchange=()=>{$('focusComplete').disabled=!focusDetails||!$('focusConfirm').checked};
 $('focusComplete').onclick=()=>action(async()=>{if(!$('focusConfirm').checked)throw Error('Требуется явное подтверждение');const r=await api('/api/focus-complete',{tag:tag(),id:getFocusId(),confirmed:'yes'});showFocus(r.details);$('focusReceipt').textContent=r.id+' · применено эффектов '+r.applied+' · ветвей '+r.branches+' · время не изменено';await refreshEconomy()});
+function clearEvent(){eventSelected=null;$('eventDetails').replaceChildren();emptySelect($('eventOption'),'Выберите вариант');$('eventConfirm').checked=false;$('eventProject').disabled=true;$('eventReceipt').textContent=''}
+$('eventSearch').onclick=()=>action(async()=>{const query=$('eventQuery').value.trim(),scheduled=$('eventScheduled').value;if(!query||!scheduled)throw Error('Введите префикс ID и явный час вызова');const d=await api('/api/event-list?'+qs({tag:tag(),query,scheduled,limit:64}));clearEvent();emptySelect($('eventCandidates'),'Выберите точный вызов');for(const c of d.candidates){const o=document.createElement('option');o.value=c.index;o.dataset.scheduled=c.scheduled;o.textContent='#'+c.index+' '+c.id+' → h'+c.due;$('eventCandidates').append(o)}$('eventReceipt').textContent=d.candidates.length+' кандидатов, проверено '+d.examined+(d.truncated?' (ограниченная выдача)':'')});
+$('eventCandidates').onchange=()=>action(async()=>{clearEvent();const o=$('eventCandidates').selectedOptions[0];if(!o?.value)return;const d=await api('/api/event?'+qs({tag:tag(),index:o.value,scheduled:o.dataset.scheduled}));eventSelected=d;fields($('eventDetails'),[['ID',d.id],['Вызов',d.call_path+' ['+d.call_entry.join('.')+']'],['Определение',d.event_path+' ['+d.event_entry.join('.')+']'],['Час вызова',d.scheduled],['Час исполнения',d.due_label+' · h'+d.due],['Число вариантов',d.options]]);if(d.options>128)throw Error('Слишком много вариантов');const choices=d.options?Array.from({length:d.options},(_,i)=>[String(i),'Вариант #'+i]):[['none','Без варианта']];for(const [v,t] of choices){const op=document.createElement('option');op.value=v;op.textContent=t;$('eventOption').append(op)}});
+function enableEvent(){$('eventProject').disabled=!eventSelected||!$('eventOption').value||!$('eventConfirm').checked}
+$('eventConfirm').onchange=enableEvent;$('eventOption').onchange=enableEvent;
+$('eventProject').onclick=()=>action(async()=>{if(!eventSelected||!$('eventConfirm').checked||!$('eventOption').value)throw Error('Явное подтверждение и вариант обязательны');const r=await api('/api/event-project',{tag:tag(),index:eventSelected.index,scheduled:eventSelected.scheduled,option:$('eventOption').value,confirmed:'yes'});$('eventReceipt').textContent=r.id+' · применено '+r.applied+' эффектов, '+r.branches+' ветвей, h'+r.due;$('eventConfirm').checked=false;enableEvent();await refreshEconomy()});
+function showProduction(d){const s=d.scenario;fields($('prodStatus'),s?[['Страна (закреплена)',s.country],['Вариант',s.equipment],['Архетип',s.archetype],['Источник',s.source],['Сырая стоимость',s.raw_cost],['Стоимость в тысячных',s.unit_cost_milli],['Час сценария',s.hour],['Запас сценария',s.stock],['Произведено',s.completed],['Остаток кредита',s.residual_milli],['Бюджет ост.',s.remaining_budget_milli]]:[['Сценарий','Не создан']]);$('prodBegin').disabled=!!s;$('prodAdvance').disabled=!s;$('prodReset').disabled=!s}
+async function refreshProduction(){showProduction(await api('/api/production'))}
+$('prodBegin').onclick=()=>action(async()=>{const equipment=$('prodEquip').value.trim(),start=$('prodStart').value,stock=$('prodStock').value,budget_milli=$('prodBudget').value;if(!equipment||!start||!stock||!budget_milli)throw Error('Все исходные наблюдения обязательны');const country=tag();if(!window.confirm('Создать независимый сценарий '+country+' / '+equipment+' с указанными наблюдениями?'))return;showProduction(await api('/api/production-start',{tag:country,equipment,start,stock,budget_milli,confirmed:'yes'}))});
+$('prodAdvance').onclick=()=>action(async()=>{const end=$('prodEnd').value,credit_milli=$('prodCredit').value;if(!end||!credit_milli)throw Error('Введите конечный час и явный кредит');if(!window.confirm('Применить явно указанный кредит к закреплённому сценарию?'))return;const r=await api('/api/production-advance',{end,credit_milli,confirmed:'yes'});showProduction(r.status);$('prodReceipt').textContent='Кредит '+r.receipt.credit_milli+' · произведено '+r.receipt.completed+' · запас '+r.receipt.stock_before+' → '+r.receipt.stock_after});
+$('prodReset').onclick=()=>action(async()=>{if(!window.confirm('Явно удалить только независимый сценарий производства?'))return;showProduction(await api('/api/production-reset',{confirmed:'yes'}));$('prodReceipt').textContent='Сценарий сброшен; карта не изменена'});
 $('start').onclick=()=>{if(selected){from=selected;endpoints()}};$('end').onclick=()=>{if(selected){to=selected;endpoints()}};
 $('route').onclick=()=>action(async()=>{if(!from||!to)throw Error('Выберите старт и финиш');show(await api('/api/route',{from:from.id,to:to.id,hours:$('hours').value}))});
 $('clear').onclick=()=>action(async()=>{show(await api('/api/clear',{}));from=null;to=null;endpoints()});
 for(const [id,h] of [['h1',1],['h24',24]])$(id).onclick=()=>action(async()=>show(await api('/api/advance',{hours:h})));
-action(async()=>{for(const tag of (await api('/api/countries')).tags){const o=document.createElement('option');o.value=tag;o.textContent=tag;$('country').append(o)}show(await api('/api/status'));});
+action(async()=>{for(const tag of (await api('/api/countries')).tags){const o=document.createElement('option');o.value=tag;o.textContent=tag;$('country').append(o)}show(await api('/api/status'));await refreshProduction();});
 </script></body></html>"#;
 
 /// Same local frontend, but clearly separate authored synthetic fixture from original data.
@@ -129,6 +144,11 @@ pub fn page_html(demo: bool) -> String {
             "Синтетическое размещение (OOB)",
         )
         .replace("Национальный фокус", "Синтетический фокус")
+        .replace("Выбранное событие", "Синтетическое событие")
+        .replace(
+            "Отдельный сценарий производства",
+            "Синтетическое производство",
+        )
         .replace(
             "исходные декларации размещения",
             "авторские синтетические декларации размещения",
@@ -266,7 +286,10 @@ pub fn parse_request<'a>(raw: &'a [u8], host: &str) -> Result<Request<'a>, Strin
             | "/api/focus-list"
             | "/api/focus"
             | "/api/economy"
+            | "/api/event-list"
+            | "/api/event"
     );
+    let get = get || path == "/api/production";
     let post = matches!(
         path,
         "/api/country"
@@ -275,6 +298,10 @@ pub fn parse_request<'a>(raw: &'a [u8], host: &str) -> Result<Request<'a>, Strin
             | "/api/advance"
             | "/api/focus-observe"
             | "/api/focus-complete"
+            | "/api/event-project"
+            | "/api/production-start"
+            | "/api/production-advance"
+            | "/api/production-reset"
     );
     if !((method == "GET" && get) || (method == "POST" && post))
         || (!matches!(
@@ -285,6 +312,8 @@ pub fn parse_request<'a>(raw: &'a [u8], host: &str) -> Result<Request<'a>, Strin
                 | "/api/focus-list"
                 | "/api/focus"
                 | "/api/economy"
+                | "/api/event-list"
+                | "/api/event"
         ) && uri.contains('?'))
     {
         return Err("unknown route or method".into());
@@ -551,9 +580,98 @@ fn focus_details(d: &FocusDetails) -> String {
         opt_num(d.research_slots)
     )
 }
+pub fn scenario_number(s: &str) -> Result<u64, String> {
+    let n = decimal::<u64>(s)?;
+    if n > 1_000_000_000 {
+        return Err("scenario number exceeds 1e9".into());
+    }
+    Ok(n)
+}
+pub fn event_option(s: &str) -> Result<Option<usize>, String> {
+    if s == "none" {
+        return Ok(None);
+    }
+    Ok(Some(scenario_number(s)? as usize))
+}
+fn event_info(
+    country: &str,
+    index: usize,
+    id: &str,
+    call_path: &std::path::Path,
+    call_entry: &[usize],
+    event_path: &std::path::Path,
+    event_entry: &[usize],
+    scheduled: u64,
+    due: u64,
+    label: hoi4_data_engine::scheduler::ClockLabel,
+    options: usize,
+) -> String {
+    format!(
+        r#"{{"country":{},"index":{},"id":{},"call_path":{},"call_entry":{:?},"event_path":{},"event_entry":{:?},"scheduled":{},"due":{},"due_label":{},"options":{}}}"#,
+        json_string(country),
+        index,
+        json_string(id),
+        json_string(&call_path.to_string_lossy()),
+        call_entry,
+        json_string(&event_path.to_string_lossy()),
+        event_entry,
+        scheduled,
+        due,
+        json_string(&format!(
+            "{}.{:02}.{:02} {:02}:00",
+            label.date.year, label.date.month, label.date.day, label.hour
+        )),
+        options
+    )
+}
+fn event_selection(s: &hoi4_data_engine::interactive::InteractiveEventSelection) -> String {
+    event_info(
+        s.country(),
+        s.call_index(),
+        s.event_id(),
+        s.call_path(),
+        &s.call_source().entry_path,
+        s.event_path(),
+        &s.event_source().entry_path,
+        s.scheduled_at().0,
+        s.due().0,
+        s.due_label(),
+        s.option_count(),
+    )
+}
+fn production_status(data: &Data) -> String {
+    let Some(s) = data.production.as_ref().map(|p| p.status()) else {
+        return r#"{"scenario":null}"#.into();
+    };
+    let (path, raw) = match &s.cost_basis {
+        hoi4_data_engine::production::ProgressCostBasis::CatalogRawEquipment {
+            source_path,
+            raw_literal,
+            ..
+        } => (json_string(source_path), json_string(raw_literal)),
+        _ => ("null".into(), "null".into()),
+    };
+    format!(
+        r#"{{"scenario":{{"country":{},"equipment":{},"archetype":{},"source":{},"raw_cost":{},"unit_cost_milli":{},"start_hour":{},"hour":{},"initial_stock":{},"stock":{},"initial_budget_milli":{},"remaining_budget_milli":{},"completed":{},"residual_milli":{}}}}}"#,
+        json_string(&s.country),
+        json_string(&s.equipment),
+        json_string(&s.archetype),
+        path,
+        raw,
+        s.unit_cost_milli,
+        s.start_hour,
+        s.hour,
+        s.initial_stock,
+        s.stock,
+        s.initial_budget_milli,
+        s.remaining_budget_milli,
+        s.completed,
+        s.residual_milli
+    )
+}
 fn dispatch(
     session: &mut OriginalMapSession,
-    data: &Data,
+    data: &mut Data,
     req: Request<'_>,
 ) -> Result<String, String> {
     match req.path {
@@ -567,6 +685,152 @@ fn dispatch(
                 .join(",")
         )),
         "/api/status" => Ok(status(session)),
+        "/api/event-list" => {
+            let f = parse_fields(req.query, &["tag", "query", "scheduled", "limit"])?;
+            selected_tag(session, f["tag"])?;
+            let p = session
+                .list_event_candidates(
+                    &data.focus_catalog,
+                    f["query"],
+                    hoi4_data_engine::scheduler::GameHour(scenario_number(f["scheduled"])?),
+                    page_size(f["limit"])?,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            let rows = p
+                .candidates
+                .iter()
+                .map(|c| {
+                    event_info(
+                        &c.country,
+                        c.call_index,
+                        &c.event_id,
+                        &c.call_path,
+                        &c.call_source.entry_path,
+                        &c.event_path,
+                        &c.event_source.entry_path,
+                        c.scheduled_at.0,
+                        c.due.0,
+                        c.due_label,
+                        c.option_count,
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            Ok(format!(
+                r#"{{"candidates":[{}],"examined":{},"truncated":{}}}"#,
+                rows, p.examined, p.truncated
+            ))
+        }
+        "/api/event" => {
+            let f = parse_fields(req.query, &["tag", "index", "scheduled"])?;
+            selected_tag(session, f["tag"])?;
+            let e = session
+                .inspect_event_call(
+                    &data.focus_catalog,
+                    scenario_number(f["index"])? as usize,
+                    hoi4_data_engine::scheduler::GameHour(scenario_number(f["scheduled"])?),
+                    None,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            Ok(event_selection(&e))
+        }
+        "/api/event-project" => {
+            let f = parse_fields(
+                req.body,
+                &["tag", "index", "scheduled", "option", "confirmed"],
+            )?;
+            selected_tag(session, f["tag"])?;
+            let confirmation = confirmed(f["confirmed"])?;
+            let option = event_option(f["option"])?;
+            let e = session
+                .inspect_event_call(
+                    &data.focus_catalog,
+                    scenario_number(f["index"])? as usize,
+                    hoi4_data_engine::scheduler::GameHour(scenario_number(f["scheduled"])?),
+                    None,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            let receipt = session
+                .project_confirmed_event(&data.focus_catalog, &e, option, confirmation)
+                .map_err(|e| format!("{e:?}"))?;
+            Ok(format!(
+                r#"{{"id":{},"index":{},"due":{},"option":{},"applied":{},"branches":{}}}"#,
+                json_string(&receipt.event_id),
+                receipt.call_index,
+                receipt.due.0,
+                opt_num(receipt.option),
+                receipt.applied,
+                receipt.selected_branches
+            ))
+        }
+        "/api/production" => Ok(production_status(data)),
+        "/api/production-start" => {
+            let f = parse_fields(
+                req.body,
+                &[
+                    "tag",
+                    "equipment",
+                    "start",
+                    "stock",
+                    "budget_milli",
+                    "confirmed",
+                ],
+            )?;
+            selected_tag(session, f["tag"])?;
+            confirmed(f["confirmed"])?;
+            if data.production.is_some() {
+                return Err("existing scenario: explicitly reset before replacing".into());
+            }
+            data.production = Some(
+                hoi4_data_engine::interactive_economy::InteractiveProductionScenario::start(
+                    session.world(),
+                    &data.production_catalog,
+                    f["tag"],
+                    f["equipment"],
+                    scenario_number(f["start"])?,
+                    scenario_number(f["stock"])?,
+                    scenario_number(f["budget_milli"])?,
+                    true,
+                )
+                .map_err(|e| format!("{e:?}"))?,
+            );
+            Ok(production_status(data))
+        }
+        "/api/production-advance" => {
+            let f = parse_fields(req.body, &["end", "credit_milli", "confirmed"])?;
+            confirmed(f["confirmed"])?;
+            let scenario = data
+                .production
+                .as_mut()
+                .ok_or("no explicit production scenario")?;
+            let r = scenario
+                .advance(
+                    scenario_number(f["end"])?,
+                    scenario_number(f["credit_milli"])?,
+                    true,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            Ok(format!(
+                r#"{{"receipt":{{"start":{},"end":{},"credit_milli":{},"completed":{},"stock_before":{},"stock_after":{},"residual_milli":{},"remaining_budget_milli":{}}},"status":{}}}"#,
+                r.credit.start_hour,
+                r.credit.end_hour,
+                r.credit.credit_milli,
+                r.credit.completed_in_slice,
+                r.stock.before,
+                r.stock.after,
+                r.credit.residual_milli,
+                r.remaining_budget_milli,
+                production_status(data)
+            ))
+        }
+        "/api/production-reset" => {
+            let f = parse_fields(req.body, &["confirmed"])?;
+            confirmed(f["confirmed"])?;
+            if data.production.take().is_none() {
+                return Err("no explicit production scenario".into());
+            }
+            Ok(production_status(data))
+        }
         "/api/oob-keys" => {
             let f = parse_fields(req.query, &["tag"])?;
             let tag = f["tag"];
@@ -812,7 +1076,7 @@ fn serve(
     host: &str,
     session: &mut OriginalMapSession,
     bmp: &[u8],
-    data: &Data,
+    data: &mut Data,
     page: &[u8],
 ) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
@@ -869,12 +1133,14 @@ impl DemoHttpHarness {
                 countries: fixture.countries,
                 units: fixture.units,
                 focus_catalog: fixture.focus_catalog,
+                production_catalog: fixture.production_catalog,
+                production: None,
             },
         })
     }
     pub fn request(&mut self, raw: &str) -> Result<String, String> {
         let req = parse_request(raw.as_bytes(), "127.0.0.1:8766")?;
-        dispatch(&mut self.session, &self.data, req)
+        dispatch(&mut self.session, &mut self.data, req)
     }
 }
 fn main() -> Result<(), String> {
@@ -884,7 +1150,7 @@ fn main() -> Result<(), String> {
     let demo = launch.is_demo();
     let host = format!("127.0.0.1:{port}");
     let listener = TcpListener::bind(&host).map_err(|e| format!("cannot bind {host}: {e}"))?;
-    let (mut session, data) = match launch {
+    let (mut session, mut data) = match launch {
         Launch::Demo { .. } => {
             let fixture = hoi4_data_engine::interactive_demo::build_demo()?;
             (
@@ -893,6 +1159,8 @@ fn main() -> Result<(), String> {
                     countries: fixture.countries,
                     units: fixture.units,
                     focus_catalog: fixture.focus_catalog,
+                    production_catalog: fixture.production_catalog,
+                    production: None,
                 },
             )
         }
@@ -905,6 +1173,8 @@ fn main() -> Result<(), String> {
                 countries: CountryDataset::load(&root, date)?,
                 units: UnitsDataset::load_with_workers(&root, 6)?,
                 focus_catalog: Catalog::load(&root)?,
+                production_catalog: hoi4_data_engine::production::Catalog::load(&root)?,
+                production: None,
             };
             (session, data)
         }
@@ -920,7 +1190,7 @@ fn main() -> Result<(), String> {
                     &host,
                     &mut session,
                     &bmp,
-                    &data,
+                    &mut data,
                     page.as_bytes(),
                 ) {
                     eprintln!("Local request closed: {e}")

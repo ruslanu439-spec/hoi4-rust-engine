@@ -143,6 +143,9 @@ pub struct CountryFacts {
     pub flag_ages: BTreeMap<String, CountryFlagAgeObservation>,
     pub ideas: BTreeMap<String, bool>,
     pub technologies: BTreeMap<String, bool>,
+    /// Explicit observed current character membership of this country.
+    /// No inference from history recruitment tokens or leader status.
+    pub characters: BTreeMap<String, bool>,
     /// Explicit literal-character membership for the ruling-leader query.
     /// Missing observations are unknown; do not infer from government.
     pub ruling_leaders_by_character: BTreeMap<String, bool>,
@@ -967,6 +970,9 @@ fn eval_entry(
         }
         "has_country_flag" if facts.scope == Scope::Country => {
             membership(&facts.country.flags, arg)
+        }
+        "has_character" if facts.scope == Scope::Country && literal_observed_identifier(arg) => {
+            membership(&facts.country.characters, arg)
         }
         "has_idea" if facts.scope == Scope::Country => membership(&facts.country.ideas, arg),
         "has_tech" if facts.scope == Scope::Country => membership(&facts.country.technologies, arg),
