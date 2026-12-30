@@ -7,7 +7,7 @@ use hoi4_data_engine::{
         CountryInspection, FocusCandidate, FocusDetails, FocusFactInput, OriginalMapSession,
         ProvinceInspection, RouteStatus,
     },
-    interactive_units::project_static_oob_markers,
+    interactive_units::{project_static_oob_markers, select_static_oob_marker},
     navigation::PathLayer,
     scheduler::{CivilCalendar, DateLabel, LeapPolicy},
     triggers::Truth,
@@ -43,6 +43,7 @@ const PAGE: &str = r#"<!doctype html>
 <aside><div class="card"><h2>Страна</h2><select id="country"><option value="">Выберите тег</option></select><dl id="countryFacts"></dl><p>Исторические владельцы и доступные факты. Не текущая кампания.</p></div>
 <div class="card"><h2>Экономические факты</h2><dl id="economyFacts"><dt>Выберите страну</dt></dl><p>Только известные наблюдения; неизвестное не равно нулю.</p></div>
 <div class="card"><h2>Исходное размещение (OOB)</h2><select id="oobKey"><option value="">Выберите явный источник</option></select><div class="row"><button id="oobLoad">Показать</button><button id="oobPrev">‹</button><button id="oobNext">›</button><button id="oobHide">Скрыть</button></div><div id="oobInfo" class="source"></div><ol id="oobRows"></ol><p>Квадраты — проверенные исходные декларации размещения, не активные армии и не текущие позиции.</p></div>
+<div class="card"><h2>Сценарный маркер OOB</h2><dl id="markerFacts"><dt>Выберите точную запись размещения выше</dt></dl><div class="row"><label>Часов на ребро <input id="markerHours" type="number" min="1" max="720" value="6"></label></div><div class="row"><button id="markerRoute" disabled>Маршрут к выбранной провинции</button><button id="markerCancel" disabled>Отменить маршрут</button><button id="markerClear" disabled>Освободить маркер</button></div><button id="markerNeeds" disabled>Исходные требования шаблона</button><dl id="markerRequirements"></dl><p>Фиолетовый маркер — отдельная сценарная проекция точной исходной записи. Позиция изменяется только по явной длительности и часам карты. Не армия, не фактическое движение, не владение и не бой.</p></div>
 <div class="card"><h2>Национальный фокус</h2><div class="row"><input id="focusQuery" type="text" maxlength="128" placeholder="Часть точного ID"><button id="focusSearch">Найти</button></div><select id="focusCandidates"><option value="">Выберите точный ID</option></select><div id="focusSource" class="source"></div><dl id="focusChecks"></dl><div id="focusFacts"></div><div class="row"><label>Полит. очки <input id="focusPP" type="number" min="-500" max="2000" step="0.001"></label><button id="observePP">Записать факт</button></div><div class="row"><label>Всего ячеек <input id="focusSlots" type="number" min="0" max="4294967295"></label><button id="observeSlots">Записать факт</button></div><label><input type="checkbox" id="focusConfirm"> Явно подтверждаю нормальное завершение: выбор дерева и времени сделан мной.</label><div class="row"><button id="focusComplete" disabled>Применить завершение</button></div><div id="focusReceipt" class="source"></div><p>Не запуск фокуса: длительность, стоимость и выбор дерева не моделируются. Неизвестная проверка блокирует применение. Ввод фактов — мои наблюдения, а не данные игры.</p></div>
 <div class="card"><h2>Выбранное событие</h2><label>Префикс точного ID<input id="eventQuery" type="text" maxlength="128" placeholder="Например, demo"></label><div class="row"><label>Час вызова <input id="eventScheduled" type="number" min="0" max="1000000000"></label><button id="eventSearch">Найти</button></div><select id="eventCandidates"><option value="">Выберите точный вызов</option></select><dl id="eventDetails"></dl><div class="row"><label>Вариант <select id="eventOption"><option value="">Выберите</option></select></label></div><label><input id="eventConfirm" type="checkbox"> Явно подтверждаю вызов и этот вариант на указанном часу.</label><div class="row"><button id="eventProject" disabled>Применить событие</button></div><div id="eventReceipt" class="source"></div><p>Только точные детерминированные вызовы. Нужен текущий час карты, равный ожидаемому часу. Нет автоматического запуска, случайных задержек и выбора варианта; неизвестные проверки блокируют.</p></div>
 <div class="card"><h2>Отдельный сценарий производства</h2><label>Точный ID оборудования<input id="prodEquip" type="text" maxlength="128" placeholder="ID варианта"></label><div class="row"><label>Нач. час <input id="prodStart" type="number" min="0" max="1000000000"></label><label>Запас <input id="prodStock" type="number" min="0" max="1000000000"></label></div><div class="row"><label>Бюджет (тыс. долей) <input id="prodBudget" type="number" min="0" max="1000000000"></label><button id="prodBegin">Подтвердить начало</button></div><dl id="prodStatus"></dl><div class="row"><label>Конечный час <input id="prodEnd" type="number" min="0" max="1000000000"></label><label>Кредит <input id="prodCredit" type="number" min="0" max="1000000000"></label></div><div class="row"><button id="prodAdvance">Подтвердить кредит</button><button id="prodReset">Подтвердить сброс</button></div><div id="prodReceipt" class="source"></div><p>Сырой объявленный IC cost, не игровая эффективная стоимость. Ввод бюджета, кредита и часов явный, без автогенерации. Запас сценария независим от состояния страны и часов карты.</p></div>
@@ -51,18 +52,18 @@ const PAGE: &str = r#"<!doctype html>
 <div class="card"><h2>Явное время</h2><div class="row"><button id="h1">+1 час</button><button id="h24">+24 часа</button></div><p>Только часы и прибытия выбранного маршрута. ИИ, экономика и боевые действия здесь не запускаются.</p><div id="msg" class="error" role="status"></div></div></aside></main>
 <script>
 'use strict';
-const $=id=>document.getElementById(id);let selected=null,from=null,to=null,zoom=1,route=null,busy=false,currentTag=null,oobPage=null,focusDetails=null,eventSelected=null;
+const $=id=>document.getElementById(id);let selected=null,from=null,to=null,zoom=1,route=null,busy=false,currentTag=null,oobPage=null,focusDetails=null,eventSelected=null,marker=null;
 function fields(el,items){el.replaceChildren();for(const [key,val] of items){const d=document.createElement('dt'),v=document.createElement('dd');d.textContent=key;v.textContent=val??'Неизвестно';el.append(d,v)}}
 async function api(path,data){const opts=data===undefined?{}:{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams(data).toString()};const r=await fetch(path,opts),j=await r.json();if(!r.ok)throw Error(j.error||'Ошибка сервера');return j}
-function draw(){const c=$('overlay'),m=$('map');if(!m.naturalWidth)return;c.width=m.naturalWidth;c.height=m.naturalHeight;const g=c.getContext('2d');const mark=(point,color,size)=>{if(!point)return;g.fillStyle=color;g.strokeStyle='#10171b';g.lineWidth=6;g.beginPath();g.arc(point[0],point[1],size,0,Math.PI*2);g.fill();g.stroke()};if(oobPage){g.strokeStyle='#65dfde';g.lineWidth=5;for(const r of oobPage.rows){if(r.point){g.strokeRect(r.point[0]-10,r.point[1]-10,20,20)}}}if(route){g.lineWidth=7;g.strokeStyle='#f5cf7a';g.beginPath();let prev=false;for(const p of route.points){if(!p){prev=false;continue}if(prev)g.lineTo(...p);else g.moveTo(...p);prev=true}g.stroke();mark(route.points[route.provinces.indexOf(route.last_arrived)],'#ffffff',17)}mark(from?.center,'#8ee49e',12);mark(to?.center,'#f79a8c',12);mark(selected?.center,'#78cdf6',9)}
+function draw(){const c=$('overlay'),m=$('map');if(!m.naturalWidth)return;c.width=m.naturalWidth;c.height=m.naturalHeight;const g=c.getContext('2d');const mark=(point,color,size)=>{if(!point)return;g.fillStyle=color;g.strokeStyle='#10171b';g.lineWidth=6;g.beginPath();g.arc(point[0],point[1],size,0,Math.PI*2);g.fill();g.stroke()};if(oobPage){g.strokeStyle='#65dfde';g.lineWidth=5;for(const r of oobPage.rows){if(r.point){g.strokeRect(r.point[0]-10,r.point[1]-10,20,20)}}}if(route){g.lineWidth=7;g.strokeStyle='#f5cf7a';g.beginPath();let prev=false;for(const p of route.points){if(!p){prev=false;continue}if(prev)g.lineTo(...p);else g.moveTo(...p);prev=true}g.stroke();mark(route.points[route.provinces.indexOf(route.last_arrived)],'#ffffff',17)}mark(from?.center,'#8ee49e',12);mark(to?.center,'#f79a8c',12);mark(selected?.center,'#78cdf6',9);mark(marker?.point,'#d7a2ff',19)}
 function size(){ $('mapBox').style.width=100*zoom+'%'; }
 function endpoints(){ $('endpoints').textContent='Старт: '+(from?.id??'—')+' · Финиш: '+(to?.id??'—');draw()}
-function show(s){$('clock').textContent=s.label+' · h'+s.clock;route=s.route;fields($('routeFacts'),route?[['Провинций',route.provinces.length],['Достигнута',route.last_arrived],['Следующее прибытие',route.next_arrival??'—'],['Маршрут',route.complete?'Завершён':'В пути']]:[['Маршрут','Не выбран']]);draw()}
+function show(s){$('clock').textContent=s.label+' · h'+s.clock;route=s.route;marker=s.marker??null;showMarker();fields($('routeFacts'),route?[['Провинций',route.provinces.length],['Достигнута',route.last_arrived],['Следующее прибытие',route.next_arrival??'—'],['Маршрут',route.complete?'Завершён':'В пути']]:[['Маршрут','Не выбран']]);draw()}
 async function action(fn){if(busy)return;busy=true;$('msg').textContent='';try{await fn()}catch(e){$('msg').textContent=e.message}finally{busy=false}}
 $('zin').onclick=()=>{zoom=Math.min(8,zoom*1.5);size()};$('zout').onclick=()=>{zoom=Math.max(1,zoom/1.5);size()};$('fit').onclick=()=>{zoom=1;size()};
 $('map').onload=()=>{ $('dimensions').textContent=$('map').naturalWidth+' × '+$('map').naturalHeight;draw() };
 $('map').onclick=e=>action(async()=>{const r=$('map').getBoundingClientRect(),x=Math.floor((e.clientX-r.left)*$('map').naturalWidth/r.width),y=Math.floor((e.clientY-r.top)*$('map').naturalHeight/r.height);selected=await api('/api/inspect?x='+x+'&y='+y);fields($('province'),[['ID',selected.id],['Тип',selected.kind],['Местность',selected.terrain],['Область',selected.state_name],['ID области',selected.state_id],['Владелец',selected.owner],['Категория области',selected.category],['Население области',selected.state_manpower],['Пикселей',selected.pixels]]);draw()});
-$('country').onchange=()=>action(async()=>{if(!$('country').value){currentTag=null;oobPage=null;draw();return}const c=await api('/api/country',{tag:$('country').value});currentTag=c.tag;fields($('countryFacts'),[['Тег',c.tag],['Правительство',c.government],['Стабильность',c.stability],['Поддержка войны',c.war_support],['Полит. очки',c.political_power],['Людские ресурсы',c.manpower],['Исследовательских ячеек (всего)',c.research_slots],['Областей во владении',c.states]]);await resetCountry()});
+$('country').onchange=()=>action(async()=>{if(!$('country').value){currentTag=null;oobPage=null;showMarker();draw();return}const c=await api('/api/country',{tag:$('country').value});currentTag=c.tag;fields($('countryFacts'),[['Тег',c.tag],['Правительство',c.government],['Стабильность',c.stability],['Поддержка войны',c.war_support],['Полит. очки',c.political_power],['Людские ресурсы',c.manpower],['Исследовательских ячеек (всего)',c.research_slots],['Областей во владении',c.states]]);await resetCountry();show(await api("/api/status"))});
 const qs=values=>new URLSearchParams(values).toString();
 const tag=()=>{if(!currentTag)throw Error('Сначала выберите страну');return currentTag};
 async function refreshEconomy(){const e=await api('/api/economy?'+qs({tag:tag()}));fields($('economyFacts'),[['Людские ресурсы',e.manpower],['Всего фабрик',e.total_factories],['Гражданские',e.civilian_factories],['Военные',e.military_factories],['Верфи',e.naval_factories],['Исслед. ячеек',e.research_slots],['Дивизии (наблюдение)',e.divisions],['Топливо',e.fuel],['Доля топлива',e.fuel_ratio]])}
@@ -79,7 +80,7 @@ async function showOob(offset){
     const option=$('oobKey').selectedOptions[0];if(!option?.value)throw Error('Выберите точный источник размещения');
     const d=await api('/api/oob?'+qs({tag:tag(),command:option.dataset.command,key:option.value,offset,limit:128}));
     oobPage=d;$('oobInfo').textContent=d.source+' · '+d.key+' · '+d.total+' проверено, '+d.unresolved+' не разрешено. '+(d.total?d.offset+1:0)+'–'+(d.offset+d.rows.length);
-    $('oobRows').replaceChildren();for(const r of d.rows){const li=document.createElement('li');li.textContent='Пров. '+r.province+' · '+(r.name??'Без имени')+' / '+(r.template??'Шаблон неизвестен')+' ['+r.entry.join('.')+']';$('oobRows').append(li)}draw();
+    $('oobRows').replaceChildren();for(const r of d.rows){const li=document.createElement('li');li.textContent='Пров. '+r.province+' · '+(r.name??'Без имени')+' / '+(r.template??'Шаблон неизвестен')+' ['+r.entry.join('.')+']';const b=document.createElement('button');b.type='button';b.textContent='Выбрать маркер';b.onclick=()=>action(async()=>{if(!window.confirm('Создать отдельный сценарный маркер из точной записи '+r.entry.join('.')+'?'))return;show(await api('/api/marker-bind',{tag:tag(),command:d.command,key:d.key,entry:r.entry.join('.'),confirmed:'yes'}));$('markerRequirements').replaceChildren()});li.append(' ',b);$('oobRows').append(li)}draw();
 }
 $('oobLoad').onclick=()=>action(()=>showOob(0));
 $('oobPrev').onclick=()=>action(()=>showOob(Math.max(0,(oobPage?.offset??0)-128)));
@@ -108,6 +109,17 @@ async function refreshProduction(){showProduction(await api('/api/production'))}
 $('prodBegin').onclick=()=>action(async()=>{const equipment=$('prodEquip').value.trim(),start=$('prodStart').value,stock=$('prodStock').value,budget_milli=$('prodBudget').value;if(!equipment||!start||!stock||!budget_milli)throw Error('Все исходные наблюдения обязательны');const country=tag();if(!window.confirm('Создать независимый сценарий '+country+' / '+equipment+' с указанными наблюдениями?'))return;showProduction(await api('/api/production-start',{tag:country,equipment,start,stock,budget_milli,confirmed:'yes'}))});
 $('prodAdvance').onclick=()=>action(async()=>{const end=$('prodEnd').value,credit_milli=$('prodCredit').value;if(!end||!credit_milli)throw Error('Введите конечный час и явный кредит');if(!window.confirm('Применить явно указанный кредит к закреплённому сценарию?'))return;const r=await api('/api/production-advance',{end,credit_milli,confirmed:'yes'});showProduction(r.status);$('prodReceipt').textContent='Кредит '+r.receipt.credit_milli+' · произведено '+r.receipt.completed+' · запас '+r.receipt.stock_before+' → '+r.receipt.stock_after});
 $('prodReset').onclick=()=>action(async()=>{if(!window.confirm('Явно удалить только независимый сценарий производства?'))return;showProduction(await api('/api/production-reset',{confirmed:'yes'}));$('prodReceipt').textContent='Сценарий сброшен; карта не изменена'});
+function showMarker(){
+    fields($('markerFacts'),marker?[['Исходная страна',marker.country],['Источник',marker.source],['Ключ',marker.key],['Запись',marker.entry.join('.')],['Шаблон',marker.template_entry.join('.')],['Исходная провинция',marker.original_province],['Сценарная позиция',marker.current_province],['Выбран в час',marker.bound_at],['Маршрут',marker.route?(marker.route.complete?'Завершён':'Ожидает прибытия'):'Не выбран']]:[['Маркер','Не выбран']]);
+    for(const id of ['start','route','clear'])$(id).disabled=!!marker;
+    const can=!!marker&&marker.country===currentTag;
+    $('markerRoute').disabled=!can;$('markerCancel').disabled=!can||!marker.route;$('markerClear').disabled=!can;$('markerNeeds').disabled=!marker;
+    if(!marker)$('markerRequirements').replaceChildren();
+}
+$('markerRoute').onclick=()=>action(async()=>{if(!marker||!selected)throw Error('Выберите провинцию на карте');const hours=$('markerHours').value;if(!hours)throw Error('Введите явную длительность');if(!window.confirm('Маршрут сценарного маркера из '+marker.current_province+' в '+selected.id+'?'))return;show(await api('/api/marker-route',{to:selected.id,hours,confirmed:'yes'}))});
+$('markerCancel').onclick=()=>action(async()=>{if(!window.confirm('Отменить только маршрут, оставив последнюю достигнутую позицию?'))return;show(await api('/api/marker-cancel',{confirmed:'yes'}))});
+$('markerClear').onclick=()=>action(async()=>{if(!window.confirm('Освободить только сценарный маркер и его маршрут?'))return;show(await api('/api/marker-clear',{confirmed:'yes'}))});
+$('markerNeeds').onclick=()=>action(async()=>{const r=await api('/api/marker-requirements');fields($('markerRequirements'),[['Исходный шаблон',r.template_entry.join('.')],['Объявленные людские ресурсы',r.declared_manpower],['Объявленные типы оборудования',r.declared_need===null?null:JSON.stringify(r.declared_need)],['Слотов',r.slots.length],['Неопределённости шаблона',r.issues],['Примечание','Только сырой шаблон, без численности, запаса, модификаторов или эффективного оснащения']])});
 $('start').onclick=()=>{if(selected){from=selected;endpoints()}};$('end').onclick=()=>{if(selected){to=selected;endpoints()}};
 $('route').onclick=()=>action(async()=>{if(!from||!to)throw Error('Выберите старт и финиш');show(await api('/api/route',{from:from.id,to:to.id,hours:$('hours').value}))});
 $('clear').onclick=()=>action(async()=>{show(await api('/api/clear',{}));from=null;to=null;endpoints()});
@@ -289,7 +301,11 @@ pub fn parse_request<'a>(raw: &'a [u8], host: &str) -> Result<Request<'a>, Strin
             | "/api/event-list"
             | "/api/event"
     );
-    let get = get || path == "/api/production";
+    let get = get
+        || matches!(
+            path,
+            "/api/production" | "/api/marker" | "/api/marker-requirements"
+        );
     let post = matches!(
         path,
         "/api/country"
@@ -302,6 +318,10 @@ pub fn parse_request<'a>(raw: &'a [u8], host: &str) -> Result<Request<'a>, Strin
             | "/api/production-start"
             | "/api/production-advance"
             | "/api/production-reset"
+            | "/api/marker-bind"
+            | "/api/marker-route"
+            | "/api/marker-cancel"
+            | "/api/marker-clear"
     );
     if !((method == "GET" && get) || (method == "POST" && post))
         || (!matches!(
@@ -476,17 +496,50 @@ fn route_json(r: RouteStatus) -> String {
         r.complete
     )
 }
+pub fn entry_path(raw: &str) -> Result<Vec<usize>, String> {
+    let mut path = Vec::new();
+    if raw.len() > 128 {
+        return Err("entry path too long".into());
+    }
+    for s in raw.split('.') {
+        if path.len() == 64 || (s.len() > 1 && s.starts_with('0')) {
+            return Err("noncanonical or excessive entry path".into());
+        }
+        path.push(scenario_number(s)? as usize);
+    }
+    Ok(path)
+}
+fn marker_json(session: &OriginalMapSession) -> String {
+    let Some(m) = session.scenario_marker() else {
+        return "null".into();
+    };
+    format!(
+        r#"{{"country":{},"command":{},"key":{},"source":{},"entry":{:?},"template_entry":{:?},"original_province":{},"current_province":{},"point":{},"bound_at":{},"route":{}}}"#,
+        json_string(&m.country),
+        json_string(m.command.key()),
+        json_string(&m.oob_key),
+        json_string(&m.source_path.to_string_lossy()),
+        m.declaration_path,
+        m.template_path,
+        m.original_province,
+        m.current_province,
+        point(m.hit_pixel),
+        m.bound_at.0,
+        m.route.map(route_json).unwrap_or("null".into())
+    )
+}
 fn status(session: &OriginalMapSession) -> String {
     let s = session.status();
     let l = s.label;
     format!(
-        r#"{{"clock":{},"label":{},"route":{}}}"#,
+        r#"{{"clock":{},"label":{},"route":{},"marker":{}}}"#,
         s.clock.0,
         json_string(&format!(
             "{}.{:02}.{:02} {:02}:00",
             l.date.year, l.date.month, l.date.day, l.hour
         )),
-        s.route.map(route_json).unwrap_or("null".into())
+        s.route.map(route_json).unwrap_or("null".into()),
+        marker_json(session)
     )
 }
 fn selected_tag(session: &OriginalMapSession, tag: &str) -> Result<(), String> {
@@ -685,6 +738,114 @@ fn dispatch(
                 .join(",")
         )),
         "/api/status" => Ok(status(session)),
+        "/api/marker" => Ok(format!(r#"{{"marker":{}}}"#, marker_json(session))),
+        "/api/marker-bind" => {
+            let f = parse_fields(req.body, &["tag", "command", "key", "entry", "confirmed"])?;
+            selected_tag(session, f["tag"])?;
+            let confirmation = confirmed(f["confirmed"])?;
+            let command = oob_command(f["command"])?;
+            let entry = entry_path(f["entry"])?;
+            let report = project_static_oob_markers(
+                &data.units,
+                &data.countries,
+                session.map(),
+                f["tag"],
+                command,
+                f["key"],
+                4096,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            session.bind_scenario_marker_from_source(
+                &data.units,
+                &data.countries,
+                f["tag"],
+                command,
+                f["key"],
+                report.source.file_path,
+                &entry,
+                confirmation,
+            )?;
+            Ok(status(session))
+        }
+        "/api/marker-route" => {
+            let f = parse_fields(req.body, &["to", "hours", "confirmed"])?;
+            let hours = scenario_number(f["hours"])?;
+            if !(1..=720).contains(&hours) {
+                return Err("hours per edge must be 1..=720".into());
+            }
+            session.start_scenario_marker_route(
+                decimal(f["to"])?,
+                PathLayer::PhysicalExcludingDeclaredImpassable,
+                hours,
+                confirmed(f["confirmed"])?,
+            )?;
+            Ok(status(session))
+        }
+        "/api/marker-cancel" => {
+            let f = parse_fields(req.body, &["confirmed"])?;
+            session.cancel_scenario_marker_route(confirmed(f["confirmed"])?)?;
+            Ok(status(session))
+        }
+        "/api/marker-clear" => {
+            let f = parse_fields(req.body, &["confirmed"])?;
+            session.clear_scenario_marker(confirmed(f["confirmed"])?)?;
+            Ok(status(session))
+        }
+        "/api/marker-requirements" => {
+            let m = session
+                .scenario_marker()
+                .ok_or("no pinned scenario marker")?;
+            let row = select_static_oob_marker(
+                &data.units,
+                &data.countries,
+                session.map(),
+                &m.country,
+                m.command,
+                &m.oob_key,
+                &m.source_path,
+                &m.declaration_path,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            let r =
+                hoi4_data_engine::interactive_template::inspect_static_oob_template_requirements(
+                    &data.units,
+                    &row,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            let needs = r.declared_need.as_ref().map(|map| {
+                map.iter()
+                    .map(|(k, v)| format!("{}:{}", json_string(k), json_string(&v.to_string())))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            });
+            let slots = r
+                .slots
+                .iter()
+                .map(|slot| {
+                    format!(
+                        r#"{{"group":{},"path":{:?},"token":{},"manpower":{},"issues":{}}}"#,
+                        json_string(&format!("{:?}", slot.group)),
+                        slot.path,
+                        opt_text(slot.token),
+                        slot.declared_manpower
+                            .map(|v| json_string(&v.to_string()))
+                            .unwrap_or("null".into()),
+                        slot.issues.len()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            Ok(format!(
+                r#"{{"template_entry":{:?},"declared_manpower":{},"declared_need":{},"issues":{},"slots":[{}]}}"#,
+                r.template_path,
+                r.declared_manpower
+                    .map(|v| json_string(&v.to_string()))
+                    .unwrap_or("null".into()),
+                needs.map(|s| format!("{{{s}}}")).unwrap_or("null".into()),
+                r.issues.len(),
+                slots
+            ))
+        }
         "/api/event-list" => {
             let f = parse_fields(req.query, &["tag", "query", "scheduled", "limit"])?;
             selected_tag(session, f["tag"])?;
@@ -1048,6 +1209,9 @@ fn dispatch(
         }
         "/api/clear" => {
             parse_fields(req.body, &[])?;
+            if session.scenario_marker().is_some() {
+                return Err("use explicit marker cancel or release".into());
+            }
             session.clear_route();
             Ok(status(session))
         }

@@ -276,4 +276,19 @@ fn duplicate_actual_source_path_and_slot_are_rejected_even_with_distinct_file_in
     assert_eq!(page.examined, 2);
     assert!(!page.truncated);
     assert!(page.candidates.is_empty());
+    // Duplicate source still refuses the matching row even if the forged
+    // second row carries a different target and falls outside the query.
+    c.event_calls[1].target = Some("x.other".into());
+    let page = session
+        .list_event_candidates(&c, "x.2", GameHour(0), 128)
+        .unwrap();
+    assert_eq!(page.examined, 1);
+    assert!(!page.truncated);
+    assert!(page.candidates.is_empty());
+    let page = session
+        .list_event_candidates(&c, "missing", GameHour(0), 128)
+        .unwrap();
+    assert_eq!(page.examined, 0);
+    assert!(!page.truncated);
+    assert!(page.candidates.is_empty());
 }

@@ -118,6 +118,7 @@ pub struct OriginalMapSession {
     selected_country: Option<String>,
     selected_province: Option<u32>,
     movement: Option<MovementProjection>,
+    scenario_marker: Option<ScenarioMarker>,
     projected_events: BTreeSet<EventReplayKey>,
 }
 impl OriginalMapSession {
@@ -266,6 +267,7 @@ impl OriginalMapSession {
             selected_country: None,
             selected_province: None,
             movement: None,
+            scenario_marker: None,
             projected_events: BTreeSet::new(),
         })
     }
@@ -435,6 +437,7 @@ impl OriginalMapSession {
         layer: PathLayer,
         hours_per_edge: u64,
     ) -> Result<RouteStatus, String> {
+        self.ensure_generic_route()?;
         self.ensure_route_available()?;
         if hours_per_edge == 0 {
             return Err("route duration per edge must be positive".into());
@@ -454,6 +457,21 @@ impl OriginalMapSession {
         route: &[u32],
         travel_hours: &[u64],
     ) -> Result<RouteStatus, String> {
+        self.ensure_generic_route()?;
+        self.install_route(layer, route, travel_hours)
+    }
+    fn ensure_generic_route(&self) -> Result<(), String> {
+        if self.scenario_marker.is_some() {
+            return Err("bound scenario marker requires an explicit confirmed marker route".into());
+        }
+        Ok(())
+    }
+    fn install_route(
+        &mut self,
+        layer: PathLayer,
+        route: &[u32],
+        travel_hours: &[u64],
+    ) -> Result<RouteStatus, String> {
         self.ensure_route_available()?;
         let movement = self
             .navigation
@@ -468,9 +486,12 @@ impl OriginalMapSession {
         self.movement = Some(movement);
         Ok(self.route_status().expect("just installed route"))
     }
-    /// Cancel only this preview route; no actual unit, cost or world state.
+    /// Cancel only a generic preview route. A bound marker requires its own
+    /// explicit confirmed cancellation, so this method is a no-op while bound.
     pub fn clear_route(&mut self) {
-        self.movement = None;
+        if self.scenario_marker.is_none() {
+            self.movement = None;
+        }
     }
     pub fn advance_hours(
         &mut self,
@@ -512,6 +533,9 @@ impl OriginalMapSession {
             } else {
                 (horizon, Vec::new(), true, None)
             };
+        if let (Some(marker), Some(movement)) = (&mut self.scenario_marker, &self.movement) {
+            marker.current_province = movement.last_arrived_province();
+        }
         self.clock = clock;
         Ok(AdvanceReceipt {
             clock,
@@ -1300,40 +1324,70 @@ impl OriginalMapSession {
         if scheduled_at > self.clock {
             return Err(FutureInvocation);
         }
-        // Count all indexed source identities once, including rows with a
-        // different target. A duplicate in a mutable catalog cannot bypass
-        // exact source validation via search filtering.
-        let mut source_counts = BTreeMap::<(&Path, &[usize]), u8>::new();
-        for call in &catalog.event_calls {
-            let Some(source) = actual_call_source(catalog, &call.source) else {
-                continue;
-            };
-            let count = source_counts.entry(source).or_default();
-            *count = (*count + 1).min(2);
-        }
         let mut page = EventCandidatePage {
             candidates: Vec::with_capacity(limit),
             examined: 0,
             truncated: false,
         };
-        for (index, call) in catalog.event_calls.iter().enumerate() {
-            if call.kind != EventKind::Country
-                || !call
-                    .target
-                    .as_deref()
-                    .is_some_and(|id| id.starts_with(query))
-            {
-                continue;
+        // Bound candidate metadata first. One extra matching index preserves
+        // the exact meaning of truncation without any source prepass on a miss.
+        let matches: Vec<usize> = catalog
+            .event_calls
+            .iter()
+            .enumerate()
+            .filter(|(_, call)| {
+                call.kind == EventKind::Country
+                    && call
+                        .target
+                        .as_deref()
+                        .is_some_and(|id| id.starts_with(query))
+            })
+            .map(|(index, _)| index)
+            .take(MAX_EVENT_VALIDATIONS + 1)
+            .collect();
+        if matches.is_empty() {
+            return Ok(page);
+        }
+        // Intern identical actual Path values once per file, preserving the
+        // same exact Eq as direct inspection/replay. No persistent catalog
+        // cache, source normalization guess, or hash-based witness.
+        let mut path_indices = HashMap::<&Path, usize>::with_capacity(catalog.files.len());
+        let file_ids: Vec<usize> = catalog
+            .files
+            .iter()
+            .enumerate()
+            .map(|(index, file)| *path_indices.entry(file.path.as_path()).or_insert(index))
+            .collect();
+        // Track only candidate identities, but count matching duplicates over
+        // *all* indexed rows (including other targets, beyond cap). Invalid
+        // file index can never produce a valid candidate.
+        let mut source_counts = BTreeMap::<(usize, &[usize]), u8>::new();
+        for &index in matches.iter().take(MAX_EVENT_VALIDATIONS) {
+            let source = &catalog.event_calls[index].source;
+            if let Some(&id) = file_ids.get(source.file) {
+                source_counts
+                    .entry((id, source.entry_path.as_slice()))
+                    .or_default();
             }
+        }
+        for call in &catalog.event_calls {
+            if let Some(&id) = file_ids.get(call.source.file)
+                && let Some(count) = source_counts.get_mut(&(id, call.source.entry_path.as_slice()))
+            {
+                *count = (*count + 1).min(2);
+            }
+        }
+        for index in matches {
             if page.candidates.len() == limit || page.examined == MAX_EVENT_VALIDATIONS {
                 page.truncated = true;
                 break;
             }
             page.examined += 1;
-            let Some(source) = actual_call_source(catalog, &call.source) else {
+            let source = &catalog.event_calls[index].source;
+            let Some(&id) = file_ids.get(source.file) else {
                 continue;
             };
-            if source_counts.get(&source) != Some(&1) {
+            if source_counts.get(&(id, source.entry_path.as_slice())) != Some(&1) {
                 continue;
             }
             if let Ok(selection) =
@@ -1416,5 +1470,214 @@ impl OriginalMapSession {
         .map_err(Native)?;
         self.projected_events.insert(key);
         Ok(receipt)
+    }
+}
+
+use crate::{
+    interactive_units::{SelectedStaticOobMarker, select_static_oob_marker},
+    units::{OobCommand, UnitsDataset},
+};
+
+/// One caller-selected scenario marker copied from a verified static OOB
+/// declaration. Its position is scenario-only (last arrived), never an actual
+/// spawned division, owner, strength, controller, or game movement fact.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScenarioMarkerStatus {
+    pub country: String,
+    pub command: OobCommand,
+    pub oob_key: String,
+    pub source_path: PathBuf,
+    pub declaration_path: Vec<usize>,
+    pub template_path: Vec<usize>,
+    pub original_province: u32,
+    pub current_province: u32,
+    pub hit_pixel: Option<(usize, usize)>,
+    pub bound_at: GameHour,
+    pub route: Option<RouteStatus>,
+}
+#[derive(Debug)]
+struct ScenarioMarker {
+    country: String,
+    command: OobCommand,
+    oob_key: String,
+    source_path: PathBuf,
+    declaration_path: Vec<usize>,
+    template_path: Vec<usize>,
+    original_province: u32,
+    current_province: u32,
+    bound_at: GameHour,
+}
+impl OriginalMapSession {
+    /// Resolve the exact caller-provided source against this session's own map
+    /// before binding. This still does not assert that the supplied datasets
+    /// were loaded from the same installation, or that the declaration spawned.
+    pub fn bind_scenario_marker_from_source(
+        &mut self,
+        units: &UnitsDataset,
+        countries: &CountryDataset,
+        tag: &str,
+        command: OobCommand,
+        key: &str,
+        source_path: &Path,
+        entry_path: &[usize],
+        caller_confirmed: Truth,
+    ) -> Result<ScenarioMarkerStatus, String> {
+        if caller_confirmed != Truth::True {
+            return Err("scenario marker binding requires explicit confirmation".into());
+        }
+        let selected = select_static_oob_marker(
+            units,
+            countries,
+            &self.map,
+            tag,
+            command,
+            key,
+            source_path,
+            entry_path,
+        )
+        .map_err(|e| format!("scenario marker source: {e:?}"))?;
+        self.bind_scenario_marker(&selected, caller_confirmed)
+    }
+    /// Lower-level caller-supplied verified declaration witness. The initial
+    /// province is checked against this map, but the witness may originate in
+    /// a different dataset/map with the same identity; it is not proof of the
+    /// same installation. Use `bind_scenario_marker_from_source` for validation
+    /// against this session's map.
+    /// Bind one explicit verified declaration. A completed generic route is
+    /// discarded rather than misattributed to this marker; an incomplete one
+    /// must first be cleared. No original data or country fact is changed.
+    pub fn bind_scenario_marker(
+        &mut self,
+        selected: &SelectedStaticOobMarker<'_>,
+        caller_confirmed: Truth,
+    ) -> Result<ScenarioMarkerStatus, String> {
+        if caller_confirmed != Truth::True {
+            return Err("scenario marker binding requires explicit confirmation".into());
+        }
+        if self.scenario_marker.is_some() {
+            return Err("scenario marker already bound; clear it explicitly first".into());
+        }
+        self.ensure_route_available()?;
+        let source = selected.source();
+        if self.selected_country.as_deref() != Some(source.selected_country_tag)
+            || self
+                .canonical_country(source.selected_country_tag)
+                .is_none()
+        {
+            return Err(
+                "scenario marker source country does not match the selected country".into(),
+            );
+        }
+        let province = selected.province();
+        if self.province_hit_pixel(province).is_err()
+            || self.navigation.neighbors(province).is_none()
+        {
+            return Err("scenario marker starting province is not verified on this map".into());
+        }
+        let marker = ScenarioMarker {
+            country: source.selected_country_tag.into(),
+            command: source.command,
+            oob_key: source.oob_key.into(),
+            source_path: source.file_path.into(),
+            declaration_path: selected.declaration().path.clone(),
+            template_path: selected.template().path.clone(),
+            original_province: province,
+            current_province: province,
+            bound_at: self.clock,
+        };
+        self.movement = None;
+        self.scenario_marker = Some(marker);
+        Ok(self.scenario_marker().expect("bound marker"))
+    }
+    /// Owned display-only status, including verified raster hit pixel when
+    /// available. The declaration's original province remains immutable.
+    pub fn scenario_marker(&self) -> Option<ScenarioMarkerStatus> {
+        let marker = self.scenario_marker.as_ref()?;
+        Some(ScenarioMarkerStatus {
+            country: marker.country.clone(),
+            command: marker.command,
+            oob_key: marker.oob_key.clone(),
+            source_path: marker.source_path.clone(),
+            declaration_path: marker.declaration_path.clone(),
+            template_path: marker.template_path.clone(),
+            original_province: marker.original_province,
+            current_province: marker.current_province,
+            hit_pixel: self
+                .pixels
+                .get(&marker.current_province)
+                .and_then(|p| p.first),
+            bound_at: marker.bound_at,
+            route: self.route_status(),
+        })
+    }
+    fn confirmed_current_marker(&self, caller_confirmed: Truth) -> Result<&ScenarioMarker, String> {
+        if caller_confirmed != Truth::True {
+            return Err("scenario marker operation requires explicit confirmation".into());
+        }
+        let marker = self
+            .scenario_marker
+            .as_ref()
+            .ok_or_else(|| "no bound scenario marker".to_string())?;
+        if self.selected_country.as_deref() != Some(marker.country.as_str())
+            || self.canonical_country(&marker.country).is_none()
+        {
+            return Err("scenario marker country does not match the selected country".into());
+        }
+        Ok(marker)
+    }
+    /// Explicit caller-planned duration per edge on the selected static layer,
+    /// starting precisely at the marker's last-arrived province.
+    pub fn start_scenario_marker_route(
+        &mut self,
+        to: u32,
+        layer: PathLayer,
+        hours_per_edge: u64,
+        caller_confirmed: Truth,
+    ) -> Result<RouteStatus, String> {
+        let from = self
+            .confirmed_current_marker(caller_confirmed)?
+            .current_province;
+        self.ensure_route_available()?;
+        if hours_per_edge == 0 {
+            return Err("route duration per edge must be positive".into());
+        }
+        let route = self
+            .navigation
+            .shortest_path(from, to, layer)?
+            .ok_or_else(|| "no declared static route on selected layer".to_string())?;
+        let hours = vec![hours_per_edge; route.len().saturating_sub(1)];
+        self.start_explicit_scenario_marker_route(layer, &route, &hours, caller_confirmed)
+    }
+    /// Exact caller route/durations. A mismatch in starting province is never
+    /// interpreted as relocation, and all edges/calendars are checked before
+    /// installing the same single preview movement slot.
+    pub fn start_explicit_scenario_marker_route(
+        &mut self,
+        layer: PathLayer,
+        route: &[u32],
+        travel_hours: &[u64],
+        caller_confirmed: Truth,
+    ) -> Result<RouteStatus, String> {
+        let expected = self
+            .confirmed_current_marker(caller_confirmed)?
+            .current_province;
+        if route.first() != Some(&expected) {
+            return Err("scenario marker route must start at its last-arrived province".into());
+        }
+        self.install_route(layer, route, travel_hours)
+    }
+    /// Cancel only the preview route; preserve the marker at its last arrival.
+    pub fn cancel_scenario_marker_route(&mut self, caller_confirmed: Truth) -> Result<(), String> {
+        self.confirmed_current_marker(caller_confirmed)?;
+        self.movement = None;
+        Ok(())
+    }
+    /// Explicitly remove the whole scenario marker and its preview route. No
+    /// original declaration, world fact or time is changed.
+    pub fn clear_scenario_marker(&mut self, caller_confirmed: Truth) -> Result<(), String> {
+        self.confirmed_current_marker(caller_confirmed)?;
+        self.movement = None;
+        self.scenario_marker = None;
+        Ok(())
     }
 }

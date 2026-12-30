@@ -107,6 +107,115 @@ impl VerifiedCosmeticTags {
     }
 }
 
+/// Opaque permissions for the narrow stock economic modifier removal subset.
+/// The bool records whether an effective stability observation must be
+/// invalidated, not the modifier magnitude. No modifier math is performed.
+#[derive(Debug, Clone, Default)]
+pub struct VerifiedRemovableDynamicModifiers(BTreeMap<String, bool>);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DynamicModifierRegistryError {
+    InvalidIdentifier,
+    DuplicateSelection,
+    MissingDefinition,
+    DuplicateDefinition,
+    InvalidDefinition,
+}
+
+fn removal_identifier(id: &str) -> bool {
+    cosmetic_target_literal(id)
+        && !["RANDOM", "GLOBAL", "VAR", "EVENT_TARGET"]
+            .iter()
+            .any(|reserved| id.eq_ignore_ascii_case(reserved))
+}
+
+fn direct_removable_modifier(entry: &Entry) -> Option<bool> {
+    let (_, "=", Value::Block(body)) = assign(entry)? else {
+        return None;
+    };
+    let mut seen = BTreeSet::new();
+    let mut modifier_count = 0;
+    for field in body {
+        let (name, "=", value) = assign(field)? else {
+            return None;
+        };
+        if !seen.insert(name) {
+            return None;
+        }
+        match name {
+            "enable" => {
+                let Value::Block(conditions) = value else {
+                    return None;
+                };
+                let [condition] = conditions.as_slice() else {
+                    return None;
+                };
+                if !matches!(assign(condition), Some(("always", "=", Value::Atom(yes))) if yes == "yes")
+                {
+                    return None;
+                }
+            }
+            "icon" => {
+                if !atom(value).is_ok_and(removal_identifier) {
+                    return None;
+                }
+            }
+            // Witnessed in the exact AST economic recovery definition and
+            // documented country fields. No hooks, timed or targeted shape,
+            // other modifier fields, or arbitrary math can enter this subset.
+            "stability_factor"
+            | "consumer_goods_factor"
+            | "industrial_capacity_factory"
+            | "industrial_capacity_dockyard" => {
+                let text = atom(value).ok()?;
+                if !removal_identifier(text) && literal(text).is_err() {
+                    return None;
+                }
+                modifier_count += 1;
+            }
+            _ => return None,
+        }
+    }
+    if !seen.contains("enable") || !seen.contains("icon") || modifier_count == 0 {
+        return None;
+    }
+    Some(seen.contains("stability_factor"))
+}
+
+impl VerifiedRemovableDynamicModifiers {
+    /// Validates only explicit selected direct definitions in the caller's
+    /// registry. Unselected unrelated definitions are not evaluated. This
+    /// proves the supported shape, not actual runtime membership or values.
+    pub fn from_direct_definitions(
+        entries: &[Entry],
+        selected: &[&str],
+    ) -> Result<Self, DynamicModifierRegistryError> {
+        use DynamicModifierRegistryError::*;
+        let mut verified = BTreeMap::new();
+        for &id in selected {
+            if !removal_identifier(id) {
+                return Err(InvalidIdentifier);
+            }
+            if verified.contains_key(id) {
+                return Err(DuplicateSelection);
+            }
+            let mut matching = entries.iter().filter(|entry| match entry {
+                Entry::Assign { key, .. } => key == id,
+                Entry::Bare(Value::Atom(name) | Value::Tagged(name, _)) => name == id,
+                _ => false,
+            });
+            let definition = matching.next().ok_or(MissingDefinition)?;
+            if matching.next().is_some() {
+                return Err(DuplicateDefinition);
+            }
+            let invalidate_stability =
+                direct_removable_modifier(definition).ok_or(InvalidDefinition)?;
+            verified.insert(id.to_owned(), invalidate_stability);
+        }
+        Ok(Self(verified))
+    }
+}
+
 /// A caller-confirmed exact recipient/type/producer bucket, separate from
 /// abstract production credits, aggregate equipment counts or custom variants.
 /// Entries cannot be inserted without the validated observation API.
@@ -165,6 +274,8 @@ pub struct RuntimeFacts {
     pub verified_ideas: BTreeSet<String>,
     /// Explicit validated cosmetic IDs, independent of observed country identity.
     pub verified_cosmetic_tags: VerifiedCosmeticTags,
+    /// Selected verified economic modifier definitions; membership is independent.
+    pub verified_removable_dynamic_modifiers: VerifiedRemovableDynamicModifiers,
     /// Opaque explicitly witnessed equipment stock quantities; intentionally not a production book.
     pub equipment_stock_buckets: EquipmentStockBuckets,
 }
@@ -276,6 +387,7 @@ pub enum HaltReason {
     MissingPoliticalPower,
     MissingManpower,
     MissingResearchSlots,
+    MissingDynamicModifierObservation,
     MissingEquipmentStockObservation,
     MissingCountryRatio,
     MissingVariableValue,
@@ -991,6 +1103,7 @@ pub(crate) fn reserved_projection_effect_name(key: &str) -> bool {
             | "set_state_category"
             | "drop_cosmetic_tag"
             | "set_cosmetic_tag"
+            | "remove_dynamic_modifier"
             | "swap_ideas"
             | "add_ideas"
             | "remove_ideas"
@@ -1056,6 +1169,42 @@ fn primitive(
                 // Even an idempotent write gives no verified age after this
                 // command. Do not manufacture a zero-age observation.
                 facts.triggers.country.flag_ages.remove(name);
+            }
+            Ok(())
+        }
+        "remove_dynamic_modifier" => {
+            let Value::Block(entries) = value else {
+                return Err(HaltReason::InvalidShape);
+            };
+            let [entry] = entries.as_slice() else {
+                return Err(HaltReason::InvalidShape);
+            };
+            let Some(("modifier", "=", Value::Atom(id))) = assign(entry) else {
+                return Err(HaltReason::InvalidShape);
+            };
+            if !removal_identifier(id) {
+                return Err(HaltReason::InvalidShape);
+            }
+            // No registry witness: original unsupported behavior remains.
+            let invalidate_stability = facts
+                .verified_removable_dynamic_modifiers
+                .0
+                .get(id)
+                .copied()
+                .ok_or(HaltReason::UnsupportedEffect)?;
+            require_scope(scope, Scope::Country)?;
+            let presence = facts
+                .triggers
+                .country
+                .dynamic_modifiers
+                .get_mut(id)
+                .filter(|known| **known)
+                .ok_or(HaltReason::MissingDynamicModifierObservation)?;
+            *presence = false;
+            if invalidate_stability {
+                // The selected verified definition affects effective stability;
+                // without actual modifier calculation the old value is stale.
+                facts.triggers.country.stability = None;
             }
             Ok(())
         }

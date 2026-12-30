@@ -773,4 +773,5 @@ pub mod explicit_hooks;
 pub mod interactive;
 pub mod interactive_demo;
 pub mod interactive_economy;
+pub mod interactive_template;
 pub mod interactive_units;

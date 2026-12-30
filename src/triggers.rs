@@ -98,6 +98,9 @@ pub struct CountryFacts {
     pub subject_of: BTreeMap<String, bool>,
     /// Explicit capitulation status, not inferred from war or territory.
     pub capitulated: Option<bool>,
+    /// Explicit government-in-exile status, not inferred from capitulation,
+    /// government ideology, war or territorial control.
+    pub government_in_exile: Option<bool>,
     /// Participation in an active civil war (as revolter or target).
     pub civil_war: Option<bool>,
     /// Explicit major-country designation, not inferred from factory counts.
@@ -942,6 +945,9 @@ fn eval_entry(
         }
         "has_capitulated" if facts.scope == Scope::Country => {
             observed_yes_no(facts.country.capitulated, arg)
+        }
+        "is_government_in_exile" if facts.scope == Scope::Country => {
+            observed_yes_no(facts.country.government_in_exile, arg)
         }
         "has_civil_war" if facts.scope == Scope::Country => {
             observed_yes_no(facts.country.civil_war, arg)
