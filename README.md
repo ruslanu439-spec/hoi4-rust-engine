@@ -16,7 +16,13 @@ cargo run --release --locked --example timeline -- examples/bay.txt 12
 cargo run --release --locked --example bench_reserved_unit_roster
 ```
 
-The first build may download the pinned Cargo dependencies. Subsequent builds can use `--offline`. The timeline and benchmark are synthetic, local demonstrations; they do not contain game assets.
+The first build may download the pinned Cargo dependencies. Subsequent builds can use `--offline`. The timeline and benchmark are synthetic, local demonstrations; they do not contain game assets. A marked asset-free browser demonstration uses the same native Rust map session and can be launched with the following command; it uses only authored fictional test data, not an installed game:
+```powershell
+cargo run --release --locked --example interactive_map -- --demo 8766
+```
+
+Open http://127.0.0.1:8766/. Choose AAA, select province 1 and 3, plan a two-hour-per-edge route and advance four hours. The synthetic OOB declarations and focus also use the native APIs. Stop with Ctrl+C. This is a demonstration of the implementation, not HOI4 gameplay. The first public alpha tag predates the interactive map; use current main to try it.
+
 
 ## Try with your installed HOI4 data
 

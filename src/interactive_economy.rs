@@ -179,3 +179,174 @@ pub fn inspect_country_economy<'a>(
     }
     Ok(report)
 }
+/// An independent caller-confirmed arithmetic scenario, not the current
+/// original/runtime stockpile. One exact concrete equipment line, fixed raw
+/// cost, independent explicit starting count, credit budget and clock. No map
+/// movement, producer bucket or factory observation is consumed or modified.
+#[derive(Debug)]
+pub struct InteractiveProductionScenario {
+    key: crate::production::ProductionKey,
+    archetype: String,
+    start_hour: u64,
+    initial_stock: u64,
+    initial_budget_milli: u64,
+    economy: crate::production::ObservedEconomyBook,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InteractiveProductionStatus {
+    pub country: String,
+    pub equipment: String,
+    pub archetype: String,
+    pub cost_basis: crate::production::ProgressCostBasis,
+    pub unit_cost_milli: u64,
+    pub start_hour: u64,
+    pub hour: u64,
+    pub initial_stock: u64,
+    pub stock: u64,
+    pub initial_budget_milli: u64,
+    pub remaining_budget_milli: u64,
+    pub completed: u64,
+    pub residual_milli: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InteractiveProductionReceipt {
+    pub credit: crate::production::CreditReceipt,
+    pub stock: crate::production::CountReceipt,
+    pub remaining_budget_milli: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InteractiveProductionError {
+    Unconfirmed,
+    Identity(EconomyInspectionError),
+    UnverifiedEquipment(EquipmentIdentityError),
+    Cost(crate::production::CreditProgressError),
+    Book(crate::production::ProductionBookError),
+    Economy(crate::production::ObservedEconomyError),
+}
+
+impl std::fmt::Display for InteractiveProductionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+impl std::error::Error for InteractiveProductionError {}
+
+impl InteractiveProductionScenario {
+    const LINE: &'static str = "selected-equipment";
+
+    /// The caller explicitly confirms that these independent *scenario*
+    /// starting counts, budget and hour are intentional. Existing canonical
+    /// observations are not copied, even when known. The selected country and
+    /// concrete equipment identity are immutable for this scenario.
+    pub fn start(
+        world: &RuntimeWorld,
+        catalog: &Catalog,
+        country: &str,
+        equipment: &str,
+        start_hour: u64,
+        initial_stock: u64,
+        observed_budget_milli: u64,
+        confirmed: bool,
+    ) -> Result<Self, InteractiveProductionError> {
+        use crate::production::{
+            ConstructionBook, CreditProgress, ObservedEconomyBook, ObservedManpowerBook,
+            ProductionBook, ProductionKey,
+        };
+        use InteractiveProductionError::*;
+        if !confirmed {
+            return Err(Unconfirmed);
+        }
+        canonical_country(world, country).map_err(Identity)?;
+        let relation = crate::units::declared_equipment_archetype(catalog, equipment)
+            .map_err(UnverifiedEquipment)?;
+        let progress = CreditProgress::from_catalog_equipment_cost(catalog, equipment, start_hour)
+            .map_err(Cost)?;
+        let key = ProductionKey {
+            country: country.into(),
+            equipment: equipment.into(),
+        };
+        let mut production = ProductionBook::new(start_hour);
+        production
+            .observe_initial_stock(key.clone(), initial_stock)
+            .map_err(Book)?;
+        production
+            .add_line(Self::LINE, key.clone(), progress)
+            .map_err(Book)?;
+        let economy = ObservedEconomyBook::new(
+            production,
+            ConstructionBook::new(start_hour, 0),
+            ObservedManpowerBook::default(),
+            observed_budget_milli,
+        )
+        .map_err(Economy)?;
+        Ok(Self {
+            key,
+            archetype: relation.archetype.id.into(),
+            start_hour,
+            initial_stock,
+            initial_budget_milli: observed_budget_milli,
+            economy,
+        })
+    }
+
+    /// The caller confirms the supplied credit amount for this strictly later
+    /// scenario hour. Zero is an explicit choice, never inferred from elapsed
+    /// time. All failures leave stock, line progress, budget and clock unchanged.
+    pub fn advance(
+        &mut self,
+        end_hour: u64,
+        explicit_credit_milli: u64,
+        confirmed: bool,
+    ) -> Result<InteractiveProductionReceipt, InteractiveProductionError> {
+        use InteractiveProductionError::*;
+        if !confirmed {
+            return Err(Unconfirmed);
+        }
+        let receipt = self
+            .economy
+            .apply_credit_slice(
+                end_hour,
+                &[crate::production::LineCredit {
+                    line: Self::LINE,
+                    credit_milli: explicit_credit_milli,
+                }],
+                &[],
+            )
+            .map_err(Economy)?;
+        Ok(InteractiveProductionReceipt {
+            credit: receipt.production.lines[Self::LINE],
+            stock: receipt.production.stock[&self.key],
+            remaining_budget_milli: receipt.remaining_equipment_budget_milli,
+        })
+    }
+
+    pub fn status(&self) -> InteractiveProductionStatus {
+        let line = self
+            .economy
+            .production()
+            .line(Self::LINE)
+            .expect("scenario line invariant");
+        InteractiveProductionStatus {
+            country: self.key.country.clone(),
+            equipment: self.key.equipment.clone(),
+            archetype: self.archetype.clone(),
+            cost_basis: line.cost_basis().clone(),
+            unit_cost_milli: line.unit_cost_milli(),
+            start_hour: self.start_hour,
+            hour: self.economy.last_hour(),
+            initial_stock: self.initial_stock,
+            stock: self
+                .economy
+                .production()
+                .stock_count(&self.key)
+                .expect("scenario known stock invariant"),
+            initial_budget_milli: self.initial_budget_milli,
+            remaining_budget_milli: self.economy.remaining_equipment_budget_milli(),
+            completed: line.completed_quantity(),
+            residual_milli: line.residual_milli(),
+        }
+    }
+}

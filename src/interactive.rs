@@ -102,7 +102,7 @@ struct ProvincePixels {
 }
 
 /// A standalone original-data preview with caller selections and clock.
-/// Only explicitly confirmed observations and focus projections change in-memory facts.
+/// Only explicitly confirmed observations, focus and event projections change in-memory facts.
 /// Read-only original files are never changed.
 #[derive(Debug)]
 pub struct OriginalMapSession {
@@ -118,6 +118,7 @@ pub struct OriginalMapSession {
     selected_country: Option<String>,
     selected_province: Option<u32>,
     movement: Option<MovementProjection>,
+    projected_events: BTreeSet<EventReplayKey>,
 }
 impl OriginalMapSession {
     /// Load read-only original data, using the caller's civil epoch matching
@@ -265,10 +266,18 @@ impl OriginalMapSession {
             selected_country: None,
             selected_province: None,
             movement: None,
+            projected_events: BTreeSet::new(),
         })
     }
     pub fn world(&self) -> &RuntimeWorld {
         &self.runtime
+    }
+    /// Cached actual raster hit coordinate without assembling full inspection.
+    pub fn province_hit_pixel(&self, id: u32) -> Result<Option<(usize, usize)>, String> {
+        self.pixels
+            .get(&id)
+            .map(|p| p.first)
+            .ok_or_else(|| format!("unknown province {id}"))
     }
     pub fn map_dimensions(&self) -> (usize, usize) {
         (self.map.raster.width, self.map.raster.height)
@@ -968,5 +977,300 @@ impl OriginalMapSession {
             Some(date),
         )
         .map_err(InteractiveFocusError::Native)
+    }
+}
+
+use crate::{
+    event_runtime::{
+        EventProjectionError, EventProjectionReceipt, EventRuntime, EventScope,
+        ExplicitEventOccurrence, Issue, project_explicit_occurrence,
+    },
+    events::SourceRef,
+    focus_rules::FocusProgress,
+    scheduler::{RandomDraws, TimingError},
+};
+
+/// Immutable caller-selected occurrence, not evidence that the indexed parent
+/// script executed or that any dynamic caller scope was resolved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InteractiveEventSelection {
+    country: String,
+    call_index: usize,
+    event_id: String,
+    call_path: PathBuf,
+    call_source: SourceRef,
+    event_path: PathBuf,
+    event_source: SourceRef,
+    scheduled_at: GameHour,
+    draws: Option<RandomDraws>,
+    due: GameHour,
+    due_label: ClockLabel,
+    option_count: usize,
+    call_witness: FocusSourceWitness,
+    event_witness: FocusSourceWitness,
+}
+impl InteractiveEventSelection {
+    pub fn country(&self) -> &str {
+        &self.country
+    }
+    pub fn call_index(&self) -> usize {
+        self.call_index
+    }
+    pub fn event_id(&self) -> &str {
+        &self.event_id
+    }
+    pub fn call_path(&self) -> &Path {
+        &self.call_path
+    }
+    pub fn call_source(&self) -> &SourceRef {
+        &self.call_source
+    }
+    pub fn event_path(&self) -> &Path {
+        &self.event_path
+    }
+    pub fn event_source(&self) -> &SourceRef {
+        &self.event_source
+    }
+    pub fn scheduled_at(&self) -> GameHour {
+        self.scheduled_at
+    }
+    pub fn due(&self) -> GameHour {
+        self.due
+    }
+    pub fn due_label(&self) -> ClockLabel {
+        self.due_label
+    }
+    pub fn option_count(&self) -> usize {
+        self.option_count
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InteractiveEventError {
+    LiteralRecipientMismatch { declared: String, selected: String },
+    NoSelectedCountry,
+    InvalidSource,
+    StaleSelection,
+    FutureInvocation,
+    Unconfirmed(Truth),
+    WrongDue { due: GameHour, now: GameHour },
+    AlreadyProjected,
+    ReplayLimit,
+    Calendar(TimingError),
+    Inspection(Issue),
+    Native(EventProjectionError),
+}
+impl std::fmt::Display for InteractiveEventError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+impl std::error::Error for InteractiveEventError {}
+
+// One exact declared call path, explicit recipient and invocation hour. No
+// repeated option or alternative supplied timing draw can replay this identity.
+// A different real invocation in the same hour is not represented by this API.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct EventReplayKey {
+    path: PathBuf,
+    entry_path: Vec<usize>,
+    country: String,
+    scheduled_at: GameHour,
+}
+const MAX_PROJECTED_EVENTS: usize = 65_536;
+/// Resolve only a directly enclosing, known country scope through a small
+/// whitelist of effect containers that do not change scope. Anything else
+/// (ROOT/FROM, iterator, unknown block, ambiguous routing) stops inspection;
+/// the caller must explicitly supply the actual recipient in that case.
+fn nearest_literal_event_country<'a>(
+    session: &OriginalMapSession,
+    catalog: &'a Catalog,
+    source: &SourceRef,
+) -> Option<&'a str> {
+    for len in (1..source.entry_path.len()).rev() {
+        let parent = SourceRef {
+            file: source.file,
+            entry_path: source.entry_path[..len].to_vec(),
+        };
+        let Entry::Assign {
+            key,
+            op,
+            value: Value::Block(_),
+        } = catalog.entry(&parent)?
+        else {
+            return None;
+        };
+        if op != "=" {
+            return None;
+        }
+        if session.canonical_country(key).is_some() {
+            return Some(key);
+        }
+        if !matches!(key.as_str(), "if" | "else_if" | "else" | "hidden_effect") {
+            return None;
+        }
+    }
+    None
+}
+impl OriginalMapSession {
+    /// Inspect a selected literal call for the currently selected country and
+    /// explicit invocation hour at or before this session's clock. This does
+    /// not queue or execute the call; a dynamic FROM/ROOT is not inferred.
+    pub fn inspect_event_call(
+        &self,
+        catalog: &Catalog,
+        call_index: usize,
+        scheduled_at: GameHour,
+        draws: Option<RandomDraws>,
+    ) -> Result<InteractiveEventSelection, InteractiveEventError> {
+        use InteractiveEventError::*;
+        let country = self
+            .selected_focus_country()
+            .map_err(|_| NoSelectedCountry)?;
+        if scheduled_at > self.clock {
+            return Err(FutureInvocation);
+        }
+        let scope = EventScope::Country(country.into());
+        let runtime = EventRuntime::new(catalog);
+        let info = match draws {
+            Some(draws) => runtime.inspect_call_with_draws(call_index, &scope, draws),
+            None => runtime.inspect_call(call_index, &scope),
+        }
+        .map_err(Inspection)?;
+        let call = catalog.event_calls.get(call_index).ok_or(InvalidSource)?;
+        let call_file = catalog.files.get(call.source.file).ok_or(InvalidSource)?;
+        if let Some(declared) = nearest_literal_event_country(self, catalog, &call.source)
+            && declared != country
+        {
+            return Err(LiteralRecipientMismatch {
+                declared: declared.into(),
+                selected: country.into(),
+            });
+        }
+        // Require unique indexed source, not a forged duplicate catalog row.
+        if catalog
+            .event_calls
+            .iter()
+            .filter(|c| c.source == call.source)
+            .count()
+            != 1
+        {
+            return Err(InvalidSource);
+        }
+        let [definition] = catalog
+            .events
+            .get(&info.event_id)
+            .map(Vec::as_slice)
+            .ok_or(InvalidSource)?
+        else {
+            return Err(InvalidSource);
+        };
+        let event_file = catalog
+            .files
+            .get(definition.source.file)
+            .ok_or(InvalidSource)?;
+        let call_root = call_file
+            .entries
+            .get(*call.source.entry_path.first().ok_or(InvalidSource)?)
+            .ok_or(InvalidSource)?;
+        let event_entry = catalog.entry(&definition.source).ok_or(InvalidSource)?;
+        // Capture the complete enclosing source root including caller scope,
+        // and exact definition. Replacements at the same coordinates are stale.
+        let call_witness = focus_source_witness(std::slice::from_ref(call_root), None)
+            .map_err(|_| InvalidSource)?;
+        let event_witness = focus_source_witness(std::slice::from_ref(event_entry), None)
+            .map_err(|_| InvalidSource)?;
+        let due = scheduled_at
+            .checked_add(info.delay_hours)
+            .map_err(Calendar)?;
+        let due_label = ClockLabel::from_hour(due, &self.calendar).map_err(Calendar)?;
+        Ok(InteractiveEventSelection {
+            country: country.into(),
+            call_index,
+            event_id: info.event_id,
+            call_path: call_file.path.clone(),
+            call_source: call.source.clone(),
+            event_path: event_file.path.clone(),
+            event_source: definition.source.clone(),
+            scheduled_at,
+            draws,
+            due,
+            due_label,
+            option_count: info.option_count,
+            call_witness,
+            event_witness,
+        })
+    }
+    /// Explicit confirmed original invocation and selected option at precisely
+    /// the due clock. Only the represented native event effects are staged;
+    /// no automatic invocation, elapsed time, RNG or parent scope is inferred.
+    pub fn project_confirmed_event(
+        &mut self,
+        catalog: &Catalog,
+        selection: &InteractiveEventSelection,
+        option: Option<usize>,
+        caller_confirmed: Truth,
+    ) -> Result<EventProjectionReceipt, InteractiveEventError> {
+        use InteractiveEventError::*;
+        if caller_confirmed != Truth::True {
+            return Err(Unconfirmed(caller_confirmed));
+        }
+        let fresh = self
+            .inspect_event_call(
+                catalog,
+                selection.call_index,
+                selection.scheduled_at,
+                selection.draws,
+            )
+            .map_err(|_| StaleSelection)?;
+        if fresh != *selection {
+            return Err(StaleSelection);
+        }
+        if self.clock != selection.due {
+            return Err(WrongDue {
+                due: selection.due,
+                now: self.clock,
+            });
+        }
+        let key = EventReplayKey {
+            path: selection.call_path.clone(),
+            entry_path: selection.call_source.entry_path.clone(),
+            country: selection.country.clone(),
+            scheduled_at: selection.scheduled_at,
+        };
+        if self.projected_events.contains(&key) {
+            return Err(AlreadyProjected);
+        }
+        if self.projected_events.len() >= MAX_PROJECTED_EVENTS {
+            return Err(ReplayLimit);
+        }
+        let mut progress = FocusProgress::default();
+        for (id, completed) in &self
+            .canonical_country(&selection.country)
+            .ok_or(NoSelectedCountry)?
+            .triggers
+            .country
+            .completed_focuses
+        {
+            progress.record(id.clone(), *completed);
+        }
+        let request = ExplicitEventOccurrence {
+            call_index: selection.call_index,
+            scope: EventScope::Country(selection.country.clone()),
+            scheduled_at: selection.scheduled_at,
+            caller_reached: caller_confirmed,
+            draws: selection.draws,
+            option,
+        };
+        let receipt = project_explicit_occurrence(
+            catalog,
+            &mut self.runtime,
+            self.clock,
+            Some(selection.due_label.date),
+            request,
+            &progress,
+        )
+        .map_err(Native)?;
+        self.projected_events.insert(key);
+        Ok(receipt)
     }
 }

@@ -17,7 +17,7 @@ use std::{
     collections::BTreeMap,
     io::{self, Read, Write},
     net::{TcpListener, TcpStream},
-    path::Path,
+    path::PathBuf,
     time::{Duration, Instant},
 };
 
@@ -99,6 +99,78 @@ $('clear').onclick=()=>action(async()=>{show(await api('/api/clear',{}));from=nu
 for(const [id,h] of [['h1',1],['h24',24]])$(id).onclick=()=>action(async()=>show(await api('/api/advance',{hours:h})));
 action(async()=>{for(const tag of (await api('/api/countries')).tags){const o=document.createElement('option');o.value=tag;o.textContent=tag;$('country').append(o)}show(await api('/api/status'));});
 </script></body></html>"#;
+
+/// Same local frontend, but clearly separate authored synthetic fixture from original data.
+pub fn page_html(demo: bool) -> String {
+    if !demo {
+        return PAGE.to_owned();
+    }
+    PAGE.replace("HOI4 // RUST MAP LAB", "DEMO // RUST MAP LAB")
+        .replace("HOI4 · Rust map lab", "DEMO · Rust map lab")
+        .replace(r#"max="720" value="6""#, r#"max="720" value="2""#)
+        .replace(
+            "Оригинальные данные · локальный прототип · не игровая симуляция",
+            "DEMO · полностью синтетические данные AAA/BBB · не HOI4",
+        )
+        .replace(
+            "Политическая карта из установленной игры",
+            "Синтетическая карта AAA/BBB (без файлов игры)",
+        )
+        .replace(
+            "Исторические владельцы и доступные факты. Не текущая кампания.",
+            "Синтетические владельцы и факты. Не история и не кампания.",
+        )
+        .replace(
+            "Только известные исходные наблюдения",
+            "Только явно заданные синтетические наблюдения",
+        )
+        .replace(
+            "Исходное размещение (OOB)",
+            "Синтетическое размещение (OOB)",
+        )
+        .replace("Национальный фокус", "Синтетический фокус")
+        .replace(
+            "исходные декларации размещения",
+            "авторские синтетические декларации размещения",
+        )
+}
+
+#[derive(Debug)]
+pub enum Launch {
+    Demo { port: u16 },
+    Original { root: PathBuf, port: u16 },
+}
+impl Launch {
+    pub fn is_demo(&self) -> bool {
+        matches!(self, Self::Demo { .. })
+    }
+    fn port(&self) -> u16 {
+        match self {
+            Self::Demo { port } | Self::Original { port, .. } => *port,
+        }
+    }
+}
+pub fn parse_launch(args: &[std::ffi::OsString]) -> Result<Launch, String> {
+    if args.len() != 2 {
+        return Err(
+            "usage: interactive_map INSTALLATION_ROOT PORT | --demo PORT (loopback only)".into(),
+        );
+    }
+    let port = decimal::<u16>(args[1].to_str().ok_or("invalid port")?)?;
+    if port < 1024 {
+        return Err("choose a port 1024..=65535".into());
+    }
+    if args[0] == "--demo" {
+        return Ok(Launch::Demo { port });
+    }
+    if args[0].is_empty() || args[0].to_string_lossy().starts_with("--") {
+        return Err("unknown launch mode".into());
+    }
+    Ok(Launch::Original {
+        root: PathBuf::from(&args[0]),
+        port,
+    })
+}
 
 #[derive(Debug)]
 pub struct Request<'a> {
@@ -545,11 +617,11 @@ fn dispatch(
                 .skip(offset)
                 .take(limit)
                 .map(|row| {
-                    let p = session.inspect_province(row.province)?;
+                    let hit = session.province_hit_pixel(row.province)?;
                     Ok(format!(
                         r#"{{"province":{},"point":{},"name":{},"template":{},"entry":{:?}}}"#,
                         row.province,
-                        point(p.hit_pixel),
+                        point(hit),
                         opt_text(row.declaration.name.as_deref()),
                         opt_text(row.template.name.as_deref()),
                         row.declaration.path
@@ -741,18 +813,14 @@ fn serve(
     session: &mut OriginalMapSession,
     bmp: &[u8],
     data: &Data,
+    page: &[u8],
 ) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     let raw = read_request(stream)?;
     let result = parse_request(&raw, host);
     match result {
-        Ok(req) if req.path == "/" => respond(
-            stream,
-            "200 OK",
-            "text/html; charset=utf-8",
-            PAGE.as_bytes(),
-        ),
+        Ok(req) if req.path == "/" => respond(stream, "200 OK", "text/html; charset=utf-8", page),
         Ok(req) if req.path == "/map.bmp" => respond(stream, "200 OK", "image/bmp", bmp),
         other => match other.and_then(|req| {
             dispatch(session, data, req).and_then(|json| {
@@ -786,33 +854,75 @@ fn serve(
         },
     }
 }
+#[cfg(test)]
+pub struct DemoHttpHarness {
+    session: OriginalMapSession,
+    data: Data,
+}
+#[cfg(test)]
+impl DemoHttpHarness {
+    pub fn new() -> Result<Self, String> {
+        let fixture = hoi4_data_engine::interactive_demo::build_demo()?;
+        Ok(Self {
+            session: fixture.session,
+            data: Data {
+                countries: fixture.countries,
+                units: fixture.units,
+                focus_catalog: fixture.focus_catalog,
+            },
+        })
+    }
+    pub fn request(&mut self, raw: &str) -> Result<String, String> {
+        let req = parse_request(raw.as_bytes(), "127.0.0.1:8766")?;
+        dispatch(&mut self.session, &self.data, req)
+    }
+}
 fn main() -> Result<(), String> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if args.len() != 2 {
-        return Err("usage: cargo run --release --example interactive_map -- INSTALLATION_ROOT PORT (loopback only)".into());
-    }
-    let port = decimal::<u16>(args[1].to_str().ok_or("invalid port")?)?;
-    if port < 1024 {
-        return Err("choose a port 1024..=65535".into());
-    }
+    let launch = parse_launch(&args)?;
+    let port = launch.port();
+    let demo = launch.is_demo();
     let host = format!("127.0.0.1:{port}");
     let listener = TcpListener::bind(&host).map_err(|e| format!("cannot bind {host}: {e}"))?;
-    let date = Date(1936, 1, 1);
-    let calendar = CivilCalendar::new(DateLabel::new(1936, 1, 1), LeapPolicy::Gregorian)
-        .map_err(|e| format!("{e:?}"))?;
-    let mut session = OriginalMapSession::load(Path::new(&args[0]), date, calendar)?;
-    let bmp = session.render_map_bmp()?;
-    let root = Path::new(&args[0]);
-    let data = Data {
-        countries: CountryDataset::load(root, date)?,
-        units: UnitsDataset::load_with_workers(root, 6)?,
-        focus_catalog: Catalog::load(root)?,
+    let (mut session, data) = match launch {
+        Launch::Demo { .. } => {
+            let fixture = hoi4_data_engine::interactive_demo::build_demo()?;
+            (
+                fixture.session,
+                Data {
+                    countries: fixture.countries,
+                    units: fixture.units,
+                    focus_catalog: fixture.focus_catalog,
+                },
+            )
+        }
+        Launch::Original { root, .. } => {
+            let date = Date(1936, 1, 1);
+            let calendar = CivilCalendar::new(DateLabel::new(1936, 1, 1), LeapPolicy::Gregorian)
+                .map_err(|e| format!("{e:?}"))?;
+            let session = OriginalMapSession::load(&root, date, calendar)?;
+            let data = Data {
+                countries: CountryDataset::load(&root, date)?,
+                units: UnitsDataset::load_with_workers(&root, 6)?,
+                focus_catalog: Catalog::load(&root)?,
+            };
+            (session, data)
+        }
     };
+    let bmp = session.render_map_bmp()?;
+    let page = page_html(demo);
     println!("Local map lab: http://{host}/ (Ctrl+C to stop; no game files written)");
     for stream in listener.incoming() {
         match stream {
             Ok(mut stream) => {
-                if let Err(e) = serve(&mut stream, &host, &mut session, &bmp, &data) {
+                if let Err(e) = serve(
+                    &mut stream,
+                    &host,
+                    &mut session,
+                    &bmp,
+                    &data,
+                    page.as_bytes(),
+                ) {
                     eprintln!("Local request closed: {e}")
                 }
             }

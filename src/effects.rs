@@ -1578,6 +1578,63 @@ fn variable(key: &str, value: &Value, facts: &mut BTreeMap<String, f64>) -> Resu
             return Err(HaltReason::InvalidShape);
         };
         (name, atom(value)?)
+    } else if key == "add_to_variable"
+        && entries.len() == 2
+        && entries.iter().any(
+            |entry| matches!(entry, Entry::Assign{key,..} if key.eq_ignore_ascii_case("tooltip")),
+        )
+    {
+        // Original stock short arithmetic permits a single literal tooltip
+        // alongside one exact local numeric addition. No dynamic operand,
+        // named-field mixture or other arithmetic form gains support here.
+        let (start, end) = override_effect_tooltip_body(entries).ok_or(HaltReason::InvalidShape)?;
+        let (_, _, metadata) = assign(&entries[1 - start]).ok_or(HaltReason::InvalidShape)?;
+        let metadata = atom(metadata)?;
+        if [
+            "ROOT",
+            "FROM",
+            "PREV",
+            "THIS",
+            "OWNER",
+            "CONTROLLER",
+            "CAPITAL",
+            "OVERLORD",
+            "OCCUPIED",
+        ]
+        .iter()
+        .any(|scope| metadata.eq_ignore_ascii_case(scope))
+        {
+            return Err(HaltReason::InvalidShape);
+        }
+        let [entry] = &entries[start..end] else {
+            return Err(HaltReason::InvalidShape);
+        };
+        let (name, "=", value) = assign(entry).ok_or(HaltReason::InvalidShape)? else {
+            return Err(HaltReason::InvalidShape);
+        };
+        if !symbol(name)
+            || [
+                "var",
+                "value",
+                "tooltip",
+                "ROOT",
+                "FROM",
+                "PREV",
+                "THIS",
+                "OWNER",
+                "CONTROLLER",
+                "CAPITAL",
+                "OVERLORD",
+                "OCCUPIED",
+            ]
+            .iter()
+            .any(|reserved| name.eq_ignore_ascii_case(reserved))
+        {
+            return Err(HaltReason::InvalidShape);
+        }
+        let operand = atom(value)?;
+        literal(operand)?;
+        (name, operand)
     } else {
         let (mut name, mut operand, mut tooltip) = (None, None, None);
         for entry in entries {
