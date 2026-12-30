@@ -1,9 +1,17 @@
 #![allow(dead_code)] // Also included by the independent HTTP regression tests.
 use hoi4_data_engine::{
+    country::CountryDataset,
+    events::Catalog,
     history::Date,
-    interactive::{CountryInspection, OriginalMapSession, ProvinceInspection, RouteStatus},
+    interactive::{
+        CountryInspection, FocusCandidate, FocusDetails, FocusFactInput, OriginalMapSession,
+        ProvinceInspection, RouteStatus,
+    },
+    interactive_units::project_static_oob_markers,
     navigation::PathLayer,
     scheduler::{CivilCalendar, DateLabel, LeapPolicy},
+    triggers::Truth,
+    units::{OobCommand, UnitsDataset},
 };
 use std::{
     collections::BTreeMap,
@@ -15,23 +23,34 @@ use std::{
 
 const MAX_HEADER: usize = 8192;
 const MAX_BODY: usize = 1024;
+const MAX_API_JSON: usize = 256 * 1024;
+const MAX_PAGE: usize = 128;
+
+struct Data {
+    countries: CountryDataset,
+    units: UnitsDataset,
+    focus_catalog: Catalog,
+}
 const PAGE: &str = r#"<!doctype html>
 <html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>HOI4 · Rust map lab</title>
 <style>
-:root{color-scheme:dark;--bg:#11171d;--panel:#1a242d;--line:#334652;--accent:#d5b778;--muted:#9eb1bd}*{box-sizing:border-box}body{margin:0;font:14px system-ui,sans-serif;background:var(--bg);color:#e6edf3}header{height:auto;padding:14px 22px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;gap:18px;flex-wrap:wrap}h1{font-size:20px;margin:0;color:var(--accent);letter-spacing:.06em}small,p{color:var(--muted)}p{line-height:1.55;margin:8px 0}main{display:grid;grid-template-columns:minmax(0,1fr) 340px;gap:12px;padding:12px;height:calc(100vh - 76px)}section,aside{min-width:0;background:var(--panel);border:1px solid var(--line);border-radius:12px;overflow:hidden}section{display:flex;flex-direction:column}.tools,.card{padding:12px;border-bottom:1px solid var(--line)}.tools{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.viewport{flex:1;overflow:auto;background:#0b1721;position:relative;min-height:200px}#mapBox{position:relative;display:block;min-width:100%}#mapBox img{display:block;width:100%;height:auto;cursor:crosshair;user-select:none}canvas{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}aside{overflow:auto}h2{font-size:15px;margin:0 0 10px;color:var(--accent)}button,select,input{font:inherit;color:inherit;background:#263946;border:1px solid #536977;border-radius:6px;padding:8px 10px}button{cursor:pointer}button:hover{border-color:var(--accent)}button:disabled{opacity:.5;cursor:wait}input{width:85px}select{max-width:100%}.big{font-size:22px;font-weight:700;color:var(--accent);font-variant-numeric:tabular-nums}dl{margin:5px 0;display:grid;grid-template-columns:1fr 1.2fr;gap:6px}dt{color:var(--muted)}dd{margin:0;overflow-wrap:anywhere}.error{color:#ffb2a8;min-height:22px;white-space:pre-wrap;overflow-wrap:anywhere}.badge{border:1px solid #5a6a73;padding:5px 9px;border-radius:20px;color:#c0d3de}.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:8px 0}@media(max-width:850px){main{height:auto;grid-template-columns:1fr}.viewport{height:55vh;flex:auto}}
+:root{color-scheme:dark;--bg:#11171d;--panel:#1a242d;--line:#334652;--accent:#d5b778;--muted:#9eb1bd}*{box-sizing:border-box}body{margin:0;font:14px system-ui,sans-serif;background:var(--bg);color:#e6edf3}header{height:auto;padding:14px 22px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;gap:18px;flex-wrap:wrap}h1{font-size:20px;margin:0;color:var(--accent);letter-spacing:.06em}small,p{color:var(--muted)}p{line-height:1.55;margin:8px 0}main{display:grid;grid-template-columns:minmax(0,1fr) 340px;gap:12px;padding:12px;height:calc(100vh - 76px)}section,aside{min-width:0;background:var(--panel);border:1px solid var(--line);border-radius:12px;overflow:hidden}section{display:flex;flex-direction:column}.tools,.card{padding:12px;border-bottom:1px solid var(--line)}.tools{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.viewport{flex:1;overflow:auto;background:#0b1721;position:relative;min-height:200px}#mapBox{position:relative;display:block;min-width:100%}#mapBox img{display:block;width:100%;height:auto;cursor:crosshair;user-select:none}canvas{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}aside{overflow:auto}h2{font-size:15px;margin:0 0 10px;color:var(--accent)}button,select,input{font:inherit;color:inherit;background:#263946;border:1px solid #536977;border-radius:6px;padding:8px 10px}button{cursor:pointer}button:hover{border-color:var(--accent)}button:disabled{opacity:.5;cursor:wait}input{width:85px}input[type=text]{width:100%;min-width:100px}input[type=checkbox]{width:auto}#focusFacts label{display:block;margin:7px 0}#focusFacts select{margin-left:8px}#oobRows{max-height:230px;overflow:auto;padding-left:18px;overflow-wrap:anywhere}.source{font-size:12px;overflow-wrap:anywhere;color:var(--muted)}select{max-width:100%}.big{font-size:22px;font-weight:700;color:var(--accent);font-variant-numeric:tabular-nums}dl{margin:5px 0;display:grid;grid-template-columns:1fr 1.2fr;gap:6px}dt{color:var(--muted)}dd{margin:0;overflow-wrap:anywhere}.error{color:#ffb2a8;min-height:22px;white-space:pre-wrap;overflow-wrap:anywhere}.badge{border:1px solid #5a6a73;padding:5px 9px;border-radius:20px;color:#c0d3de}.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:8px 0}@media(max-width:850px){main{height:auto;grid-template-columns:1fr}.viewport{height:55vh;flex:auto}}
 </style></head><body>
 <header><div><h1>HOI4 // RUST MAP LAB</h1><small>Оригинальные данные · локальный прототип · не игровая симуляция</small></div><div id="clock" class="big">Загрузка…</div><span class="badge">1936.1.1 · явный григорианский календарь</span></header>
 <main><section><div class="tools"><button id="zin">+</button><button id="zout">−</button><button id="fit">Вписать карту</button><span class="badge">Клик по провинции — данные</span><small id="dimensions"></small></div><div class="viewport" id="view"><div id="mapBox"><img id="map" src="/map.bmp" alt="Политическая карта из установленной игры"><canvas id="overlay"></canvas></div></div></section>
 <aside><div class="card"><h2>Страна</h2><select id="country"><option value="">Выберите тег</option></select><dl id="countryFacts"></dl><p>Исторические владельцы и доступные факты. Не текущая кампания.</p></div>
+<div class="card"><h2>Экономические факты</h2><dl id="economyFacts"><dt>Выберите страну</dt></dl><p>Только известные наблюдения; неизвестное не равно нулю.</p></div>
+<div class="card"><h2>Исходное размещение (OOB)</h2><select id="oobKey"><option value="">Выберите явный источник</option></select><div class="row"><button id="oobLoad">Показать</button><button id="oobPrev">‹</button><button id="oobNext">›</button><button id="oobHide">Скрыть</button></div><div id="oobInfo" class="source"></div><ol id="oobRows"></ol><p>Квадраты — проверенные исходные декларации размещения, не активные армии и не текущие позиции.</p></div>
+<div class="card"><h2>Национальный фокус</h2><div class="row"><input id="focusQuery" type="text" maxlength="128" placeholder="Часть точного ID"><button id="focusSearch">Найти</button></div><select id="focusCandidates"><option value="">Выберите точный ID</option></select><div id="focusSource" class="source"></div><dl id="focusChecks"></dl><div id="focusFacts"></div><div class="row"><label>Полит. очки <input id="focusPP" type="number" min="-500" max="2000" step="0.001"></label><button id="observePP">Записать факт</button></div><div class="row"><label>Всего ячеек <input id="focusSlots" type="number" min="0" max="4294967295"></label><button id="observeSlots">Записать факт</button></div><label><input type="checkbox" id="focusConfirm"> Явно подтверждаю нормальное завершение: выбор дерева и времени сделан мной.</label><div class="row"><button id="focusComplete" disabled>Применить завершение</button></div><div id="focusReceipt" class="source"></div><p>Не запуск фокуса: длительность, стоимость и выбор дерева не моделируются. Неизвестная проверка блокирует применение. Ввод фактов — мои наблюдения, а не данные игры.</p></div>
 <div class="card"><h2>Провинция</h2><dl id="province"><dt>Кликните на карту</dt></dl><div class="row"><button id="start">Старт здесь</button><button id="end">Финиш здесь</button></div></div>
 <div class="card"><h2>Статический маршрут</h2><div id="endpoints">Старт: — · Финиш: —</div><div class="row"><label>Часов на ребро <input id="hours" type="number" min="1" max="720" value="6"></label></div><div class="row"><button id="route">Построить</button><button id="clear">Очистить</button></div><dl id="routeFacts"></dl><p>Линия — связи растровых провинций без явно объявленных непроходимых пар, маркер — последний достигнутый узел. Не движение армии, не проверка границ, войны или проходимости.</p></div>
 <div class="card"><h2>Явное время</h2><div class="row"><button id="h1">+1 час</button><button id="h24">+24 часа</button></div><p>Только часы и прибытия выбранного маршрута. ИИ, экономика и боевые действия здесь не запускаются.</p><div id="msg" class="error" role="status"></div></div></aside></main>
 <script>
 'use strict';
-const $=id=>document.getElementById(id);let selected=null,from=null,to=null,zoom=1,route=null,busy=false;
+const $=id=>document.getElementById(id);let selected=null,from=null,to=null,zoom=1,route=null,busy=false,currentTag=null,oobPage=null,focusDetails=null;
 function fields(el,items){el.replaceChildren();for(const [key,val] of items){const d=document.createElement('dt'),v=document.createElement('dd');d.textContent=key;v.textContent=val??'Неизвестно';el.append(d,v)}}
 async function api(path,data){const opts=data===undefined?{}:{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams(data).toString()};const r=await fetch(path,opts),j=await r.json();if(!r.ok)throw Error(j.error||'Ошибка сервера');return j}
-function draw(){const c=$('overlay'),m=$('map');if(!m.naturalWidth)return;c.width=m.naturalWidth;c.height=m.naturalHeight;const g=c.getContext('2d');const mark=(point,color,size)=>{if(!point)return;g.fillStyle=color;g.strokeStyle='#10171b';g.lineWidth=6;g.beginPath();g.arc(point[0],point[1],size,0,Math.PI*2);g.fill();g.stroke()};if(route){g.lineWidth=7;g.strokeStyle='#f5cf7a';g.beginPath();let prev=false;for(const p of route.points){if(!p){prev=false;continue}if(prev)g.lineTo(...p);else g.moveTo(...p);prev=true}g.stroke();mark(route.points[route.provinces.indexOf(route.last_arrived)],'#ffffff',17)}mark(from?.center,'#8ee49e',12);mark(to?.center,'#f79a8c',12);mark(selected?.center,'#78cdf6',9)}
+function draw(){const c=$('overlay'),m=$('map');if(!m.naturalWidth)return;c.width=m.naturalWidth;c.height=m.naturalHeight;const g=c.getContext('2d');const mark=(point,color,size)=>{if(!point)return;g.fillStyle=color;g.strokeStyle='#10171b';g.lineWidth=6;g.beginPath();g.arc(point[0],point[1],size,0,Math.PI*2);g.fill();g.stroke()};if(oobPage){g.strokeStyle='#65dfde';g.lineWidth=5;for(const r of oobPage.rows){if(r.point){g.strokeRect(r.point[0]-10,r.point[1]-10,20,20)}}}if(route){g.lineWidth=7;g.strokeStyle='#f5cf7a';g.beginPath();let prev=false;for(const p of route.points){if(!p){prev=false;continue}if(prev)g.lineTo(...p);else g.moveTo(...p);prev=true}g.stroke();mark(route.points[route.provinces.indexOf(route.last_arrived)],'#ffffff',17)}mark(from?.center,'#8ee49e',12);mark(to?.center,'#f79a8c',12);mark(selected?.center,'#78cdf6',9)}
 function size(){ $('mapBox').style.width=100*zoom+'%'; }
 function endpoints(){ $('endpoints').textContent='Старт: '+(from?.id??'—')+' · Финиш: '+(to?.id??'—');draw()}
 function show(s){$('clock').textContent=s.label+' · h'+s.clock;route=s.route;fields($('routeFacts'),route?[['Провинций',route.provinces.length],['Достигнута',route.last_arrived],['Следующее прибытие',route.next_arrival??'—'],['Маршрут',route.complete?'Завершён':'В пути']]:[['Маршрут','Не выбран']]);draw()}
@@ -39,7 +58,41 @@ async function action(fn){if(busy)return;busy=true;$('msg').textContent='';try{a
 $('zin').onclick=()=>{zoom=Math.min(8,zoom*1.5);size()};$('zout').onclick=()=>{zoom=Math.max(1,zoom/1.5);size()};$('fit').onclick=()=>{zoom=1;size()};
 $('map').onload=()=>{ $('dimensions').textContent=$('map').naturalWidth+' × '+$('map').naturalHeight;draw() };
 $('map').onclick=e=>action(async()=>{const r=$('map').getBoundingClientRect(),x=Math.floor((e.clientX-r.left)*$('map').naturalWidth/r.width),y=Math.floor((e.clientY-r.top)*$('map').naturalHeight/r.height);selected=await api('/api/inspect?x='+x+'&y='+y);fields($('province'),[['ID',selected.id],['Тип',selected.kind],['Местность',selected.terrain],['Область',selected.state_name],['ID области',selected.state_id],['Владелец',selected.owner],['Категория области',selected.category],['Население области',selected.state_manpower],['Пикселей',selected.pixels]]);draw()});
-$('country').onchange=()=>action(async()=>{if(!$('country').value)return;const c=await api('/api/country',{tag:$('country').value});fields($('countryFacts'),[['Тег',c.tag],['Правительство',c.government],['Стабильность',c.stability],['Поддержка войны',c.war_support],['Полит. очки',c.political_power],['Людские ресурсы',c.manpower],['Исследовательских ячеек (всего)',c.research_slots],['Областей во владении',c.states]])});
+$('country').onchange=()=>action(async()=>{if(!$('country').value){currentTag=null;oobPage=null;draw();return}const c=await api('/api/country',{tag:$('country').value});currentTag=c.tag;fields($('countryFacts'),[['Тег',c.tag],['Правительство',c.government],['Стабильность',c.stability],['Поддержка войны',c.war_support],['Полит. очки',c.political_power],['Людские ресурсы',c.manpower],['Исследовательских ячеек (всего)',c.research_slots],['Областей во владении',c.states]]);await resetCountry()});
+const qs=values=>new URLSearchParams(values).toString();
+const tag=()=>{if(!currentTag)throw Error('Сначала выберите страну');return currentTag};
+async function refreshEconomy(){const e=await api('/api/economy?'+qs({tag:tag()}));fields($('economyFacts'),[['Людские ресурсы',e.manpower],['Всего фабрик',e.total_factories],['Гражданские',e.civilian_factories],['Военные',e.military_factories],['Верфи',e.naval_factories],['Исслед. ячеек',e.research_slots],['Дивизии (наблюдение)',e.divisions],['Топливо',e.fuel],['Доля топлива',e.fuel_ratio]])}
+function emptySelect(el,label){el.replaceChildren();const o=document.createElement('option');o.value='';o.textContent=label;el.append(o)}
+function clearFocus(){focusDetails=null;$('focusConfirm').checked=false;$('focusComplete').disabled=true;$('focusChecks').replaceChildren();$('focusFacts').replaceChildren();$('focusSource').textContent='';$('focusPP').value='';$('focusSlots').value=''}
+async function resetCountry(){
+    oobPage=null;draw();$('oobInfo').textContent='';$('oobRows').replaceChildren();emptySelect($('oobKey'),'Выберите явный источник');
+    clearFocus();emptySelect($('focusCandidates'),'Выберите точный ID');$('focusQuery').value=tag();$('focusReceipt').textContent='';
+    await refreshEconomy();const keys=(await api('/api/oob-keys?'+qs({tag:tag()}))).keys;
+    for(const k of keys){const o=document.createElement('option');o.value=k.key;o.dataset.command=k.command;o.textContent=k.command+' → '+k.key;$('oobKey').append(o)}
+    if(!keys.length)$('oobInfo').textContent='Нет однозначного исходного OOB. Не считаем это нулём дивизий.';
+}
+async function showOob(offset){
+    const option=$('oobKey').selectedOptions[0];if(!option?.value)throw Error('Выберите точный источник размещения');
+    const d=await api('/api/oob?'+qs({tag:tag(),command:option.dataset.command,key:option.value,offset,limit:128}));
+    oobPage=d;$('oobInfo').textContent=d.source+' · '+d.key+' · '+d.total+' проверено, '+d.unresolved+' не разрешено. '+(d.total?d.offset+1:0)+'–'+(d.offset+d.rows.length);
+    $('oobRows').replaceChildren();for(const r of d.rows){const li=document.createElement('li');li.textContent='Пров. '+r.province+' · '+(r.name??'Без имени')+' / '+(r.template??'Шаблон неизвестен')+' ['+r.entry.join('.')+']';$('oobRows').append(li)}draw();
+}
+$('oobLoad').onclick=()=>action(()=>showOob(0));
+$('oobPrev').onclick=()=>action(()=>showOob(Math.max(0,(oobPage?.offset??0)-128)));
+$('oobNext').onclick=()=>action(async()=>{if(oobPage&&oobPage.offset+oobPage.rows.length<oobPage.total)await showOob(oobPage.offset+128)});
+$('oobHide').onclick=()=>{oobPage=null;$('oobInfo').textContent='';$('oobRows').replaceChildren();draw()};
+$('focusSearch').onclick=()=>action(async()=>{const query=$('focusQuery').value.trim()||tag();const d=await api('/api/focus-list?'+qs({tag:tag(),query,limit:128}));emptySelect($('focusCandidates'),'Выберите точный ID');for(const c of d.candidates){const o=document.createElement('option');o.value=c.id;o.textContent=c.id+' · '+(c.tree??'дерево неизвестно');$('focusCandidates').append(o)}clearFocus();$('focusReceipt').textContent=d.candidates.length+' кандидатов (макс.128; не проверка доступности)'});
+function getFocusId(){if(!focusDetails)throw Error('Выберите точный ID фокуса');return focusDetails.candidate.id}
+function showFocus(d){
+    focusDetails=d;const c=d.candidate;$('focusSource').textContent=c.source+' · ['+c.entry.join('.')+'] · '+(c.tree??'неизвестное дерево')+' · объявленная стоимость: '+(c.cost??'неизвестна');
+    fields($('focusChecks'),[['Завершён',d.completion],['Предпосылки',d.prerequisite_gate],['Взаим. исключение',d.exclusive_gate],['Доступность',d.available_gate],['Представленные проверки',d.eligibility],['Группы предпосылок',JSON.stringify(d.prerequisites)],['Группы исключения',JSON.stringify(d.exclusive)]]);
+    $('focusFacts').replaceChildren();for(const f of d.observations){const row=document.createElement('label');row.textContent=f.id+' — '+(f.completed===null?'неизвестно':f.completed?'да':'нет');if(f.completed===null){const sel=document.createElement('select');for(const [v,t] of [['','Наблюдение…'],['yes','Да'],['no','Нет']]){const o=document.createElement('option');o.value=v;o.textContent=t;sel.append(o)}sel.onchange=()=>action(async()=>{if(!sel.value)return;if(!window.confirm('Записать явно наблюдаемый факт '+f.id+' = '+sel.value+'?')){sel.value='';return}showFocus(await api('/api/focus-observe',{tag:tag(),id:getFocusId(),kind:'focus',fact:f.id,value:sel.value,confirmed:'yes'}))});row.append(sel)}$('focusFacts').append(row)}
+    $('focusPP').value=d.political_power??'';$('focusSlots').value=d.research_slots??'';$('focusConfirm').checked=false;$('focusComplete').disabled=true;
+}
+$('focusCandidates').onchange=()=>action(async()=>{if(!$('focusCandidates').value){clearFocus();return}showFocus(await api('/api/focus?'+qs({tag:tag(),id:$('focusCandidates').value})))});
+for(const [button,input,kind] of [['observePP','focusPP','power'],['observeSlots','focusSlots','slots']])$(button).onclick=()=>action(async()=>{const value=$(input).value;if(!value)throw Error('Введите явное наблюдаемое значение');if(!window.confirm('Подтвердить наблюдаемое значение '+value+'?'))return;showFocus(await api('/api/focus-observe',{tag:tag(),id:getFocusId(),kind,fact:kind,value,confirmed:'yes'}));await refreshEconomy()});
+$('focusConfirm').onchange=()=>{$('focusComplete').disabled=!focusDetails||!$('focusConfirm').checked};
+$('focusComplete').onclick=()=>action(async()=>{if(!$('focusConfirm').checked)throw Error('Требуется явное подтверждение');const r=await api('/api/focus-complete',{tag:tag(),id:getFocusId(),confirmed:'yes'});showFocus(r.details);$('focusReceipt').textContent=r.id+' · применено эффектов '+r.applied+' · ветвей '+r.branches+' · время не изменено';await refreshEconomy()});
 $('start').onclick=()=>{if(selected){from=selected;endpoints()}};$('end').onclick=()=>{if(selected){to=selected;endpoints()}};
 $('route').onclick=()=>action(async()=>{if(!from||!to)throw Error('Выберите старт и финиш');show(await api('/api/route',{from:from.id,to:to.id,hours:$('hours').value}))});
 $('clear').onclick=()=>action(async()=>{show(await api('/api/clear',{}));from=null;to=null;endpoints()});
@@ -61,6 +114,38 @@ fn decimal<T: std::str::FromStr>(s: &str) -> Result<T, String> {
     s.parse().map_err(|_| "number out of range".into())
 }
 
+pub fn exact_power(s: &str) -> Result<f64, String> {
+    let magnitude = s.strip_prefix('-').unwrap_or(s);
+    let (whole, frac) = magnitude.split_once('.').unwrap_or((magnitude, ""));
+    if whole.is_empty()
+        || whole.len() > 4
+        || !whole.bytes().all(|b| b.is_ascii_digit())
+        || frac.len() > 3
+        || !frac.bytes().all(|b| b.is_ascii_digit())
+        || (magnitude.contains('.') && frac.is_empty())
+    {
+        return Err("expected signed decimal with at most three fractional digits".into());
+    }
+    let val = s.parse::<f64>().map_err(|_| "invalid power")?;
+    if !(-500.0..=2000.0).contains(&val) {
+        return Err("power out of range".into());
+    }
+    Ok(val)
+}
+pub fn literal_id(s: &str) -> Result<&str, String> {
+    if s.is_empty()
+        || s.len() > 128
+        || !s.as_bytes()[0].is_ascii_alphanumeric()
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        || s.contains("..")
+    {
+        return Err("expected bounded literal identifier".into());
+    }
+    Ok(s)
+}
+
 pub fn parse_fields<'a>(
     text: &'a str,
     expected: &[&str],
@@ -71,7 +156,7 @@ pub fn parse_fields<'a>(
             let (key, value) = row.split_once('=').ok_or("expected key=value")?;
             if !expected.contains(&key)
                 || value.is_empty()
-                || !value.bytes().all(|b| b.is_ascii_alphanumeric())
+                || (literal_id(value).is_err() && !(key == "value" && exact_power(value).is_ok()))
                 || fields.insert(key, value).is_some()
             {
                 return Err("unexpected, duplicate, or malformed form field".into());
@@ -100,14 +185,35 @@ pub fn parse_request<'a>(raw: &'a [u8], host: &str) -> Result<Request<'a>, Strin
     let (path, query) = uri.split_once('?').unwrap_or((uri, ""));
     let get = matches!(
         path,
-        "/" | "/map.bmp" | "/api/countries" | "/api/status" | "/api/inspect"
+        "/" | "/map.bmp"
+            | "/api/countries"
+            | "/api/status"
+            | "/api/inspect"
+            | "/api/oob-keys"
+            | "/api/oob"
+            | "/api/focus-list"
+            | "/api/focus"
+            | "/api/economy"
     );
     let post = matches!(
         path,
-        "/api/country" | "/api/route" | "/api/clear" | "/api/advance"
+        "/api/country"
+            | "/api/route"
+            | "/api/clear"
+            | "/api/advance"
+            | "/api/focus-observe"
+            | "/api/focus-complete"
     );
     if !((method == "GET" && get) || (method == "POST" && post))
-        || (path != "/api/inspect" && uri.contains('?'))
+        || (!matches!(
+            path,
+            "/api/inspect"
+                | "/api/oob-keys"
+                | "/api/oob"
+                | "/api/focus-list"
+                | "/api/focus"
+                | "/api/economy"
+        ) && uri.contains('?'))
     {
         return Err("unknown route or method".into());
     }
@@ -282,7 +388,102 @@ fn status(session: &OriginalMapSession) -> String {
         s.route.map(route_json).unwrap_or("null".into())
     )
 }
-fn dispatch(session: &mut OriginalMapSession, req: Request<'_>) -> Result<String, String> {
+fn selected_tag(session: &OriginalMapSession, tag: &str) -> Result<(), String> {
+    if session.status().selected_country.as_deref() != Some(tag) {
+        return Err("country must be explicitly selected and match current session".into());
+    }
+    Ok(())
+}
+fn page_size(raw: &str) -> Result<usize, String> {
+    let n = decimal(raw)?;
+    if !(1..=MAX_PAGE).contains(&n) {
+        return Err("page size must be 1..=128".into());
+    }
+    Ok(n)
+}
+fn oob_command(raw: &str) -> Result<OobCommand, String> {
+    match raw {
+        "oob" => Ok(OobCommand::Oob),
+        "set_oob" => Ok(OobCommand::SetOob),
+        "set_air_oob" => Ok(OobCommand::SetAirOob),
+        "set_naval_oob" => Ok(OobCommand::SetNavalOob),
+        _ => Err("unknown OOB command".into()),
+    }
+}
+fn confirmed(raw: &str) -> Result<Truth, String> {
+    if raw == "yes" {
+        Ok(Truth::True)
+    } else {
+        Err("explicit confirmed=yes required".into())
+    }
+}
+fn truth(v: Truth) -> &'static str {
+    match v {
+        Truth::True => "true",
+        Truth::False => "false",
+        Truth::Unknown => "unknown",
+    }
+}
+fn groups(v: &[Vec<String>]) -> String {
+    let json = v
+        .iter()
+        .map(|g| {
+            format!(
+                "[{}]",
+                g.iter()
+                    .map(|s| json_string(s))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("[{json}]")
+}
+fn focus_candidate(c: &FocusCandidate) -> String {
+    let s = &c.selection;
+    format!(
+        r#"{{"id":{},"tree":{},"cost":{},"source":{},"entry":{:?}}}"#,
+        json_string(&s.id),
+        opt_text(c.tree_id.as_deref()),
+        opt_text(c.cost.as_deref()),
+        json_string(&s.source_path.to_string_lossy()),
+        s.entry_path
+    )
+}
+fn focus_details(d: &FocusDetails) -> String {
+    let observations = d
+        .observations
+        .iter()
+        .map(|f| {
+            format!(
+                r#"{{"id":{},"completed":{}}}"#,
+                json_string(&f.id),
+                opt_num(f.completed)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        r#"{{"candidate":{},"prerequisites":{},"exclusive":{},"observations":[{}],"completion":"{}","prerequisite_gate":"{}","exclusive_gate":"{}","available_gate":"{}","eligibility":"{}","political_power":{},"research_slots":{}}}"#,
+        focus_candidate(&d.candidate),
+        groups(&d.prerequisite_groups),
+        groups(&d.exclusive_groups),
+        observations,
+        truth(d.completion),
+        truth(d.checks.prerequisites),
+        truth(d.checks.exclusive_clear),
+        truth(d.checks.available),
+        truth(d.represented_eligibility),
+        opt_num(d.political_power.filter(|p| p.is_finite())),
+        opt_num(d.research_slots)
+    )
+}
+fn dispatch(
+    session: &mut OriginalMapSession,
+    data: &Data,
+    req: Request<'_>,
+) -> Result<String, String> {
     match req.path {
         "/api/countries" => Ok(format!(
             r#"{{"tags":[{}]}}"#,
@@ -294,6 +495,197 @@ fn dispatch(session: &mut OriginalMapSession, req: Request<'_>) -> Result<String
                 .join(",")
         )),
         "/api/status" => Ok(status(session)),
+        "/api/oob-keys" => {
+            let f = parse_fields(req.query, &["tag"])?;
+            let tag = f["tag"];
+            selected_tag(session, tag)?;
+            let c = data
+                .countries
+                .snapshots
+                .get(tag)
+                .ok_or("no exact original country snapshot")?;
+            let rows = OobCommand::ALL
+                .iter()
+                .filter_map(|command| {
+                    c.explicit.get(command.key()).map(|key| {
+                        format!(
+                            r#"{{"command":{},"key":{}}}"#,
+                            json_string(command.key()),
+                            json_string(key)
+                        )
+                    })
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            Ok(format!(r#"{{"keys":[{rows}]}}"#))
+        }
+        "/api/oob" => {
+            let f = parse_fields(req.query, &["tag", "command", "key", "offset", "limit"])?;
+            let tag = f["tag"];
+            selected_tag(session, tag)?;
+            let command = oob_command(f["command"])?;
+            let offset = decimal::<usize>(f["offset"])?;
+            let limit = page_size(f["limit"])?;
+            let report = project_static_oob_markers(
+                &data.units,
+                &data.countries,
+                session.map(),
+                tag,
+                command,
+                f["key"],
+                4096,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            if offset > report.rows.len() {
+                return Err("offset exceeds verified records".into());
+            }
+            let rows = report
+                .rows
+                .iter()
+                .skip(offset)
+                .take(limit)
+                .map(|row| {
+                    let p = session.inspect_province(row.province)?;
+                    Ok(format!(
+                        r#"{{"province":{},"point":{},"name":{},"template":{},"entry":{:?}}}"#,
+                        row.province,
+                        point(p.hit_pixel),
+                        opt_text(row.declaration.name.as_deref()),
+                        opt_text(row.template.name.as_deref()),
+                        row.declaration.path
+                    ))
+                })
+                .collect::<Result<Vec<_>, String>>()?
+                .join(",");
+            Ok(format!(
+                r#"{{"source":{},"command":{},"key":{},"total":{},"unresolved":{},"offset":{},"rows":[{}]}}"#,
+                json_string(&report.source.file_path.to_string_lossy()),
+                json_string(command.key()),
+                json_string(report.source.oob_key),
+                report.rows.len(),
+                report.unresolved.len(),
+                offset,
+                rows
+            ))
+        }
+        "/api/focus-list" => {
+            let f = parse_fields(req.query, &["tag", "query", "limit"])?;
+            selected_tag(session, f["tag"])?;
+            let rows = session
+                .list_focus_candidates(&data.focus_catalog, f["query"], page_size(f["limit"])?)
+                .map_err(|e| format!("{e:?}"))?;
+            Ok(format!(
+                r#"{{"candidates":[{}]}}"#,
+                rows.iter()
+                    .map(focus_candidate)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ))
+        }
+        "/api/focus" => {
+            let f = parse_fields(req.query, &["tag", "id"])?;
+            selected_tag(session, f["tag"])?;
+            Ok(focus_details(
+                &session
+                    .inspect_focus(&data.focus_catalog, f["id"])
+                    .map_err(|e| format!("{e:?}"))?,
+            ))
+        }
+        "/api/focus-observe" => {
+            let f = parse_fields(
+                req.body,
+                &["tag", "id", "kind", "fact", "value", "confirmed"],
+            )?;
+            selected_tag(session, f["tag"])?;
+            let confirmation = confirmed(f["confirmed"])?;
+            let selection = session
+                .inspect_focus(&data.focus_catalog, f["id"])
+                .map_err(|e| format!("{e:?}"))?
+                .candidate
+                .selection;
+            let mut observations = Vec::new();
+            let mut pp = None;
+            let mut slots = None;
+            match f["kind"] {
+                "focus" => observations.push(FocusFactInput {
+                    id: f["fact"].into(),
+                    completed: match f["value"] {
+                        "yes" => true,
+                        "no" => false,
+                        _ => return Err("expected yes/no".into()),
+                    },
+                }),
+                "power" if f["fact"] == "power" => {
+                    let v = exact_power(f["value"])?;
+                    if !v.is_finite() || !(-500.0..=2000.0).contains(&v) {
+                        return Err("power out of range".into());
+                    }
+                    pp = Some(v)
+                }
+                "slots" if f["fact"] == "slots" => slots = Some(decimal::<u32>(f["value"])?),
+                _ => return Err("unknown explicit observation kind".into()),
+            }
+            session
+                .observe_focus_inputs(
+                    &data.focus_catalog,
+                    &selection,
+                    &observations,
+                    pp,
+                    slots,
+                    confirmation,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            Ok(focus_details(
+                &session
+                    .inspect_focus(&data.focus_catalog, f["id"])
+                    .map_err(|e| format!("{e:?}"))?,
+            ))
+        }
+        "/api/focus-complete" => {
+            let f = parse_fields(req.body, &["tag", "id", "confirmed"])?;
+            selected_tag(session, f["tag"])?;
+            let confirmation = confirmed(f["confirmed"])?;
+            let selection = session
+                .inspect_focus(&data.focus_catalog, f["id"])
+                .map_err(|e| format!("{e:?}"))?
+                .candidate
+                .selection;
+            let receipt = session
+                .project_confirmed_focus_completion(&data.focus_catalog, &selection, confirmation)
+                .map_err(|e| format!("{e:?}"))?;
+            Ok(format!(
+                r#"{{"id":{},"applied":{},"branches":{},"details":{}}}"#,
+                json_string(&receipt.id),
+                receipt.applied,
+                receipt.selected_branches,
+                focus_details(
+                    &session
+                        .inspect_focus(&data.focus_catalog, f["id"])
+                        .map_err(|e| format!("{e:?}"))?
+                )
+            ))
+        }
+        "/api/economy" => {
+            let f = parse_fields(req.query, &["tag"])?;
+            selected_tag(session, f["tag"])?;
+            let e = hoi4_data_engine::interactive_economy::inspect_country_economy_facts(
+                session.world(),
+                f["tag"],
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            Ok(format!(
+                r#"{{"manpower":{},"total_factories":{},"civilian_factories":{},"military_factories":{},"naval_factories":{},"research_slots":{},"divisions":{},"fuel":{},"fuel_ratio":{}}}"#,
+                opt_num(e.manpower),
+                opt_num(e.total_factories),
+                opt_num(e.civilian_factories),
+                opt_num(e.military_factories),
+                opt_num(e.naval_factories),
+                opt_num(e.research_slots),
+                opt_num(e.divisions),
+                opt_num(e.fuel),
+                opt_num(e.fuel_ratio)
+            ))
+        }
         "/api/inspect" => {
             let f = parse_fields(req.query, &["x", "y"])?;
             Ok(province(
@@ -348,6 +740,7 @@ fn serve(
     host: &str,
     session: &mut OriginalMapSession,
     bmp: &[u8],
+    data: &Data,
 ) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
@@ -361,7 +754,15 @@ fn serve(
             PAGE.as_bytes(),
         ),
         Ok(req) if req.path == "/map.bmp" => respond(stream, "200 OK", "image/bmp", bmp),
-        other => match other.and_then(|req| dispatch(session, req)) {
+        other => match other.and_then(|req| {
+            dispatch(session, data, req).and_then(|json| {
+                if json.len() > MAX_API_JSON {
+                    Err("API response exceeds bound".into())
+                } else {
+                    Ok(json)
+                }
+            })
+        }) {
             Ok(json) => respond(
                 stream,
                 "200 OK",
@@ -372,7 +773,15 @@ fn serve(
                 stream,
                 "400 Bad Request",
                 "application/json; charset=utf-8",
-                format!(r#"{{"error":{}}}"#, json_string(&e)).as_bytes(),
+                format!(
+                    r#"{{"error":{}}}"#,
+                    json_string(if e.len() > 8192 {
+                        "request failed; diagnostic exceeded bound"
+                    } else {
+                        &e
+                    })
+                )
+                .as_bytes(),
             ),
         },
     }
@@ -393,11 +802,17 @@ fn main() -> Result<(), String> {
         .map_err(|e| format!("{e:?}"))?;
     let mut session = OriginalMapSession::load(Path::new(&args[0]), date, calendar)?;
     let bmp = session.render_map_bmp()?;
+    let root = Path::new(&args[0]);
+    let data = Data {
+        countries: CountryDataset::load(root, date)?,
+        units: UnitsDataset::load_with_workers(root, 6)?,
+        focus_catalog: Catalog::load(root)?,
+    };
     println!("Local map lab: http://{host}/ (Ctrl+C to stop; no game files written)");
     for stream in listener.incoming() {
         match stream {
             Ok(mut stream) => {
-                if let Err(e) = serve(&mut stream, &host, &mut session, &bmp) {
+                if let Err(e) = serve(&mut stream, &host, &mut session, &bmp, &data) {
                     eprintln!("Local request closed: {e}")
                 }
             }

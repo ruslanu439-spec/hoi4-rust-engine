@@ -1,5 +1,8 @@
 use hoi4_data_engine::{
-    effects::{HaltReason, RuntimeFacts, execute},
+    effects::{
+        CosmeticTagRegistryError as RegistryError, HaltReason, RuntimeFacts, VerifiedCosmeticTags,
+        execute,
+    },
     on_actions::{Period, PulseCatalog, PulseRunner, PulseScope, Schedule, Selection},
     runtime::{RuntimeAction, RuntimeWorld},
     scheduler::GameHour,
@@ -63,7 +66,10 @@ fn exact_cosmetic_drop_does_not_change_identity_and_unsupported_forms_are_atomic
             "drop_cosmetic_tag={tag=SYR_mandate}",
             HaltReason::InvalidShape,
         ),
-        ("set_cosmetic_tag=SYR_vichy", HaltReason::UnsupportedEffect),
+        (
+            "set_cosmetic_tag=SYR_vichy",
+            HaltReason::UnverifiedCosmeticTag,
+        ),
     ] {
         let ast = parse(text).unwrap();
         assert_eq!(execute(&ast, &mut f).halt.unwrap().reason, reason);
@@ -187,5 +193,190 @@ fn original_levant_monthly_hooks_drop_observed_cosmetic_tag_without_identity_cha
         assert!(f.variables.is_empty());
         assert!(f.triggers.country.flags.is_empty());
         assert!(runner.world().global_flags.is_empty());
+    }
+}
+
+#[test]
+fn verified_registry_and_literal_setter_are_exact_and_independent() {
+    let ast = parse(
+        "fixture_cosmetic={color=rgb{1 2 3} color_ui=rgb{1 2 3}} other_cosmetic={color=rgb{4 5 6} alternate_metadata=unknown}",
+    )
+    .unwrap();
+    for (source, selection, expected) in [
+        (
+            "fixture_cosmetic={color=rgb{1 2 3}} fixture_cosmetic={color=rgb{4 5 6}}",
+            vec!["fixture_cosmetic"],
+            RegistryError::DuplicateDefinition,
+        ),
+        (
+            "fixture_cosmetic=yes",
+            vec!["fixture_cosmetic"],
+            RegistryError::InvalidDefinition,
+        ),
+        (
+            "fixture_cosmetic={}",
+            vec!["fixture_cosmetic"],
+            RegistryError::InvalidDefinition,
+        ),
+        (
+            "outer={ fixture_cosmetic={color=rgb{1 2 3}} }",
+            vec!["fixture_cosmetic"],
+            RegistryError::MissingDefinition,
+        ),
+        (
+            "fixture_cosmetic={color=rgb{1 2 3}}",
+            vec!["fixture_cosmetic", "fixture_cosmetic"],
+            RegistryError::DuplicateSelection,
+        ),
+        (
+            "ROOT={color=rgb{1 2 3}}",
+            vec!["ROOT"],
+            RegistryError::InvalidIdentifier,
+        ),
+        (
+            "fixture_cosmetic={color=rgb{1 2 3}}",
+            vec!["ROOT.tag"],
+            RegistryError::InvalidIdentifier,
+        ),
+    ] {
+        assert_eq!(
+            VerifiedCosmeticTags::from_direct_definitions(&parse(source).unwrap(), &selection)
+                .unwrap_err(),
+            expected,
+            "{source}"
+        );
+    }
+    assert_eq!(
+        VerifiedCosmeticTags::from_direct_definitions(&ast, &["other_cosmetic"]).unwrap_err(),
+        RegistryError::InvalidDefinition
+    );
+    for text in [
+        "fixture_cosmetic={color=rgb{1 2 256}}",
+        "fixture_cosmetic={color=rgb{1 2}}",
+        "fixture_cosmetic={color=rgb{1 2 3} color=rgb{4 5 6}}",
+    ] {
+        assert_eq!(
+            VerifiedCosmeticTags::from_direct_definitions(
+                &parse(text).unwrap(),
+                &["fixture_cosmetic"]
+            )
+            .unwrap_err(),
+            RegistryError::InvalidDefinition
+        );
+    }
+    let mut f = country("SYR");
+    f.verified_cosmetic_tags =
+        VerifiedCosmeticTags::from_direct_definitions(&ast, &["fixture_cosmetic"]).unwrap();
+    for (text, reason) in [
+        (
+            "set_cosmetic_tag=other_cosmetic",
+            HaltReason::UnverifiedCosmeticTag,
+        ),
+        ("set_cosmetic_tag=ROOT", HaltReason::InvalidShape),
+        ("set_cosmetic_tag=var:name", HaltReason::InvalidShape),
+        ("set_cosmetic_tag=ROOT.tag", HaltReason::InvalidShape),
+        (
+            "set_cosmetic_tag={tag=fixture_cosmetic}",
+            HaltReason::InvalidShape,
+        ),
+        (
+            "set_cosmetic_tag>fixture_cosmetic",
+            HaltReason::InvalidShape,
+        ),
+    ] {
+        let a = parse(text).unwrap();
+        let r = execute(&a, &mut f);
+        assert_eq!(r.halt.unwrap().reason, reason, "{text}");
+        assert_eq!(
+            f.triggers.country.cosmetic_tag,
+            CosmeticTagObservation::Unknown
+        );
+    }
+    let call=parse("set_cosmetic_tag=fixture_cosmetic if={limit={has_cosmetic_tag=fixture_cosmetic} set_country_flag=done}").unwrap();
+    f.triggers.scope = Scope::State;
+    assert_eq!(
+        execute(&call, &mut f).halt.unwrap().reason,
+        HaltReason::WrongOrUnknownScope
+    );
+    f.triggers.scope = Scope::Country;
+    let r = execute(&call, &mut f);
+    assert!(r.complete(), "{r:?}");
+    assert_eq!(r.applied, 2);
+    assert_eq!(
+        f.triggers.country.cosmetic_tag,
+        CosmeticTagObservation::Tag("fixture_cosmetic".into())
+    );
+    assert_eq!(f.triggers.country.tag.as_deref(), Some("SYR"));
+    assert_eq!(f.triggers.country.original_tag.as_deref(), Some("SYR"));
+    assert!(f.triggers.country.flags["done"]);
+    let path = Path::new("common/scripted_effects/fixture.txt");
+    let mut c = ScriptedEffectCatalog::default();
+    c.add_text(path, "set_cosmetic_tag={set_country_flag=wrong}")
+        .unwrap();
+    let call = parse("set_cosmetic_tag=yes").unwrap();
+    assert!(
+        matches!(c.expand(&call,&BTreeMap::from([("set_cosmetic_tag".into(),path.to_owned())]),ExpansionLimits::default()),Err(hoi4_data_engine::scripted_effects::ExpansionError::ReservedBinding{name}) if name=="set_cosmetic_tag")
+    );
+}
+
+#[test]
+#[ignore = "requires original HOI4_DIR"]
+fn original_persian_focus_projects_verified_cosmetic_observation_and_stability_atomically() {
+    use hoi4_data_engine::{
+        events::Catalog,
+        focus_rules::{FocusCompletionError, project_confirmed_world_focus_completion},
+    };
+    let root = PathBuf::from(std::env::var_os("HOI4_DIR").unwrap());
+    let c = Catalog::load(&root).unwrap();
+    let source = std::fs::read_to_string(root.join("common/countries/cosmetic.txt")).unwrap();
+    let registry = parse(&source).unwrap();
+    let verified =
+        VerifiedCosmeticTags::from_direct_definitions(&registry, &["PER_persian_empire"]).unwrap();
+    let id = "PER_third_persian_empire";
+    for (stability, use_registry, reason) in [
+        (Some(0.5), false, Some(HaltReason::UnverifiedCosmeticTag)),
+        (None, true, Some(HaltReason::MissingCountryRatio)),
+        (Some(0.5), true, None),
+    ] {
+        let mut f = country("PER");
+        f.triggers.country.government = Some("neutrality".into());
+        f.triggers
+            .country
+            .completed_focuses
+            .insert(id.into(), false);
+        f.triggers
+            .country
+            .completed_focuses
+            .insert("PER_his_fathers_footsteps".into(), true);
+        f.triggers.country.stability = stability;
+        if use_registry {
+            f.verified_cosmetic_tags = verified.clone();
+        }
+        let mut w = RuntimeWorld::default();
+        w.countries.insert("PER".into(), f);
+        let result = project_confirmed_world_focus_completion(&c, "PER", id, True, &mut w);
+        let f = &w.countries["PER"];
+        if let Some(reason) = reason {
+            assert!(
+                matches!(result,Err(FocusCompletionError::RewardHalt{reason:r,..}) if r==reason),
+                "{result:?}"
+            );
+            assert_eq!(
+                f.triggers.country.cosmetic_tag,
+                CosmeticTagObservation::Unknown
+            );
+            assert_eq!(f.triggers.country.stability, stability);
+            assert!(!f.triggers.country.completed_focuses[id]);
+        } else {
+            assert_eq!(result.unwrap().applied, 2);
+            assert_eq!(
+                f.triggers.country.cosmetic_tag,
+                CosmeticTagObservation::Tag("PER_persian_empire".into())
+            );
+            assert_eq!(f.triggers.country.stability, Some(0.55));
+            assert!(f.triggers.country.completed_focuses[id]);
+        }
+        assert_eq!(f.triggers.country.tag.as_deref(), Some("PER"));
+        assert_eq!(f.triggers.country.original_tag.as_deref(), Some("PER"));
     }
 }

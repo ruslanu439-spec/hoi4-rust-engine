@@ -101,9 +101,9 @@ struct ProvincePixels {
     first: Option<(usize, usize)>,
 }
 
-/// A standalone, immutable-world preview with caller selections and clock.
-/// The only mutable data are current selection, elapsed caller hours, and
-/// an explicit static route cursor. Read-only original files are never changed.
+/// A standalone original-data preview with caller selections and clock.
+/// Only explicitly confirmed observations and focus projections change in-memory facts.
+/// Read-only original files are never changed.
 #[derive(Debug)]
 pub struct OriginalMapSession {
     map: WorldMap,
@@ -512,5 +512,461 @@ impl OriginalMapSession {
             reached_horizon,
             route_complete,
         })
+    }
+}
+
+use crate::{
+    events::{Catalog, FileKind, FocusKind},
+    focus_rules::{
+        FocusChecks, FocusCompletionError, FocusCompletionReceipt, QueryError,
+        inspect_world_focus_completion, project_confirmed_world_focus_completion_at_date,
+    },
+    script::{Entry, Value},
+    triggers::Truth,
+};
+use std::{collections::BTreeSet, path::PathBuf};
+
+/// Exact catalog source and selected country, not proof of active tree membership.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FocusSelection {
+    pub country: String,
+    pub id: String,
+    pub source_path: PathBuf,
+    pub entry_path: Vec<usize>,
+    witness: FocusSourceWitness,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FocusCandidate {
+    pub selection: FocusSelection,
+    pub tree_id: Option<String>,
+    pub cost: Option<String>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FocusFact {
+    pub id: String,
+    pub completed: Option<bool>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FocusFactInput {
+    pub id: String,
+    pub completed: bool,
+}
+#[derive(Debug, Clone, PartialEq)]
+pub struct FocusDetails {
+    pub candidate: FocusCandidate,
+    pub prerequisite_groups: Vec<Vec<String>>,
+    pub exclusive_groups: Vec<Vec<String>>,
+    pub observations: Vec<FocusFact>,
+    pub completion: Truth,
+    pub checks: FocusChecks,
+    pub represented_eligibility: Truth,
+    pub political_power: Option<f64>,
+    pub research_slots: Option<u32>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InteractiveFocusError {
+    NoSelectedCountry,
+    InvalidQuery,
+    InvalidLimit,
+    InvalidSource,
+    StaleSelection,
+    InvalidRelatedFacts,
+    UnconfirmedObservation(Truth),
+    DuplicateObservation { id: String },
+    UnrelatedObservation { id: String },
+    ConflictingObservation { id: String },
+    InvalidPoliticalPower,
+    ConflictingPoliticalPower,
+    ConflictingResearchSlots,
+    Native(FocusCompletionError),
+}
+impl std::fmt::Display for InteractiveFocusError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+impl std::error::Error for InteractiveFocusError {}
+const MAX_FOCUS_CANDIDATES: usize = 128;
+const MAX_FOCUS_FACTS: usize = 128;
+fn literal_focus_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+// A private, lossless structural witness, not a hash or HTTP-supplied source.
+// Child lengths and typed tokens preserve exact AST shape and ordering.
+#[derive(Clone, PartialEq, Eq)]
+struct FocusSourceWitness {
+    tokens: std::sync::Arc<[FocusWitnessToken]>,
+    tree_id: Option<String>,
+}
+impl std::fmt::Debug for FocusSourceWitness {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<verified focus source>")
+    }
+}
+#[derive(Clone, PartialEq, Eq)]
+enum FocusWitnessToken {
+    Assign(String, String),
+    Bare,
+    Atom(String),
+    Block(usize),
+    Tagged(String, usize),
+}
+fn focus_source_witness(
+    body: &[Entry],
+    tree_id: Option<String>,
+) -> Result<FocusSourceWitness, InteractiveFocusError> {
+    const MAX_TOKENS: usize = 65_536;
+    use FocusWitnessToken::*;
+    let mut tokens = vec![Block(body.len())];
+    let mut stack = vec![body.iter()];
+    while let Some(frame) = stack.last_mut() {
+        let Some(entry) = frame.next() else {
+            stack.pop();
+            continue;
+        };
+        if tokens.len() + 2 > MAX_TOKENS {
+            return Err(InteractiveFocusError::InvalidSource);
+        }
+        let value = match entry {
+            Entry::Assign { key, op, value } => {
+                tokens.push(Assign(key.clone(), op.clone()));
+                value
+            }
+            Entry::Bare(value) => {
+                tokens.push(Bare);
+                value
+            }
+        };
+        match value {
+            Value::Atom(a) => tokens.push(Atom(a.clone())),
+            Value::Block(children) => {
+                tokens.push(Block(children.len()));
+                stack.push(children.iter());
+            }
+            Value::Tagged(tag, children) => {
+                tokens.push(Tagged(tag.clone(), children.len()));
+                stack.push(children.iter());
+            }
+        }
+    }
+    Ok(FocusSourceWitness {
+        tokens: tokens.into(),
+        tree_id,
+    })
+}
+fn exact_focus_candidate<'a>(
+    catalog: &'a Catalog,
+    tag: &str,
+    id: &str,
+) -> Result<(FocusCandidate, &'a [Entry]), InteractiveFocusError> {
+    use InteractiveFocusError::*;
+    if !literal_focus_id(id) {
+        return Err(InvalidQuery);
+    }
+    let definitions = catalog
+        .focuses
+        .get(id)
+        .ok_or(Native(FocusCompletionError::Query(QueryError::Missing)))?;
+    let definition = match definitions.as_slice() {
+        [one] => one,
+        [] => return Err(Native(FocusCompletionError::Query(QueryError::Missing))),
+        _ => return Err(Native(FocusCompletionError::Query(QueryError::Ambiguous))),
+    };
+    if definition.kind != FocusKind::Regular {
+        return Err(Native(FocusCompletionError::UnsupportedFocusKind));
+    }
+    let file = catalog
+        .files
+        .get(definition.source.file)
+        .filter(|file| file.kind == FileKind::Focus)
+        .ok_or(InvalidSource)?;
+    let Some(Entry::Assign {
+        key,
+        op,
+        value: Value::Block(body),
+    }) = catalog.entry(&definition.source)
+    else {
+        return Err(InvalidSource);
+    };
+    if key != "focus" || op != "=" || definition.id != id {
+        return Err(InvalidSource);
+    }
+    let mut ids = body
+        .iter()
+        .filter(|entry| matches!(entry,Entry::Assign{key,..} if key=="id"));
+    if !matches!(ids.next(),Some(Entry::Assign{key,op,value:Value::Atom(raw)}) if key=="id"&&op=="="&&raw==id)
+        || ids.next().is_some()
+    {
+        return Err(InvalidSource);
+    }
+    Ok((
+        FocusCandidate {
+            selection: FocusSelection {
+                country: tag.into(),
+                id: id.into(),
+                source_path: file.path.clone(),
+                entry_path: definition.source.entry_path.clone(),
+                witness: focus_source_witness(body, definition.tree_id.clone())?,
+            },
+            tree_id: definition.tree_id.clone(),
+            cost: definition.cost.clone(),
+        },
+        body,
+    ))
+}
+fn related_focus_groups(
+    body: &[Entry],
+    name: &str,
+) -> Result<Vec<Vec<String>>, InteractiveFocusError> {
+    let mut groups = Vec::new();
+    let mut total = 0usize;
+    for entry in body
+        .iter()
+        .filter(|e| matches!(e,Entry::Assign{key,..} if key==name))
+    {
+        let Entry::Assign {
+            op,
+            value: Value::Block(entries),
+            ..
+        } = entry
+        else {
+            return Err(InteractiveFocusError::InvalidRelatedFacts);
+        };
+        if op != "=" || entries.is_empty() {
+            return Err(InteractiveFocusError::InvalidRelatedFacts);
+        }
+        let mut group = Vec::new();
+        for child in entries {
+            let Entry::Assign {
+                key,
+                op,
+                value: Value::Atom(id),
+            } = child
+            else {
+                return Err(InteractiveFocusError::InvalidRelatedFacts);
+            };
+            if key != "focus" || op != "=" || !literal_focus_id(id) {
+                return Err(InteractiveFocusError::InvalidRelatedFacts);
+            }
+            total += 1;
+            if total > MAX_FOCUS_FACTS {
+                return Err(InteractiveFocusError::InvalidRelatedFacts);
+            }
+            group.push(id.clone());
+        }
+        groups.push(group);
+    }
+    Ok(groups)
+}
+impl OriginalMapSession {
+    pub fn map(&self) -> &WorldMap {
+        &self.map
+    }
+    fn selected_focus_country(&self) -> Result<&str, InteractiveFocusError> {
+        self.selected_country
+            .as_deref()
+            .filter(|tag| self.canonical_country(tag).is_some())
+            .ok_or(InteractiveFocusError::NoSelectedCountry)
+    }
+    /// ID search only, not active tree selection. Bounded unique regular definitions.
+    pub fn list_focus_candidates(
+        &self,
+        catalog: &Catalog,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<FocusCandidate>, InteractiveFocusError> {
+        let country = self.selected_focus_country()?;
+        if !(1..=MAX_FOCUS_CANDIDATES).contains(&limit) {
+            return Err(InteractiveFocusError::InvalidLimit);
+        }
+        if !query.is_empty() && !literal_focus_id(query) {
+            return Err(InteractiveFocusError::InvalidQuery);
+        }
+        let prefix = format!("{country}_");
+        Ok(catalog
+            .focuses
+            .keys()
+            .filter(|id| {
+                if query.is_empty() {
+                    id.starts_with(&prefix)
+                } else {
+                    id.contains(query)
+                }
+            })
+            .filter_map(|id| {
+                exact_focus_candidate(catalog, country, id)
+                    .ok()
+                    .map(|(candidate, _)| candidate)
+            })
+            .take(limit)
+            .collect())
+    }
+    /// Same represented gates as confirmed completion, without executing a reward.
+    pub fn inspect_focus(
+        &self,
+        catalog: &Catalog,
+        id: &str,
+    ) -> Result<FocusDetails, InteractiveFocusError> {
+        use InteractiveFocusError::*;
+        let country = self.selected_focus_country()?;
+        let (candidate, body) = exact_focus_candidate(catalog, country, id)?;
+        let prerequisite_groups = related_focus_groups(body, "prerequisite")?;
+        let exclusive_groups = related_focus_groups(body, "mutually_exclusive")?;
+        let mut related = BTreeSet::from([id.to_owned()]);
+        for group in prerequisite_groups.iter().chain(&exclusive_groups) {
+            related.extend(group.iter().cloned());
+        }
+        if related.len() > MAX_FOCUS_FACTS {
+            return Err(InvalidRelatedFacts);
+        }
+        let facts = self
+            .canonical_country(country)
+            .expect("selected canonical country");
+        let observations = related
+            .into_iter()
+            .map(|id| FocusFact {
+                completed: facts.triggers.country.completed_focuses.get(&id).copied(),
+                id,
+            })
+            .collect();
+        let date = ClockLabel::from_hour(self.clock, &self.calendar)
+            .expect("validated clock")
+            .date;
+        let inspection =
+            inspect_world_focus_completion(catalog, country, id, &self.runtime, Some(date))
+                .map_err(Native)?;
+        Ok(FocusDetails {
+            candidate,
+            prerequisite_groups,
+            exclusive_groups,
+            observations,
+            completion: inspection.completion,
+            checks: inspection.checks,
+            represented_eligibility: inspection.represented_eligibility(),
+            political_power: facts.country_political_power,
+            research_slots: facts.triggers.country.research_slots,
+        })
+    }
+    fn verify_focus_selection(
+        &self,
+        catalog: &Catalog,
+        selection: &FocusSelection,
+    ) -> Result<FocusDetails, InteractiveFocusError> {
+        if self.selected_focus_country()? != selection.country {
+            return Err(InteractiveFocusError::StaleSelection);
+        }
+        let details = self.inspect_focus(catalog, &selection.id)?;
+        if details.candidate.selection != *selection {
+            return Err(InteractiveFocusError::StaleSelection);
+        }
+        Ok(details)
+    }
+    /// Explicit confirmed inputs only; no conflicting overwrite or default facts.
+    pub fn observe_focus_inputs(
+        &mut self,
+        catalog: &Catalog,
+        selection: &FocusSelection,
+        observations: &[FocusFactInput],
+        political_power: Option<f64>,
+        research_slots: Option<u32>,
+        caller_confirmed: Truth,
+    ) -> Result<(), InteractiveFocusError> {
+        use InteractiveFocusError::*;
+        if caller_confirmed != Truth::True {
+            return Err(UnconfirmedObservation(caller_confirmed));
+        }
+        if observations.len() > MAX_FOCUS_FACTS
+            || (observations.is_empty() && political_power.is_none() && research_slots.is_none())
+        {
+            return Err(InvalidRelatedFacts);
+        }
+        let details = self.verify_focus_selection(catalog, selection)?;
+        let allowed: BTreeMap<_, _> = details
+            .observations
+            .iter()
+            .map(|fact| (fact.id.as_str(), fact.completed))
+            .collect();
+        let mut seen = BTreeSet::new();
+        for input in observations {
+            if !seen.insert(input.id.as_str()) {
+                return Err(DuplicateObservation {
+                    id: input.id.clone(),
+                });
+            }
+            let Some(existing) = allowed.get(input.id.as_str()) else {
+                return Err(UnrelatedObservation {
+                    id: input.id.clone(),
+                });
+            };
+            if existing.is_some_and(|old| old != input.completed) {
+                return Err(ConflictingObservation {
+                    id: input.id.clone(),
+                });
+            }
+        }
+        if let Some(value) = political_power {
+            let scaled = crate::effects::known_political_power_scaled(value)
+                .map_err(|_| InvalidPoliticalPower)?;
+            if let Some(existing) = details.political_power {
+                if crate::effects::known_political_power_scaled(existing).ok() != Some(scaled) {
+                    return Err(ConflictingPoliticalPower);
+                }
+            }
+        }
+        if let Some(value) = research_slots
+            && details.research_slots.is_some_and(|old| old != value)
+        {
+            return Err(ConflictingResearchSlots);
+        }
+        let facts = self
+            .runtime
+            .countries
+            .get_mut(&selection.country)
+            .expect("validated selected country");
+        for input in observations {
+            facts
+                .triggers
+                .country
+                .completed_focuses
+                .entry(input.id.clone())
+                .or_insert(input.completed);
+        }
+        if let Some(value) = political_power
+            && facts.country_political_power.is_none()
+        {
+            facts.country_political_power = Some(value);
+        }
+        if let Some(value) = research_slots
+            && facts.triggers.country.research_slots.is_none()
+        {
+            facts.triggers.country.research_slots = Some(value);
+        }
+        Ok(())
+    }
+    /// Explicit normal completion with caller-verified tree, time, cost and unmodeled rules.
+    /// No automatic start, clock advance or eligibility inference.
+    pub fn project_confirmed_focus_completion(
+        &mut self,
+        catalog: &Catalog,
+        selection: &FocusSelection,
+        caller_confirmed: Truth,
+    ) -> Result<FocusCompletionReceipt, InteractiveFocusError> {
+        self.verify_focus_selection(catalog, selection)?;
+        let date = ClockLabel::from_hour(self.clock, &self.calendar)
+            .expect("validated clock")
+            .date;
+        project_confirmed_world_focus_completion_at_date(
+            catalog,
+            &selection.country,
+            &selection.id,
+            caller_confirmed,
+            &mut self.runtime,
+            Some(date),
+        )
+        .map_err(InteractiveFocusError::Native)
     }
 }

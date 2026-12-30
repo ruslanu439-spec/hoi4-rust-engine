@@ -152,6 +152,62 @@ pub enum FocusCompletionError {
     },
 }
 
+/// Read-only canonical observation of the represented written completion gates.
+/// In particular, unknown own completion is reported rather than treated as
+/// incomplete. This does not inspect reward execution, tree selection, cost,
+/// timing, cancellation, bypass or any other unrepresented start/completion rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FocusCompletionInspection {
+    pub id: String,
+    pub source: SourceRef,
+    pub completion: Truth,
+    pub checks: FocusChecks,
+}
+impl FocusCompletionInspection {
+    /// Known incomplete AND all represented written gates. True does not
+    /// authorize starting or completing the focus, or guarantee its reward.
+    pub fn represented_eligibility(&self) -> Truth {
+        self.completion.negate().and(self.checks.scripted_gate())
+    }
+}
+
+/// Inspect the same exact world country and regular focus as the confirmed
+/// completion transaction, with the same canonical local/global predicate
+/// observations and optionally one transient calendar date. No reward runs,
+/// no observations are inferred or written, and no clock is advanced.
+pub fn inspect_world_focus_completion(
+    catalog: &Catalog,
+    tag: &str,
+    id: &str,
+    world: &RuntimeWorld,
+    occurrence_date: Option<DateLabel>,
+) -> Result<FocusCompletionInspection, FocusCompletionError> {
+    let runtime = world_focus_country(world, tag)?;
+    if occurrence_date.is_some() && runtime.triggers.observed_date.is_some() {
+        return Err(FocusCompletionError::ConflictingDateObservation);
+    }
+    let focus = regular_focus_definition(catalog, id)?;
+    let body = definition_body(catalog, &focus.source).map_err(FocusCompletionError::Query)?;
+    let progress = canonical_focus_progress(runtime);
+    let mut dated;
+    let observations = match occurrence_date {
+        Some(date) => {
+            dated = runtime.clone();
+            dated.triggers.observed_date = Some(date);
+            &dated
+        }
+        None => runtime,
+    };
+    let checks =
+        canonical_completion_checks(body, observations, &progress, Some(&world.global_flags));
+    Ok(FocusCompletionInspection {
+        id: id.to_owned(),
+        source: focus.source.clone(),
+        completion: progress.completion(id),
+        checks,
+    })
+}
+
 /// Project a regular focus's caller-confirmed normal completion into one
 /// country's explicitly observed local facts. Confirmation covers actual
 /// selected tree, time/cost paid, normal (not bypassed/granted) completion,
@@ -215,6 +271,24 @@ pub(crate) fn project_confirmed_world_focus_completion_at_date(
     if caller_confirmed != Truth::True {
         return Err(FocusCompletionError::CallerUnconfirmed(caller_confirmed));
     }
+    let runtime = world_focus_country(world, tag)?;
+    let (draft, staged_globals, receipt) = focus_completion_draft(
+        catalog,
+        id,
+        caller_confirmed,
+        runtime,
+        Some(&world.global_flags),
+        occurrence_date,
+    )?;
+    world.countries.insert(tag.to_owned(), draft);
+    world.global_flags.extend(staged_globals);
+    Ok(receipt)
+}
+
+fn world_focus_country<'a>(
+    world: &'a RuntimeWorld,
+    tag: &str,
+) -> Result<&'a RuntimeFacts, FocusCompletionError> {
     if tag.len() != 3
         || !tag
             .bytes()
@@ -232,19 +306,43 @@ pub(crate) fn project_confirmed_world_focus_completion_at_date(
     {
         return Err(FocusCompletionError::CountryIdentityMismatch);
     }
-    let (draft, staged_globals, receipt) = focus_completion_draft(
-        catalog,
-        id,
-        caller_confirmed,
-        runtime,
-        Some(&world.global_flags),
-        occurrence_date,
-    )?;
-    world.countries.insert(tag.to_owned(), draft);
-    world.global_flags.extend(staged_globals);
-    Ok(receipt)
+    Ok(runtime)
 }
 
+fn regular_focus_definition<'a>(
+    catalog: &'a Catalog,
+    id: &str,
+) -> Result<&'a crate::events::FocusDefinition, FocusCompletionError> {
+    let focus = unique(catalog.focuses.get(id)).map_err(FocusCompletionError::Query)?;
+    if focus.kind != FocusKind::Regular {
+        return Err(FocusCompletionError::UnsupportedFocusKind);
+    }
+    Ok(focus)
+}
+fn canonical_focus_progress(runtime: &RuntimeFacts) -> FocusProgress {
+    FocusProgress {
+        completed: runtime.triggers.country.completed_focuses.clone(),
+    }
+}
+fn canonical_completion_checks(
+    body: &[Entry],
+    runtime: &RuntimeFacts,
+    progress: &FocusProgress,
+    globals: Option<&BTreeMap<String, bool>>,
+) -> FocusChecks {
+    FocusChecks {
+        prerequisites: keyed(body, "prerequisite")
+            .map(|entry| focus_alternatives(entry, progress))
+            .fold(Truth::True, Truth::and),
+        exclusive_clear: keyed(body, "mutually_exclusive")
+            .map(|entry| focus_alternatives(entry, progress).negate())
+            .fold(Truth::True, Truth::and),
+        available: single_block(body, "available", |entries| match globals {
+            Some(flags) => runtime.evaluate_with_global_flags(entries, flags),
+            None => runtime.evaluate(entries),
+        }),
+    }
+}
 fn focus_completion_draft(
     catalog: &Catalog,
     id: &str,
@@ -262,17 +360,12 @@ fn focus_completion_draft(
     if occurrence_date.is_some() && runtime.triggers.observed_date.is_some() {
         return Err(FocusCompletionError::ConflictingDateObservation);
     }
-    let focus = unique(catalog.focuses.get(id)).map_err(FocusCompletionError::Query)?;
-    if focus.kind != FocusKind::Regular {
-        return Err(FocusCompletionError::UnsupportedFocusKind);
-    }
+    let focus = regular_focus_definition(catalog, id)?;
     let body = definition_body(catalog, &focus.source).map_err(FocusCompletionError::Query)?;
 
     // Construct the read-only gate view from the same canonical local facts
     // used by all runtime triggers, not a second caller-supplied registry.
-    let progress = FocusProgress {
-        completed: runtime.triggers.country.completed_focuses.clone(),
-    };
+    let progress = canonical_focus_progress(runtime);
     let completion = progress.completion(id);
     if completion != Truth::False {
         return Err(FocusCompletionError::CompletionNotKnownIncomplete(
@@ -283,18 +376,7 @@ fn focus_completion_draft(
     if let Some(date) = occurrence_date {
         draft.triggers.observed_date = Some(date);
     }
-    let checks = FocusChecks {
-        prerequisites: keyed(body, "prerequisite")
-            .map(|entry| focus_alternatives(entry, &progress))
-            .fold(Truth::True, Truth::and),
-        exclusive_clear: keyed(body, "mutually_exclusive")
-            .map(|entry| focus_alternatives(entry, &progress).negate())
-            .fold(Truth::True, Truth::and),
-        available: single_block(body, "available", |entries| match globals {
-            Some(flags) => draft.evaluate_with_global_flags(entries, flags),
-            None => draft.evaluate(entries),
-        }),
-    };
+    let checks = canonical_completion_checks(body, &draft, &progress, globals);
     if checks.scripted_gate() != Truth::True {
         return Err(FocusCompletionError::Gate(checks));
     }

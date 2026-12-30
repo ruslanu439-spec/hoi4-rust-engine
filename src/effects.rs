@@ -16,6 +16,97 @@ use crate::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Opaque selected exact IDs from one caller-supplied cosmetic registry.
+/// Only the observed direct RGB declaration subset is accepted. No renderer,
+/// localization fallback, inherited identity, or arbitrary definition execution.
+#[derive(Debug, Clone, Default)]
+pub struct VerifiedCosmeticTags(BTreeSet<String>);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CosmeticTagRegistryError {
+    InvalidIdentifier,
+    DuplicateSelection,
+    MissingDefinition,
+    DuplicateDefinition,
+    InvalidDefinition,
+}
+
+fn cosmetic_target_literal(name: &str) -> bool {
+    literal_symbol(name)
+        && ![
+            "ROOT",
+            "FROM",
+            "PREV",
+            "THIS",
+            "OWNER",
+            "CONTROLLER",
+            "CAPITAL",
+            "OVERLORD",
+            "OCCUPIED",
+        ]
+        .iter()
+        .any(|scope| name.eq_ignore_ascii_case(scope))
+}
+
+fn direct_cosmetic_definition(entry: &Entry) -> bool {
+    let Some((_, "=", Value::Block(body))) = assign(entry) else {
+        return false;
+    };
+    let mut seen = BTreeSet::new();
+    for field in body {
+        let Some((name, "=", Value::Tagged(format, components))) = assign(field) else {
+            return false;
+        };
+        if !matches!(name, "color" | "color_ui")
+            || format != "rgb"
+            || !seen.insert(name)
+            || components.len() != 3
+        {
+            return false;
+        }
+        if !components.iter().all(|component| matches!(component, Entry::Bare(Value::Atom(number)) if !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()) && number.parse::<u8>().is_ok())) { return false; }
+    }
+    seen.contains("color")
+}
+
+impl VerifiedCosmeticTags {
+    /// Caller selects exact identifiers from the parsed, explicitly chosen
+    /// cosmetic registry source. The entire selection is validated together;
+    /// absent/duplicate/malformed definitions never produce a permission.
+    pub fn from_direct_definitions(
+        entries: &[Entry],
+        selected: &[&str],
+    ) -> Result<Self, CosmeticTagRegistryError> {
+        use CosmeticTagRegistryError::*;
+        let mut verified = BTreeSet::new();
+        for &id in selected {
+            if !cosmetic_target_literal(id) {
+                return Err(InvalidIdentifier);
+            }
+            if !verified.insert(id.to_owned()) {
+                return Err(DuplicateSelection);
+            }
+            let mut matches = entries.iter().filter(|entry| match entry {
+                Entry::Assign { key, .. } => key == id,
+                Entry::Bare(Value::Atom(name) | Value::Tagged(name, _)) => name == id,
+                _ => false,
+            });
+            let definition = matches.next().ok_or(MissingDefinition)?;
+            if matches.next().is_some() {
+                return Err(DuplicateDefinition);
+            }
+            if !direct_cosmetic_definition(definition) {
+                return Err(InvalidDefinition);
+            }
+        }
+        Ok(Self(verified))
+    }
+
+    pub fn contains(&self, id: &str) -> bool {
+        self.0.contains(id)
+    }
+}
+
 /// A caller-confirmed exact recipient/type/producer bucket, separate from
 /// abstract production credits, aggregate equipment counts or custom variants.
 /// Entries cannot be inserted without the validated observation API.
@@ -72,6 +163,8 @@ pub struct RuntimeFacts {
     /// hooks or other side effects on the modeled facts. An unverified idea
     /// halts execution; stock ideas can contain arbitrary scripted hooks.
     pub verified_ideas: BTreeSet<String>,
+    /// Explicit validated cosmetic IDs, independent of observed country identity.
+    pub verified_cosmetic_tags: VerifiedCosmeticTags,
     /// Opaque explicitly witnessed equipment stock quantities; intentionally not a production book.
     pub equipment_stock_buckets: EquipmentStockBuckets,
 }
@@ -191,6 +284,7 @@ pub enum HaltReason {
     MissingIdeaObservation,
     UnsupportedIdeaSwap,
     UnverifiedStateCategory,
+    UnverifiedCosmeticTag,
     UnknownCondition,
     NestingLimit,
 }
@@ -896,6 +990,7 @@ pub(crate) fn reserved_projection_effect_name(key: &str) -> bool {
             | "clr_state_flag"
             | "set_state_category"
             | "drop_cosmetic_tag"
+            | "set_cosmetic_tag"
             | "swap_ideas"
             | "add_ideas"
             | "remove_ideas"
@@ -962,6 +1057,20 @@ fn primitive(
                 // command. Do not manufacture a zero-age observation.
                 facts.triggers.country.flag_ages.remove(name);
             }
+            Ok(())
+        }
+        "set_cosmetic_tag" => {
+            require_scope(scope, Scope::Country)?;
+            let tag = atom(value)?;
+            if !cosmetic_target_literal(tag) {
+                return Err(HaltReason::InvalidShape);
+            }
+            if !facts.verified_cosmetic_tags.contains(tag) {
+                return Err(HaltReason::UnverifiedCosmeticTag);
+            }
+            // Projection of the independent cosmetic observation only. Real
+            // identity, relations, territory and rendering are not changed.
+            facts.triggers.country.cosmetic_tag = CosmeticTagObservation::Tag(tag.to_owned());
             Ok(())
         }
         "drop_cosmetic_tag" => {
